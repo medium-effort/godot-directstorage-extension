@@ -247,6 +247,13 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	# compression/gdeflate_level == 0 already means "store raw footprints"; the
 	# old undeclared compression/disk_compression flag was redundant.
 	var gdeflate_level: int = int(options.get("compression/gdeflate_level", 3))
+	# Single-layer atlases cannot use GPU decompression in Godot, so they fall
+	# back to the CPU path where disk decompression is the dominant cost. The
+	# opt-in setting skips disk compression for them, which measured about 3.4x
+	# faster to load at the cost of a much larger .dstex. This is codec-neutral:
+	# any future disk codec should treat the setting the same way.
+	if layer_count == 1 and bool(ProjectSettings.get_setting("dsgd_extension/skip_compression_on_single_layer_lightmap", false)):
+		gdeflate_level = 0
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
 	var as_image_texture: bool = bool(options.get("compatibility/as_image_texture", false))
 

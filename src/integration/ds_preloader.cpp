@@ -1700,6 +1700,12 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 	if (p_payload.as_image_texture) {
 		return false;
 	}
+	// One-slice 2D_ARRAY has no valid TextureLayeredRD wrapper in Godot
+	// (ERR_FAIL_COND(tf.array_layers <= 1)); let the CPU build produce a
+	// Texture2DArray instead of handing out an RID-less wrapper.
+	if (p_payload.layered && p_payload.array_layers <= 1) {
+		return false;
+	}
 	if (p_payload.width == 0 || p_payload.height == 0 || p_payload.mip_count == 0) {
 		return false;
 	}
@@ -2349,7 +2355,10 @@ void DSPreloader::complete_gpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 		return;
 	}
 	Ref<Texture> gpu_texture;
-	if (p_entry.meta.layered || p_entry.meta.array_layers > 1) {
+	// Godot's TextureLayeredRD refuses a 2D_ARRAY with one layer, so a
+	// one-slice atlas has no valid RD wrapper. GPU prewarm for that shape is
+	// skipped upstream; guard here as well in case a stale entry arrives.
+	if (p_entry.meta.array_layers > 1) {
 		Ref<Texture2DArrayRD> layered_rd;
 		layered_rd.instantiate();
 		layered_rd->set_texture_rd_rid(p_entry.gpu_tex_rid);

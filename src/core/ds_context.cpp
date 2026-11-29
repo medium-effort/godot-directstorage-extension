@@ -640,6 +640,7 @@ static const char *ds_loader_fallback_name(int p_reason) {
 		"chunk_layout",
 		"queue_budget",
 		"gpu_failed",
+		"single_layer_array",
 	};
 	static_assert(sizeof(names) / sizeof(names[0]) == DSContext::LOADER_FALLBACK_COUNT, "loader fallback name table must cover every reason");
 	if (p_reason < 0 || p_reason >= DSContext::LOADER_FALLBACK_COUNT) {

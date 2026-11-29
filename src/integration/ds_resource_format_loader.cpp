@@ -1142,8 +1142,12 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	const bool gpu_active = ds_ctx != nullptr && ds_ctx->is_gpu_decompression_enabled();
 	// Chunked layered chains are supported by build_gpu_upload_requests(); only
 	// an explicit as_image_texture request forces the CPU ImageTexture path.
-	const bool can_attempt_gpu = gpu_active && p_is_v2 && !p_as_image_texture && rd != nullptr && rs != nullptr &&
-			rs->is_on_render_thread() &&
+	// Godot's TextureLayeredRD rejects TEXTURE_TYPE_2D_ARRAY with one layer
+	// (texture_rd.cpp: ERR_FAIL_COND(tf.array_layers <= 1)), and silently returns
+	// a wrapper with no RID. One-slice atlases must take the CPU Texture2DArray
+	// path instead, even though the container is explicitly a 2D_ARRAY.
+	const bool can_attempt_gpu = gpu_active && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
+			rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
 			rs->get_current_rendering_driver_name().to_lower() == "d3d12";
 
 	if (can_attempt_gpu) {
@@ -1231,7 +1235,11 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	// Every CPU outcome is recorded, matching the 2D loader's telemetry.
 	if (ds_ctx != nullptr) {
 		DSContext::LoaderFallback reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
-		if (p_as_image_texture) {
+		if (p_array_layers <= 1) {
+			// Godot has no one-layer TextureLayeredRD wrapper; this is an
+			// intentional CPU fallback, not a GPU failure.
+			reason = DSContext::LOADER_FALLBACK_SINGLE_LAYER_ARRAY;
+		} else if (p_as_image_texture) {
 			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
 		} else if (!gpu_active) {
 			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
