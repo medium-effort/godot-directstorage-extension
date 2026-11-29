@@ -19,6 +19,7 @@
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/lightmap_gi.hpp>
 #include <godot_cpp/classes/lightmap_gi_data.hpp>
 #include <godot_cpp/classes/rd_texture_format.hpp>
@@ -87,7 +88,18 @@ GDEX_TEST_ASYNC_T(layered_gpu, gdeflate_upload_readback_every_layer,
 	GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
 			path, layers, kWidth, kHeight, godot::Image::FORMAT_RGBA8, 1, 1)),
 			static_cast<int64_t>(godot::OK));
-	ctx.add_teardown([]() { godot::DirAccess::remove_absolute(fixture_path()); });
+	ctx.add_teardown([]() {
+		// Win32 caches open handles on the fixture; shut the backend down before
+		// deleting it, and globalize user:// so remove_absolute() targets a real
+		// filesystem path.
+		godot::DSContext *teardown_ds = godot::DSContext::get_singleton();
+		if (teardown_ds != nullptr) {
+			teardown_ds->shutdown_ds();
+		}
+		godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+		const godot::String abs = ps != nullptr ? ps->globalize_path(fixture_path()) : fixture_path();
+		godot::DirAccess::remove_absolute(abs);
+	});
 
 	const godot::Dictionary header = writer->read_header(path);
 	GDEX_ASSERT_FALSE(header.is_empty());
@@ -121,7 +133,11 @@ GDEX_TEST_ASYNC_T(layered_gpu, gdeflate_upload_readback_every_layer,
 	plan.pixel_format = static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
 	plan.mip_count = 1;
 	plan.array_layers = kLayers;
-	plan.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::GDEFLATE);
+	// Derive the codec from the fixture instead of assuming GDeflate: an
+	// incompressible layered fixture is stored as NONE.
+	plan.compression_format = static_cast<uint8_t>(
+			static_cast<int>(header.get("compression_format",
+					static_cast<int>(godot::DSCompressionFormat::GDEFLATE))));
 	plan.mip_offsets = &mip_offsets;
 	plan.mip_sizes = &mip_sizes;
 	plan.mip_uncompressed_sizes = &mip_uncompressed;

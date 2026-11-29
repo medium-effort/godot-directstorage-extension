@@ -319,6 +319,7 @@ struct DSPkgTlvSummary {
 	bool has_provenance = false;
 	bool has_archive_set = false;
 	bool has_delta = false;
+	bool has_layered = false;
 };
 
 // Validates one TLV table (header extension or entry extensions). The encoding
@@ -389,6 +390,9 @@ bool validate_tlv_table(const uint8_t *p_data, uint64_t p_size, uint64_t p_max_t
 				break;
 			case DS_TLV_TAG_DELTA:
 				r_summary.has_delta = true;
+				break;
+			case DS_TLV_TAG_TEXTURE_LAYERED:
+				r_summary.has_layered = true;
 				break;
 			default:
 				// Unknown tags are skipped, but their bounds and padding were
@@ -1411,11 +1415,14 @@ Error DSPkg::finalize() {
 		uint32_t w = item.width;
 		uint32_t h = item.height;
 		uint32_t fmt = item.pixel_format;
-		uint32_t mips_count = item.subresource_count;
+		// TOC mip_count is per-layer mips (DSTex v3 semantics); the GPU mip
+		// table has one record per subresource (layer * mip_count + mip).
+		const uint32_t subresources = item.subresource_count;
+		const uint32_t toc_mip_count = item.mip_count;
 		const PackedInt32Array &mip_sizes_entry = item.mip_sizes;
 		const PackedInt32Array &mip_uncompressed_sizes = item.mip_uncompressed_sizes;
 		const PackedInt32Array &mip_row_pitches = item.mip_row_pitches;
-		if (write_gpu_metadata && mip_sizes_entry.size() != static_cast<int64_t>(mips_count)) {
+		if (write_gpu_metadata && mip_sizes_entry.size() != static_cast<int64_t>(subresources)) {
 			UtilityFunctions::push_error("DSPkg: Texture mip metadata does not match the declared mip count.");
 			return ERR_INVALID_DATA;
 		}
@@ -1427,7 +1434,7 @@ Error DSPkg::finalize() {
 				: item.compression_format;
 		const PackedInt32Array &out_mip_sizes = repack_entry ? item.mip_uncompressed_sizes : mip_sizes_entry;
 
-		const bool per_mip_payload = write_gpu_metadata && item.gpu_metadata && mips_count > 1;
+		const bool per_mip_payload = write_gpu_metadata && item.gpu_metadata && subresources > 1;
 		uint64_t comp_size = 0;
 		uint64_t entry_rel_offset = 0;
 		if (is_alias) {
@@ -1439,7 +1446,7 @@ Error DSPkg::finalize() {
 				comp_size = item.payload_size;
 			} else if (per_mip_payload) {
 				uint64_t running_mip_span = 0;
-				for (uint32_t mip = 0; mip < mips_count; ++mip) {
+				for (uint32_t mip = 0; mip < subresources; ++mip) {
 					if (mip > 0) {
 						if (!align_up(running_mip_span, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, running_mip_span)) {
 							UtilityFunctions::push_error("DSPkg: Mip span alignment overflow.");
@@ -1488,7 +1495,7 @@ Error DSPkg::finalize() {
 		writer.put_32(w);
 		writer.put_32(h);
 		writer.put_32(fmt);
-		writer.put_32(mips_count);
+		writer.put_32(toc_mip_count);
 		uint32_t entry_flags = item.flags;
 		writer.put_32(entry_flags);
 
@@ -1539,10 +1546,10 @@ Error DSPkg::finalize() {
 				// chunk 0 exactly at the mip offset.
 				std::vector<DSPkgMipEntry> &mip_entries_local = entry_mip_tables[i];
 				std::vector<DSChunkEntry> &chunk_entries_local = entry_chunk_tables[i];
-				mip_entries_local.reserve(mips_count);
+				mip_entries_local.reserve(subresources);
 				uint64_t mip_cursor = 0;
 				int64_t chunk_cursor = 0;
-				for (uint32_t mip = 0; mip < mips_count; ++mip) {
+				for (uint32_t mip = 0; mip < subresources; ++mip) {
 					if (per_mip_payload && mip > 0) {
 						if (!align_up(mip_cursor, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, mip_cursor)) {
 							UtilityFunctions::push_error("DSPkg: Mip span alignment overflow.");
@@ -2597,6 +2604,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 		entry.height = reader.get_32();
 		entry.pixel_format = reader.get_32();
 		entry.mip_count = reader.get_32();
+		// TOC mip_count is per-layer mips. A layered TLV below replaces this
+		// with mip_count * depth_or_layers; standard entries stay as-is.
+		entry.subresource_count = entry.mip_count;
 		entry.flags = is_v3_or_higher ? reader.get_32() : 0;
 
 		if (is_v5) {
@@ -2643,10 +2653,12 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 				if ((entry.flags & ~3U) != 0) {
 					return fail(ERR_FILE_CORRUPT, "Texture entry flags have reserved bits set.");
 				}
+				// TOC mip_count is always per-layer mips. A layered TLV below
+				// promotes it to subresources; holding this cap unconditional
+				// stops a hostile archive from hiding a huge mip table behind
+				// DSPKG_CAP_LAYERED_TEXTURE.
 				if (entry.width == 0 || entry.height == 0 || entry.mip_count == 0 ||
-						entry.mip_count > (layered_archive ? DSTEX_MAX_SUBRESOURCES : DSTEX_MAX_MIP_COUNT) ||
-						(!layered_archive &&
-								!dstex_sizes_are_sane(entry.width, entry.height, entry.original_size, entry.compressed_size))) {
+						entry.mip_count > DSTEX_MAX_MIP_COUNT) {
 					return fail(ERR_FILE_CORRUPT, "Invalid entry dimensions or mip count.");
 				}
 				if (entry.metadata_size != 0) {
@@ -2739,6 +2751,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 							DS_ENTRY_TLV_MAX_TOTAL, "Entry", summary, tlv_error)) {
 					return fail(ERR_FILE_CORRUPT, tlv_error);
 				}
+				if (summary.has_layered && entry.entry_kind != static_cast<uint8_t>(DSPkgEntryKind::TEXTURE)) {
+					return fail(ERR_FILE_CORRUPT, "Layered texture TLV on a non-texture entry.");
+				}
 				if (entry.entry_kind == static_cast<uint8_t>(DSPkgEntryKind::TEXTURE)) {
 					bool has_logical = false;
 					uint32_t logical_w = 0;
@@ -2769,21 +2784,32 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 						if (!layered_archive) {
 							return fail(ERR_FILE_CORRUPT, "Layered texture TLV requires DSPKG_CAP_LAYERED_TEXTURE.");
 						}
-						if (!ds_texture_type_is_valid(layered_type) ||
+						// TOC mip_count is per-layer mips, matching DSTex v3.
+						// A layered descriptor must declare the array type and
+						// produce a bounded, overflow-free subresource count.
+						uint64_t layered_subresources = 0;
+						if (layered_type != DSTEX_TEXTURE_TYPE_2D_ARRAY ||
 								layered_depth < 2 || layered_depth > DSTEX_MAX_ARRAY_LAYERS ||
-								entry.mip_count % layered_depth != 0 ||
-								entry.mip_count / layered_depth == 0 ||
-								entry.mip_count / layered_depth > DSTEX_MAX_MIP_COUNT) {
+								!checked_multiply(entry.mip_count, layered_depth, layered_subresources) ||
+								layered_subresources == 0 || layered_subresources > DSTEX_MAX_SUBRESOURCES) {
 							return fail(ERR_FILE_CORRUPT, "Invalid layered texture descriptor.");
 						}
 						entry.texture_type = layered_type;
 						entry.depth_or_layers = layered_depth;
-						entry.subresource_count = entry.mip_count;
+						entry.subresource_count = static_cast<uint32_t>(layered_subresources);
 						used_layered = true;
 					}
 				}
 				if (!reader.skip(entry.extensions_size)) {
 					return fail(ERR_FILE_CORRUPT, "Entry extension table extends past TOC buffer.");
+				}
+				// Run the size guard for every texture entry, with the layer
+				// count learned from the TLV. This restores FMT-01 for entries
+				// in a layered archive without rejecting legal large atlases.
+				if (entry.entry_kind == static_cast<uint8_t>(DSPkgEntryKind::TEXTURE) &&
+						!dstex_sizes_are_sane(entry.width, entry.height, entry.original_size,
+								entry.compressed_size, entry.depth_or_layers)) {
+					return fail(ERR_FILE_CORRUPT, "Invalid texture entry dimensions or size.");
 				}
 				entry_tlv_summary.has_crypto = entry_tlv_summary.has_crypto || summary.has_crypto;
 				entry_tlv_summary.has_provenance = entry_tlv_summary.has_provenance || summary.has_provenance;
@@ -2806,21 +2832,23 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 
 		if (has_gpu_metadata && entry.entry_kind == static_cast<uint8_t>(DSPkgEntryKind::TEXTURE)) {
 			uint64_t metadata_size = 0;
-			if (!checked_multiply(entry.mip_count, sizeof(DSPkgMipEntry), metadata_size) ||
+			// The mip table holds one record per SUBRESOURCE, not per mip level:
+			// D3D12 orders them as layer * mip_count + mip.
+			if (!checked_multiply(entry.subresource_count, sizeof(DSPkgMipEntry), metadata_size) ||
 				!reader.has_remaining(metadata_size)) {
 				return fail(ERR_FILE_CORRUPT, "Entry mip metadata extends past TOC buffer.");
 			}
-			entry.mip_offsets.resize(entry.mip_count);
-			entry.mip_sizes.resize(entry.mip_count);
-			entry.mip_uncompressed_sizes.resize(entry.mip_count);
-			entry.mip_row_pitches.resize(entry.mip_count);
+			entry.mip_offsets.resize(entry.subresource_count);
+			entry.mip_sizes.resize(entry.subresource_count);
+			entry.mip_uncompressed_sizes.resize(entry.subresource_count);
+			entry.mip_row_pitches.resize(entry.subresource_count);
 			if (is_v5) {
-				entry.mip_chunk_counts.resize(entry.mip_count);
+				entry.mip_chunk_counts.resize(entry.subresource_count);
 			}
 			uint64_t footprint_size = 0;
 			uint64_t compressed_mip_size = 0;
 			uint64_t previous_mip_end = abs_payload_offset;
-			for (uint32_t mip = 0; mip < entry.mip_count; ++mip) {
+			for (uint32_t mip = 0; mip < entry.subresource_count; ++mip) {
 				uint64_t mip_offset = reader.get_64();
 				uint32_t mip_compressed = reader.get_32();
 				uint32_t mip_uncompressed = reader.get_32();
@@ -2867,7 +2895,7 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 			if (is_v5) {
 				// Chunk tables follow the whole mip table, in mip order.
 				uint64_t previous_chunk_end = abs_payload_offset;
-				for (uint32_t mip = 0; mip < entry.mip_count; ++mip) {
+				for (uint32_t mip = 0; mip < entry.subresource_count; ++mip) {
 					const uint32_t chunk_count = static_cast<uint32_t>(entry.mip_chunk_counts[mip]);
 					const uint32_t row_pitch = static_cast<uint32_t>(entry.mip_row_pitches[mip]);
 					const uint64_t mip_offset = static_cast<uint64_t>(entry.mip_offsets[mip]);
@@ -2937,10 +2965,10 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 				if (compressed_mip_size > entry.compressed_size) {
 					return fail(ERR_FILE_CORRUPT, "Entry mip sizes exceed compressed size.");
 				}
-				if (entry.mip_count == 1 && compressed_mip_size != entry.compressed_size) {
+				if (entry.subresource_count == 1 && compressed_mip_size != entry.compressed_size) {
 					return fail(ERR_FILE_CORRUPT, "Entry mip size does not match compressed size.");
 				}
-				if (entry.mip_count > 1 && previous_mip_end != abs_payload_end) {
+				if (entry.subresource_count > 1 && previous_mip_end != abs_payload_end) {
 					return fail(ERR_FILE_CORRUPT, "Last mip does not end at entry compressed payload boundary.");
 				}
 			}
@@ -2950,8 +2978,8 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 			}
 			if (entry.has_gpu_metadata) {
 				Vector<DSPkgMipEntry> mip_vector;
-				mip_vector.resize(entry.mip_count);
-				for (uint32_t mip = 0; mip < entry.mip_count; ++mip) {
+				mip_vector.resize(entry.subresource_count);
+				for (uint32_t mip = 0; mip < entry.subresource_count; ++mip) {
 					DSPkgMipEntry &m_e = mip_vector.write[mip];
 					m_e.offset = static_cast<uint64_t>(entry.mip_offsets[mip]);
 					m_e.compressed_size = static_cast<uint32_t>(entry.mip_sizes[mip]);
@@ -3001,6 +3029,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 					canon->logical_height != entry.logical_height ||
 					canon->pixel_format != entry.pixel_format ||
 					canon->mip_count != entry.mip_count ||
+					canon->depth_or_layers != entry.depth_or_layers ||
+					canon->texture_type != entry.texture_type ||
+					canon->subresource_count != entry.subresource_count ||
 					canon->original_size != entry.original_size ||
 					canon->flags != entry.flags ||
 					canon->compression_format != entry.compression_format ||
@@ -3193,7 +3224,7 @@ Dictionary DSPkg::read_texture(const String &p_resource_path) const {
 	result["mip_row_pitches"] = entry.mip_row_pitches;
 	if (entry.has_gpu_metadata) {
 		Array mip_data;
-		for (uint32_t mip = 0; mip < entry.mip_count; ++mip) {
+		for (uint32_t mip = 0; mip < entry.subresource_count; ++mip) {
 			uint64_t rel_offset = static_cast<uint64_t>(entry.mip_offsets[mip]) - target_offset;
 			uint64_t mip_size = static_cast<uint64_t>(entry.mip_sizes[mip]);
 			mip_data.push_back(compressed_data.slice(static_cast<int64_t>(rel_offset), static_cast<int64_t>(rel_offset + mip_size)));
@@ -3275,8 +3306,8 @@ Dictionary DSPkg::get_entry_info(const String &p_resource_path) const {
 		result["total_chunk_count"] = static_cast<int64_t>(entry.total_chunk_count);
 	} else {
 		PackedInt32Array chunk_counts;
-		chunk_counts.resize(entry.mip_count);
-		for (uint32_t mip = 0; mip < entry.mip_count; ++mip) {
+		chunk_counts.resize(entry.subresource_count);
+		for (uint32_t mip = 0; mip < entry.subresource_count; ++mip) {
 			chunk_counts[mip] = 1;
 		}
 		result["mip_chunk_counts"] = chunk_counts;
@@ -3284,7 +3315,7 @@ Dictionary DSPkg::get_entry_info(const String &p_resource_path) const {
 		result["chunk_compressed_sizes"] = PackedInt32Array();
 		result["chunk_uncompressed_sizes"] = PackedInt32Array();
 		result["chunked"] = false;
-		result["total_chunk_count"] = static_cast<int64_t>(entry.mip_count);
+		result["total_chunk_count"] = static_cast<int64_t>(entry.subresource_count);
 	}
 
 	return result;
@@ -3316,17 +3347,17 @@ bool DSPkg::get_mip_entries_for_path(const String &p_path, Vector<DSPkgMipEntry>
 
 	const DSPkgEntry *entry = find_entry_for_path(p_path);
 	if (entry == nullptr || !entry->has_gpu_metadata ||
-			entry->mip_offsets.size() != static_cast<int64_t>(entry->mip_count) ||
-			entry->mip_sizes.size() != static_cast<int64_t>(entry->mip_count) ||
-			entry->mip_uncompressed_sizes.size() != static_cast<int64_t>(entry->mip_count) ||
-			entry->mip_row_pitches.size() != static_cast<int64_t>(entry->mip_count) ||
+			entry->mip_offsets.size() != static_cast<int64_t>(entry->subresource_count) ||
+			entry->mip_sizes.size() != static_cast<int64_t>(entry->subresource_count) ||
+			entry->mip_uncompressed_sizes.size() != static_cast<int64_t>(entry->subresource_count) ||
+			entry->mip_row_pitches.size() != static_cast<int64_t>(entry->subresource_count) ||
 			(loaded_header.version == DSPKG_VERSION_V5 &&
-					entry->mip_chunk_counts.size() != static_cast<int64_t>(entry->mip_count))) {
+					entry->mip_chunk_counts.size() != static_cast<int64_t>(entry->subresource_count))) {
 		return false;
 	}
 
-	r_entries.resize(entry->mip_count);
-	for (uint32_t mip = 0; mip < entry->mip_count; ++mip) {
+	r_entries.resize(entry->subresource_count);
+	for (uint32_t mip = 0; mip < entry->subresource_count; ++mip) {
 		DSPkgMipEntry &mip_entry = r_entries.write[mip];
 		mip_entry.offset = static_cast<uint64_t>(entry->mip_offsets[mip]);
 		mip_entry.compressed_size = static_cast<uint32_t>(entry->mip_sizes[mip]);

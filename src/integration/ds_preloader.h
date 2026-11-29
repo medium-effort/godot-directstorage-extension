@@ -267,7 +267,7 @@ public:
 
 	// Await completion of a pending texture in-flight in the prewarm stream (e.g. from ResourceLoader worker threads).
 	// On render thread, pumps completions immediately to avoid deadlocks. On worker threads, waits on condition variable.
-	static Ref<Texture2D> await_pending_texture(const String &p_path, uint32_t p_timeout_ms = 3000);
+	static Ref<Texture> await_pending_texture(const String &p_path, uint32_t p_timeout_ms = 3000);
 
 	// Check if a request has reached a terminal state (completed or retired from failure/cancellation).
 	// Bounded fallback timeout (default 5.0s) protects against GPU hangs / TDR.

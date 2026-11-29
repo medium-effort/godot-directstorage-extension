@@ -16,16 +16,19 @@
 			Number of source slice rows in the stacked atlas.
 		</member>
 		<member name="compress/mode" type="int" setter="" getter="" default="0">
-			VRAM Compressed (0) or VRAM Uncompressed (1).
+			VRAM Compressed (0 or Godot's 2) or VRAM Uncompressed (1 or Godot's 3).
 		</member>
 		<member name="compress/high_quality" type="bool" setter="" getter="" default="true">
 			Use BPTC/BC7 rather than S3TC when compressing LDR slices.
 		</member>
 		<member name="compress/hdr_compression" type="int" setter="" getter="" default="1">
-			HDR codec: 0 = RGBE9995, 1 = BC6H, 2 = leave float format.
+			HDR codec: 0 = leave float format (RGBAH/RGBAF), 1 = BC6H compression, 2 = RGBE9995.
 		</member>
 		<member name="compress/channel_pack" type="int" setter="" getter="" default="0">
-			sRGB Friendly (0) or Optimized (1) channel packing.
+			sRGB Friendly (0) or Optimized (1) channel packing. Selects the compression source hint for LDR slices.
+		</member>
+		<member name="compress/color_space" type="int" setter="" getter="" default="0">
+			Linear (0) or sRGB (1). Lightmaps and shadow masks are linear; HDR slices always load as linear.
 		</member>
 		<member name="mipmaps/generate" type="bool" setter="" getter="" default="false">
 			Generate a mip chain per slice. Lightmaps normally leave this off.

@@ -151,11 +151,27 @@ bool DSResourceFormatLoader::_handles_type(const StringName &p_type) const {
 String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 	String ext = p_path.get_extension().to_lower();
 	if (ext == "dstex") {
-		Ref<DSTex> dstex;
-		dstex.instantiate();
-		const Dictionary header = dstex.is_valid() ? dstex->read_header(p_path) : Dictionary();
-		if (!header.is_empty() && static_cast<int>(header.get("depth_or_layers", 1)) > 1) {
-			return "Texture2DArray";
+		if (FileAccess::file_exists(p_path)) {
+			Ref<DSTex> dstex;
+			dstex.instantiate();
+			const Dictionary header = dstex.is_valid() ? dstex->read_header(p_path) : Dictionary();
+			if (!header.is_empty() && static_cast<int>(header.get("depth_or_layers", 1)) > 1) {
+				return "Texture2DArray";
+			}
+			return "Texture2D";
+		}
+		// Exported builds exclude loose .dstex files and keep the payload only
+		// in textures.dspkg. Probe the archive so a layered entry still reports
+		// Texture2DArray instead of silently claiming Texture2D.
+		const String archive_path = _resolve_archive_path("res://textures.dspkg");
+		if (!archive_path.is_empty()) {
+			Ref<DSPkg> pkg = _get_or_open_archive(archive_path);
+			if (pkg.is_valid()) {
+				const Dictionary info = pkg->get_entry_info(p_path);
+				if (info.has("depth_or_layers") && static_cast<int>(info["depth_or_layers"]) > 1) {
+					return "Texture2DArray";
+				}
+			}
 		}
 		return "Texture2D";
 	}
@@ -448,7 +464,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				p_width, p_height, p_pixel_format, p_array_layers, p_mip_count, p_is_v2,
 				p_mip_offsets, p_mip_sizes, p_mip_uncompressed_sizes, p_mip_row_pitches,
 				p_mip_chunk_counts, p_chunk_offsets, p_chunk_compressed_sizes, p_chunk_uncompressed_sizes,
-				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_compression_format);
+				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_compression_format,
+				p_as_image_texture);
 	}
 	// The codec comes from the container header, never from the extension: a
 	// writer that loses to its own compression stores NONE payloads, and those
@@ -1082,7 +1099,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		const PackedInt64Array &p_chunk_offsets, const PackedInt32Array &p_chunk_compressed_sizes,
 		const PackedInt32Array &p_chunk_uncompressed_sizes, bool p_chunked,
 		const String &p_cache_key, const String &p_original_cache_key,
-		int32_t p_cache_mode, int p_compression_format) const {
+		int32_t p_cache_mode, int p_compression_format, bool p_as_image_texture) const {
 	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
 	if (p_array_layers < 2 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
 			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
@@ -1118,7 +1135,9 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
 	const bool gpu_active = ds_ctx != nullptr && ds_ctx->is_gpu_decompression_enabled();
-	const bool can_attempt_gpu = gpu_active && p_is_v2 && !p_chunked && rd != nullptr && rs != nullptr &&
+	// Chunked layered chains are supported by build_gpu_upload_requests(); only
+	// an explicit as_image_texture request forces the CPU ImageTexture path.
+	const bool can_attempt_gpu = gpu_active && p_is_v2 && !p_as_image_texture && rd != nullptr && rs != nullptr &&
 			rs->is_on_render_thread() &&
 			rs->get_current_rendering_driver_name().to_lower() == "d3d12";
 
@@ -1153,14 +1172,23 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 				Vector<Ref<DSRequest>> uploads;
 				if (dsgd_texture_pipeline::build_gpu_upload_requests(plan, tex_rid, native_format, uploads) &&
 						!uploads.is_empty()) {
-					bool all_completed = true;
+					bool all_enqueued = true;
+					bool any_enqueued = false;
 					for (int i = 0; i < uploads.size(); ++i) {
-						if (!ds_ctx->enqueue_request(uploads[i], false)) {
-							all_completed = false;
+						if (ds_ctx->enqueue_request(uploads[i], false)) {
+							any_enqueued = true;
+						} else {
+							all_enqueued = false;
 						}
 					}
-					if (all_completed) {
+					if (any_enqueued) {
+						// Submit partial successes even when a sibling failed to
+						// stage: the backend then owns tex_rid via those requests
+						// and release_owned_rid() can defer the free correctly.
 						ds_ctx->flush_batch();
+					}
+					bool all_completed = all_enqueued;
+					if (any_enqueued) {
 						for (int i = 0; i < uploads.size(); ++i) {
 							if (uploads[i]->get_status() != DSRequest::STATUS_COMPLETED) {
 								all_completed = false;
@@ -1186,13 +1214,31 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 					}
 				}
 			}
-			// A failed upload leaves the RID owned by the backend; release_owned_rid
-			// honours in-flight state before freeing it.
-			DSTextureCache::release_owned_rid(tex_rid);
+			// A failed upload leaves the RID owned by the backend. Never free a
+			// destination that a partially staged batch still claims.
+			if (ds_ctx == nullptr || !ds_ctx->is_resource_in_flight(tex_rid)) {
+				DSTextureCache::release_owned_rid(tex_rid);
+			}
 		}
 	}
 
 	// CPU path: one natural mip chain per layer, assembled into a Texture2DArray.
+	// Every CPU outcome is recorded, matching the 2D loader's telemetry.
+	if (ds_ctx != nullptr) {
+		DSContext::LoaderFallback reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
+		if (p_as_image_texture) {
+			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
+		} else if (!gpu_active) {
+			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
+		} else if (rd == nullptr) {
+			reason = DSContext::LOADER_FALLBACK_NO_RENDERING_DEVICE;
+		}
+		String display_path = p_cache_key;
+		if (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key) {
+			display_path = p_original_cache_key + String("', payload '") + p_cache_key;
+		}
+		ds_ctx->note_loader_cpu_fallback(reason, display_path);
+	}
 	Ref<GDeflateDecompressor> decompressor;
 	decompressor.instantiate();
 	Ref<FileAccess> file = FileAccess::open(p_file_path, FileAccess::READ);
@@ -1215,7 +1261,16 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			}
 			PackedByteArray footprint;
 			if (p_chunked && p_mip_chunk_counts[sub] > 1) {
-				footprint.resize(static_cast<int64_t>(p_mip_uncompressed_sizes[sub]));
+				// The destination is sized from the container's declared
+				// footprint, not just the decompressed byte count: a hostile
+				// table with a short uncompressed_size must not slip past the
+				// layout check and overrun the buffer below.
+				const int64_t buffer_size = p_mip_uncompressed_sizes[sub];
+				if (buffer_size < static_cast<int64_t>(layout.footprint_size)) {
+					layer_ok = false;
+					break;
+				}
+				footprint.resize(buffer_size);
 				int64_t chunk_cursor = 0;
 				for (int64_t s = 0; s < sub; ++s) {
 					if (p_mip_chunk_counts[s] > 1) {
@@ -1242,8 +1297,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 					const PackedByteArray decoded = is_gdeflate
 							? decompressor->decompress(compressed, static_cast<int64_t>(expected))
 							: compressed;
-					if (decoded.size() != expected ||
-							rows_written * pitch + expected > static_cast<uint64_t>(layout.footprint_size)) {
+					if (decoded.size() != expected || expected % pitch != 0 ||
+							rows_written * pitch + expected > static_cast<uint64_t>(footprint.size())) {
 						layer_ok = false;
 						break;
 					}
@@ -1265,7 +1320,11 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 				const int64_t expected = static_cast<int64_t>(p_mip_uncompressed_sizes[sub]);
 				footprint = is_gdeflate ? decompressor->decompress(compressed, expected)
 						: compressed;
-				if (footprint.size() != expected) {
+				// The row-strided unpad below reads up to layout.footprint_size
+				// bytes from footprint; a short declared size must not become an
+				// out-of-bounds read.
+				if (footprint.size() != expected ||
+						expected < static_cast<int64_t>(layout.footprint_size)) {
 					layer_ok = false;
 					break;
 				}
@@ -1314,7 +1373,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 		DSTextureCache *cache = DSTextureCache::get_singleton();
 		// A REUSE hit skips decompression entirely, so it is neither a GPU load nor
 		// a CPU fallback; count it separately.
-		auto cache_hit = [](const Ref<Texture2D> &p_texture) {
+		auto cache_hit = [](const Ref<Texture> &p_texture) {
 			DSContext *ctx = DSContext::get_singleton();
 			if (ctx != nullptr) {
 				ctx->note_loader_cache_hit();
@@ -1322,12 +1381,14 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			return p_texture;
 		};
 		if (cache) {
-			Ref<Texture2D> cached = cache->get_cached(p_path, p_cache_mode);
+			// Base-texture accessor: layered payloads are Texture2DArrayRD /
+			// Texture2DArray, invisible to the 2D-only get_cached() wrapper.
+			Ref<Texture> cached = cache->get_cached_texture(p_path, p_cache_mode);
 			if (cached.is_valid()) {
 				return cache_hit(cached);
 			}
 			if (!p_original_path.is_empty() && p_original_path != p_path) {
-				cached = cache->get_cached(p_original_path, p_cache_mode);
+				cached = cache->get_cached_texture(p_original_path, p_cache_mode);
 				if (cached.is_valid()) {
 					return cache_hit(cached);
 				}
@@ -1362,13 +1423,13 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 				DSTextureCache *post_wait_cache = DSTextureCache::get_singleton();
 				if (post_wait_cache != nullptr) {
 					if (p_path != wait_path) {
-						cached = post_wait_cache->get_cached(p_path, p_cache_mode);
+						cached = post_wait_cache->get_cached_texture(p_path, p_cache_mode);
 						if (cached.is_valid()) {
 							return cache_hit(cached);
 						}
 					}
 					if (!p_original_path.is_empty() && p_original_path != wait_path) {
-						cached = post_wait_cache->get_cached(p_original_path, p_cache_mode);
+						cached = post_wait_cache->get_cached_texture(p_original_path, p_cache_mode);
 						if (cached.is_valid()) {
 							return cache_hit(cached);
 						}

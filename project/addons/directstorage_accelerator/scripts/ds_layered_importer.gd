@@ -20,6 +20,13 @@ const CHANNEL_PACK_SRGB_FRIENDLY := 0
 const CHANNEL_PACK_OPTIMIZED := 1
 
 
+## Godot's 2d_array_texture writes compress/mode = 2 (VRAM Compressed) and 3
+## (VRAM Uncompressed). This importer historically used 0 and 1. Accept both
+## so a LightmapGI re-bake sidecar needs no hand editing.
+static func _is_vram_compressed(p_mode: int) -> bool:
+	return p_mode == 0 or p_mode == 2
+
+
 func _get_importer_name() -> String:
 	return "directstorage_texture_2d_array"
 
@@ -99,6 +106,12 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 			"hint_string": "sRGB Friendly,Optimized",
 		},
 		{
+			"name": "compress/color_space",
+			"default_value": COLOR_SPACE_LINEAR,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": "Linear,sRGB",
+		},
+		{
 			"name": "mipmaps/generate",
 			"default_value": false,
 		},
@@ -106,7 +119,7 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 			"name": "compression/gdeflate_level",
 			"default_value": 3,
 			"property_hint": PROPERTY_HINT_RANGE,
-			"hint_string": "1,12,1",
+			"hint_string": "0,12,1",
 		},
 		{
 			"name": "compression/chunk_size_kb",
@@ -123,7 +136,7 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 
 func _get_option_visibility(_path: String, option_name: StringName, options: Dictionary) -> bool:
 	if option_name == &"compress/high_quality" or option_name == &"compress/channel_pack":
-		return int(options.get("compress/mode", 0)) == 0
+		return _is_vram_compressed(int(options.get("compress/mode", 0)))
 	return true
 
 
@@ -141,8 +154,11 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	var slices_h: int = maxi(1, int(options.get("slices/horizontal", 1)))
 	var slices_v: int = maxi(1, int(options.get("slices/vertical", 1)))
 	var layer_count := slices_h * slices_v
-	if layer_count < 2:
-		push_error(LOG_PREFIX + "A layered atlas needs at least two slices: " + source_file)
+	# LightmapGI writes 2d_array_texture even when a scene fits on one atlas
+	# page. A 1-layer 2D_ARRAY is a valid D3D12 / Godot texture and must stay
+	# streamable, so only the container's upper bound is enforced here.
+	if layer_count < 1:
+		push_error(LOG_PREFIX + "A layered atlas needs at least one slice: " + source_file)
 		return ERR_INVALID_PARAMETER
 	var slice_width := source.get_width() / slices_h
 	var slice_height := source.get_height() / slices_v
@@ -154,11 +170,21 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 		return ERR_INVALID_PARAMETER
 
 	var compression_mode: int = int(options.get("compress/mode", 0))
+	var vram_compressed := _is_vram_compressed(compression_mode)
 	var high_quality: bool = bool(options.get("compress/high_quality", true))
 	var hdr_compression: int = int(options.get("compress/hdr_compression", 1))
+	var channel_pack: int = int(options.get("compress/channel_pack", CHANNEL_PACK_SRGB_FRIENDLY))
 	var generate_mipmaps: bool = bool(options.get("mipmaps/generate", false))
-	var is_hdr := source.get_format() == Image.FORMAT_RGBF or source.get_format() == Image.FORMAT_RGBAF
-	var is_srgb := int(options.get("compress/color_space", COLOR_SPACE_SRGB)) == COLOR_SPACE_SRGB
+	var source_format := source.get_format()
+	# Lightmapper bakes half-float RGBH atlases; treating only RGBF/RGBAF as
+	# HDR left them uncompressed and unsupported on D3D12.
+	var is_hdr := source_format == Image.FORMAT_RGBF or source_format == Image.FORMAT_RGBAF \
+			or source_format == Image.FORMAT_RGBH or source_format == Image.FORMAT_RGBAH
+	# Lightmaps and shadowmasks are linear. The declared colour space wins for
+	# LDR assets, but HDR is always linear regardless of a stale sidecar value.
+	var is_srgb := int(options.get("compress/color_space", COLOR_SPACE_LINEAR)) == COLOR_SPACE_SRGB
+	if is_hdr:
+		is_srgb = false
 
 	var layer_data: Array[PackedByteArray] = []
 	var output_format := Image.FORMAT_RGBA8
@@ -177,17 +203,22 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 		if fmt == Image.FORMAT_L8 or fmt == Image.FORMAT_LA8 or fmt == Image.FORMAT_RGB8:
 			slice.convert(Image.FORMAT_RGBA8)
 			fmt = Image.FORMAT_RGBA8
-		if is_hdr and hdr_compression == 0:
+		# hdr_compression: 0 = leave float, 1 = BC6H (below), 2 = RGBE9995.
+		if is_hdr and hdr_compression == 2:
 			slice.convert(Image.FORMAT_RGBE9995)
 			fmt = Image.FORMAT_RGBE9995
+		elif is_hdr and hdr_compression == 0 and (fmt == Image.FORMAT_RGBH or fmt == Image.FORMAT_RGBF):
+			# D3D12 has no 3-channel float texture format; pad to RGBA.
+			slice.convert(Image.FORMAT_RGBAH if fmt == Image.FORMAT_RGBH else Image.FORMAT_RGBAF)
+			fmt = slice.get_format()
 
 		if generate_mipmaps:
 			slice.generate_mipmaps()
 		else:
 			slice.clear_mipmaps()
 
-		if compression_mode == 0:
-			var source_enum := Image.COMPRESS_SOURCE_SRGB if is_srgb else Image.COMPRESS_SOURCE_GENERIC
+		if vram_compressed:
+			var source_enum := Image.COMPRESS_SOURCE_SRGB if (is_srgb and channel_pack == CHANNEL_PACK_SRGB_FRIENDLY) else Image.COMPRESS_SOURCE_GENERIC
 			if is_hdr and hdr_compression == 1:
 				if slice.compress(Image.COMPRESS_BPTC, Image.COMPRESS_SOURCE_GENERIC) == OK:
 					fmt = slice.get_format()
@@ -213,7 +244,8 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	for data in layer_data:
 		layers.append(data)
 
-	var disk_compression: int = int(options.get("compression/disk_compression", 1))
+	# compression/gdeflate_level == 0 already means "store raw footprints"; the
+	# old undeclared compression/disk_compression flag was redundant.
 	var gdeflate_level: int = int(options.get("compression/gdeflate_level", 3))
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
 	var as_image_texture: bool = bool(options.get("compatibility/as_image_texture", false))
@@ -225,7 +257,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	var write_err: Error = dstex.call(
 		"write_layered_to_file", out_path, layers, output_width, output_height,
 		output_format, final_mip_count,
-		gdeflate_level if disk_compression == 1 else 0, is_srgb, as_image_texture,
+		gdeflate_level, is_srgb, as_image_texture,
 		chunk_size_kb)
 	if write_err != OK:
 		push_error(LOG_PREFIX + "Failed to write layered .dstex: " + out_path)

@@ -1777,6 +1777,7 @@ GDEX_TEST_T(win32_dstex_mip, v3_layered_accepted, TAG_INTEGRATION) {
 	GDEX_EXPECT_FALSE(backend._debug_get_texture_mip_entries_for_testing(path, 0, entries, nullptr, 8));
 	remove_file(path);
 #else
+	(void)ctx;
 	GDEX_SKIP("Windows-only backend parser");
 #endif
 }

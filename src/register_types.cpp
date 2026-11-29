@@ -103,6 +103,11 @@ static void register_directstorage_project_settings() {
 	register_setting(dsgd_settings::key("auto_tune_for_low_vram_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("texture_cache_enabled"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("texture_cache_max_entries"), Variant::INT, 512, PROPERTY_HINT_RANGE, "16,2048,16");
+	// Editor lightmap workflow switches. Registered natively so they are
+	// discoverable in Project Settings in every build, including exported and
+	// headless ones where ds_plugin.gd is not instantiated.
+	register_setting(dsgd_settings::key("auto_convert_baked_lightmaps"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
+	register_setting(dsgd_settings::key("warn_on_non_dsgd_lightmaps"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 }
 
 void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_level) {

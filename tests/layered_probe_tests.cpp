@@ -19,6 +19,7 @@
 #include "gdextest/strings.h"
 
 #include "core/ds_context.h"
+#include "integration/ds_texture_owner.h"
 
 #include <godot_cpp/classes/lightmap_gi_data.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -171,9 +172,9 @@ GDEX_TEST_ASYNC_T(layered_probe, lightmapgi_array_assignment, TAG_ASYNC | TAG_IN
     const godot::Ref<godot::TextureLayered> stored = data->get_lightmap_textures()[0];
     GDEX_EXPECT_FALSE(stored.is_null());
     probe_log("lightmap_rid_preserved", stored.is_valid() ? 1 : 0);
-    // Deliberate leak: the Texture2DArrayRD still references the RD texture and
-    // set_texture_rd_rid dispatches asynchronously, so freeing here would race
-    // the render thread. The process exits immediately after the probe suite.
+    // Hand the RID to the same owner the loader uses: it is released when the
+    // last Ref dies, after the async set_texture_rd_rid dispatch has settled.
+    godot::DSTextureOwner::attach(layered, rid);
 #endif
 }
 

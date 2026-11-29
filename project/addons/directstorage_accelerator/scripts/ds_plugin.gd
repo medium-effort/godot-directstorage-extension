@@ -64,6 +64,9 @@ var _native_reinit_queued: bool = false
 var _is_disabling: bool = false
 var _lightmap_conversion_in_flight: Dictionary = {}
 var _lightmap_warning_emitted: bool = false
+## Rebuilt once per reimport batch, not once per reimported .exr/.png file.
+var _lmbake_paths_cache: Array[String] = []
+var _lmbake_paths_cache_valid: bool = false
 
 
 ## Registers the autoload, import plugin, export plugin, and DirectStorage
@@ -132,7 +135,14 @@ func _enter_tree() -> void:
 
 	if not ProjectSettings.has_setting(AUTO_CONVERT_LIGHTMAP_SETTING):
 		ProjectSettings.set_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false)
-		ProjectSettings.set_as_internal(AUTO_CONVERT_LIGHTMAP_SETTING, true)
+	# Discoverable under Project Settings > DirectStorage. Native defaults are
+	# also registered in register_types.cpp so exported/headless builds agree.
+	ProjectSettings.set_initial_value(AUTO_CONVERT_LIGHTMAP_SETTING, false)
+	ProjectSettings.add_property_info({
+		"name": AUTO_CONVERT_LIGHTMAP_SETTING,
+		"type": TYPE_BOOL,
+	})
+	ProjectSettings.set_as_basic(AUTO_CONVERT_LIGHTMAP_SETTING, true)
 
 	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
 		var fs := EditorInterface.get_resource_filesystem()
@@ -732,6 +742,7 @@ func _on_resources_reimported(sources: PackedStringArray) -> void:
 	if not Engine.is_editor_hint():
 		return
 	var auto_convert := bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false))
+	_lmbake_paths_cache_valid = false
 	for source in sources:
 		var ext := source.get_extension().to_lower()
 		if ext != "exr" and ext != "png":
@@ -759,28 +770,49 @@ func _convert_lightmap_import(source: String, cfg: ConfigFile) -> void:
 	_lightmap_conversion_in_flight[source] = true
 	cfg.set_value("remap", "importer", LAYERED_IMPORTER_NAME)
 	cfg.set_value("remap", "type", "Texture2DArray")
-	# params/slices and remap/uid are deliberately untouched so the bake's
-	## slice grid and the resource UID survive the round trip.
+	# Force Godot to drop its cached import result for the old importer.
+	cfg.set_value("remap", "importer_version", 0)
+	# Godot writes VRAM Compressed as 2 / Uncompressed as 3; this importer
+	# uses 0 / 1. Remap without touching the bake's slice grid or resource UID.
+	if cfg.has_section_key("params", "compress/mode"):
+		var mode := int(cfg.get_value("params", "compress/mode", 0))
+		if mode == 2:
+			cfg.set_value("params", "compress/mode", 0)
+		elif mode == 3:
+			cfg.set_value("params", "compress/mode", 1)
 	var err := cfg.save(source + ".import")
-	_lightmap_conversion_in_flight.erase(source)
 	if err != OK:
+		_lightmap_conversion_in_flight.erase(source)
 		push_error(LOG_PREFIX + "Failed to restore layered importer for '%s': %s" % [source, error_string(err)])
 		return
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null:
 		fs.reimport_files(PackedStringArray([source]))
+	# Keep the guard set until reimport has fired: the resulting
+	# resources_reimported signal must not re-enter this conversion.
+	_lightmap_conversion_in_flight.erase(source)
+
+
+## ResourceLoader dependencies of a .lmbake look like
+## "uid://...::Type::res://path.exr". Compare the parsed resource path, not a
+## suffix match, so an unrelated atlas with the same tail cannot trigger a
+## conversion.
+static func _dependency_resource_path(p_raw: String) -> String:
+	var parts := p_raw.split("::")
+	return parts[parts.size() - 1] if parts.size() > 0 else p_raw
 
 
 func _source_is_lightmap_dependency(source: String) -> bool:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs == null:
 		return false
-	var paths: Array[String] = []
-	_collect_lmbake_paths(fs.get_filesystem(), 0, paths)
-	for lmbake in paths:
+	if not _lmbake_paths_cache_valid:
+		_lmbake_paths_cache.clear()
+		_collect_lmbake_paths(fs.get_filesystem(), 0, _lmbake_paths_cache)
+		_lmbake_paths_cache_valid = true
+	for lmbake in _lmbake_paths_cache:
 		for dep in ResourceLoader.get_dependencies(lmbake):
-			var dep_path := str(dep)
-			if dep_path.ends_with(source) or dep_path == source:
+			if _dependency_resource_path(str(dep)) == source:
 				return true
 	return false
 

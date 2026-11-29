@@ -357,6 +357,69 @@ GDEX_TEST_T(texture_pipeline_common, build_gpu_upload_requests_layered, TAG_UNIT
 	GDEX_EXPECT_EQ(uploads[0]->get_uncompressed_size(), 2560u);
 }
 
+GDEX_TEST_T(texture_pipeline_common, chunked_layered_upload_units, TAG_UNIT) {
+	(void)ctx;
+	// H3 coverage: chunked layered chains must enumerate one row-band unit per
+	// chunk per subresource, with subresource = layer * mip_count + mip.
+	godot::PackedInt64Array mip_offsets;
+	mip_offsets.push_back(1024);
+	mip_offsets.push_back(2048);
+	godot::PackedInt32Array mip_sizes;
+	mip_sizes.push_back(512);
+	mip_sizes.push_back(512);
+	godot::PackedInt32Array mip_uncompressed;
+	mip_uncompressed.push_back(2048);
+	mip_uncompressed.push_back(2048);
+	godot::PackedInt32Array mip_row_pitches;
+	mip_row_pitches.push_back(256);
+	mip_row_pitches.push_back(256);
+	godot::PackedInt32Array mip_chunk_counts;
+	mip_chunk_counts.push_back(2);
+	mip_chunk_counts.push_back(2);
+	godot::PackedInt64Array chunk_offsets;
+	chunk_offsets.push_back(1024);
+	chunk_offsets.push_back(1280);
+	chunk_offsets.push_back(2048);
+	chunk_offsets.push_back(2304);
+	godot::PackedInt32Array chunk_compressed;
+	chunk_compressed.push_back(256);
+	chunk_compressed.push_back(256);
+	chunk_compressed.push_back(256);
+	chunk_compressed.push_back(256);
+	godot::PackedInt32Array chunk_uncompressed;
+	chunk_uncompressed.push_back(1024);
+	chunk_uncompressed.push_back(1024);
+	chunk_uncompressed.push_back(1024);
+	chunk_uncompressed.push_back(1024);
+
+	const godot::String file_path("res://chunked_layered.dstex");
+	godot::dsgd_texture_pipeline::GpuUploadPlanInput input;
+	input.file_path = &file_path;
+	input.width = 8;
+	input.height = 8;
+	input.pixel_format = static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+	input.mip_count = 1;
+	input.array_layers = 2;
+	input.chunked = true;
+	input.mip_offsets = &mip_offsets;
+	input.mip_sizes = &mip_sizes;
+	input.mip_uncompressed_sizes = &mip_uncompressed;
+	input.mip_row_pitches = &mip_row_pitches;
+	input.mip_chunk_counts = &mip_chunk_counts;
+	input.chunk_offsets = &chunk_offsets;
+	input.chunk_compressed_sizes = &chunk_compressed;
+	input.chunk_uncompressed_sizes = &chunk_uncompressed;
+
+	std::vector<godot::dsgd_texture_pipeline::GpuUploadUnit> units;
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::enumerate_gpu_upload_units(input, units));
+	GDEX_ASSERT_EQ(units.size(), static_cast<size_t>(4));
+	GDEX_EXPECT_EQ(units[0].subresource, 0u);
+	GDEX_EXPECT_EQ(units[1].subresource, 0u);
+	GDEX_EXPECT_EQ(units[2].subresource, 1u);
+	GDEX_EXPECT_EQ(units[3].subresource, 1u);
+	GDEX_EXPECT_EQ(godot::dsgd_texture_pipeline::count_gpu_upload_requests(input), static_cast<size_t>(4));
+}
+
 GDEX_TEST_T(texture_pipeline_common, build_gpu_destination_texture_format_layered, TAG_UNIT) {
 	(void)ctx;
 	godot::Ref<godot::RDTextureFormat> fmt = godot::dsgd_texture_pipeline::build_gpu_destination_texture_format(

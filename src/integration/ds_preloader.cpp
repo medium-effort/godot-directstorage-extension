@@ -191,7 +191,25 @@ DSPreloader::State &DSPreloader::state() {
 
 bool DSPreloader::is_engine_source_path(const String &p_path) {
 	String ext = p_path.get_extension().to_lower();
-	return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp";
+	if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp") {
+		return true;
+	}
+	if (ext != "exr") {
+		return false;
+	}
+	// A .exr can be a 2D HDRI or a layered LightmapGI atlas. Only the latter,
+	// imported through the DirectStorage 2D_ARRAY importer, is prewarmable.
+	const String import_path = p_path + String(".import");
+	if (!FileAccess::file_exists(import_path)) {
+		return false;
+	}
+	Ref<ConfigFile> cfg;
+	cfg.instantiate();
+	if (cfg.is_null() || cfg->load(import_path) != OK) {
+		return false;
+	}
+	String importer = cfg->get_value("remap", "importer", String());
+	return importer == "directstorage_texture_2d_array";
 }
 
 String DSPreloader::resolve_archive_path() {
@@ -331,7 +349,11 @@ bool DSPreloader::fill_from_dspkg(const String &p_engine_path, Payload &r_out) {
 	r_out.logical_height = (dspkg_logical_h != 0 && dspkg_logical_h != r_out.height) ? dspkg_logical_h : 0;
 	r_out.pixel_format = info["pixel_format"];
 	r_out.is_srgb = (bool)info.get("is_srgb", false) || DSTex::is_rd_format_srgb((int)r_out.pixel_format);
+	// DSPkg TOC mip_count is per-layer mips (DSTex v3 semantics); the layered
+	// descriptor carries the array depth. Both are needed to size subresources.
 	r_out.mip_count = info["mip_count"];
+	r_out.array_layers = info.has("depth_or_layers")
+			? static_cast<uint32_t>(info["depth_or_layers"]) : 1u;
 	r_out.is_v2 = (bool)info.get("has_gpu_metadata", false);
 	r_out.as_image_texture = (bool)info.get("as_image_texture", false);
 	r_out.compression_format = static_cast<uint8_t>(entry_compression_format);
@@ -595,8 +617,12 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 		if ((header_capabilities & DSTEX_CAP_LAYERED) != 0) {
 			// Layered subresource tables can be far longer than the fixed
 			// 16-slot header cache. The full validated header is re-read by
-			// payload_from_header(), so defer all table checks to it.
+			// payload_from_header(), so defer all table checks to it. Publish
+			// the populated scalar header before returning: leaving r_out at
+			// its zero value poisoned the cache and forced a re-open on every
+			// prewarm (the version==0 branch only masked the symptom).
 			filled.capabilities = header_capabilities;
+			r_out = filled;
 			return true;
 		}
 		// Each table entry is a uint32 and there are at most 16 of them, so the
@@ -755,6 +781,18 @@ bool DSPreloader::payload_from_header(const String &p_engine_path, const String 
 		const uint64_t entry_size = version == 1 ? sizeof(DSTexMipEntry) : sizeof(DSTexMipEntryV2);
 		uint64_t data_offset = dstex_header_size(version) +
 				entry_size * static_cast<uint64_t>(r_out.mip_count) * r_out.array_layers;
+		if (version == 3) {
+			// Chunk tables live between the mip table and the payload, exactly
+			// as in DSResourceFormatLoader::_load(). Omitting them shifted every
+			// chunked layered payload by total_chunk_entries * sizeof(entry).
+			uint64_t total_chunk_entries = 0;
+			for (int i = 0; i < r_out.mip_chunk_counts.size(); ++i) {
+				if (r_out.mip_chunk_counts[i] > 1) {
+					total_chunk_entries += static_cast<uint64_t>(r_out.mip_chunk_counts[i]);
+				}
+			}
+			data_offset += total_chunk_entries * sizeof(DSChunkEntry);
+		}
 		if (r_out.is_v2) {
 			data_offset = (data_offset + 511) & ~uint64_t(511);
 		}
@@ -3269,14 +3307,16 @@ bool DSPreloader::is_texture_pending(const String &p_path) {
 	return state().pending_paths.has(p_path);
 }
 
-Ref<Texture2D> DSPreloader::await_pending_texture(const String &p_path, uint32_t p_timeout_ms) {
+Ref<Texture> DSPreloader::await_pending_texture(const String &p_path, uint32_t p_timeout_ms) {
 	if (p_path.is_empty()) {
-		return Ref<Texture2D>();
+		return Ref<Texture>();
 	}
 
 	DSTextureCache *cache = DSTextureCache::get_singleton();
 	if (cache != nullptr) {
-		Ref<Texture2D> hit = cache->get_cached(p_path, DSTextureCache::CACHE_MODE_REUSE);
+		// Base-texture accessor: a prewarmed layered lightmap is a
+		// Texture2DArrayRD, which the 2D-only get_cached() wrapper cannot see.
+		Ref<Texture> hit = cache->get_cached_texture(p_path, DSTextureCache::CACHE_MODE_REUSE);
 		if (hit.is_valid()) {
 			return hit;
 		}
@@ -3302,9 +3342,9 @@ Ref<Texture2D> DSPreloader::await_pending_texture(const String &p_path, uint32_t
 		// than built here.
 		poll_completed(0, 0, 0, p_path);
 		if (cache != nullptr) {
-			return cache->get_cached(p_path, DSTextureCache::CACHE_MODE_REUSE);
+			return cache->get_cached_texture(p_path, DSTextureCache::CACHE_MODE_REUSE);
 		}
-		return Ref<Texture2D>();
+		return Ref<Texture>();
 	}
 
 	// On a worker thread: wait for the render thread (e.g. DSRuntime::_process)
@@ -3317,9 +3357,9 @@ Ref<Texture2D> DSPreloader::await_pending_texture(const String &p_path, uint32_t
 		lock.unlock();
 		DSTextureCache *post_cache = DSTextureCache::get_singleton();
 		if (post_cache != nullptr) {
-			return post_cache->get_cached(p_path, DSTextureCache::CACHE_MODE_REUSE);
+			return post_cache->get_cached_texture(p_path, DSTextureCache::CACHE_MODE_REUSE);
 		}
-		return Ref<Texture2D>();
+		return Ref<Texture>();
 	}
 
 	s.pending_cv.wait_for(lock, std::chrono::milliseconds(p_timeout_ms), [&s, &p_path, entry_generation]() {
@@ -3330,7 +3370,7 @@ Ref<Texture2D> DSPreloader::await_pending_texture(const String &p_path, uint32_t
 
 	lock.unlock();
 	if (shut_down) {
-		return Ref<Texture2D>();
+		return Ref<Texture>();
 	}
 	if (timed_out) {
 		UtilityFunctions::print_verbose(String(dsgd_log::EXTENSION_PREFIX) + "await_pending_texture timed out waiting for '", p_path, "' after ", (int64_t)p_timeout_ms, " ms; falling through to cache/CPU path.");
@@ -3339,9 +3379,9 @@ Ref<Texture2D> DSPreloader::await_pending_texture(const String &p_path, uint32_t
 	// down while this thread waited on pending_cv.
 	DSTextureCache *post_cache = DSTextureCache::get_singleton();
 	if (post_cache != nullptr) {
-		return post_cache->get_cached(p_path, DSTextureCache::CACHE_MODE_REUSE);
+		return post_cache->get_cached_texture(p_path, DSTextureCache::CACHE_MODE_REUSE);
 	}
-	return Ref<Texture2D>();
+	return Ref<Texture>();
 }
 
 } // namespace godot

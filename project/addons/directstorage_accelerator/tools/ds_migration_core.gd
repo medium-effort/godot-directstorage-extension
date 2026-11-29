@@ -20,10 +20,12 @@ extends RefCounted
 ## handled by callers (ds_migration_dialog.gd).
 
 const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
+const LAYERED_IMPORTER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_layered_importer.gd")
 const TARGET_IMPORTER := "directstorage_texture"
 const LAYERED_IMPORTER := "directstorage_texture_2d_array"
 const LAYERED_TYPE := "Texture2DArray"
 const TARGET_VERSION := IMPORTER.FORMAT_VERSION
+const LAYERED_IMPORTER_VERSION := LAYERED_IMPORTER_SCRIPT.FORMAT_VERSION
 const SCHEMA := 1
 const SUPPORTED_EXTS := ["png", "jpg", "jpeg", "webp", "tga", "dds", "exr"]
 const SKIP_DIRS := [".godot", ".git", ".migration_backup"]
@@ -428,6 +430,15 @@ static func action_mode_for_entry(entry: Dictionary, action: int) -> String:
 # Project Scanning & Asset Classification
 # ==============================================================================
 
+## Serializes a ConfigFile value back into .import syntax. String values must
+## stay quoted; str() alone would turn "...=sRGB" into an unquoted identifier.
+static func _import_value_to_string(p_value: Variant) -> String:
+	if p_value is String:
+		var escaped := str(p_value).replace("\\", "\\\\").replace("\"", "\\\"")
+		return "\"" + escaped + "\""
+	return str(p_value)
+
+
 ## Scans the project from res:// and classifies every supported image file.
 ## Returns an array of entry dictionaries sorted alphabetically by source path.
 static func scan(excludes: Array = []) -> Array[Dictionary]:
@@ -499,14 +510,38 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 		# already-converted layered sidecar). Keep every params key, including
 		# slices/horizontal and slices/vertical, and retarget only remap.
 		if importer == "2d_array_texture" or importer == LAYERED_IMPORTER:
+			if importer == LAYERED_IMPORTER and iver == LAYERED_IMPORTER_VERSION:
+				plan.append({
+					"source": src_res,
+					"mode": "up_to_date",
+					"base_mode": "up_to_date",
+					"eligible": false,
+					"reason": "Already on DirectStorage Texture2DArray",
+					"importer": importer,
+					"importer_version": iver,
+					"uid": uid,
+					"old_dests": old_dests,
+					"mapped_params": {},
+				})
+				continue
 			var layered_params := {}
 			if cp.has_section("params"):
 				for k in cp.get_section_keys("params"):
-					layered_params[k] = str(cp.get_value("params", k, ""))
+					layered_params[k] = _import_value_to_string(cp.get_value("params", k, ""))
+			# Godot's VRAM Compressed/Uncompressed (2/3) maps onto this
+			# importer's 0/1; leave other values untouched.
+			if layered_params.has("compress/mode"):
+				var mode_text := str(layered_params["compress/mode"]).strip_edges().trim_prefix("\"").trim_suffix("\"")
+				var mode := int(mode_text)
+				if mode == 2:
+					layered_params["compress/mode"] = "0"
+				elif mode == 3:
+					layered_params["compress/mode"] = "1"
 			layered_params["__layered_target"] = "true"
 			plan.append({
 				"source": src_res,
 				"mode": "adopt",
+				"base_mode": "adopt",
 				"eligible": true,
 				"reason": "Layered lightmap atlas -> DirectStorage Texture2DArray",
 				"importer": importer,
@@ -515,6 +550,24 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				"old_dests": old_dests,
 				"mapped_params": layered_params,
 				"target_importer": LAYERED_IMPORTER,
+				"expected_version": LAYERED_IMPORTER_VERSION,
+			})
+			continue
+
+		# A plain .exr is usually a 2D HDRI/skybox. The 2D DS importer does not
+		# recognize exr, so never route it to directstorage_texture.
+		if ext == "exr":
+			plan.append({
+				"source": src_res,
+				"mode": "skip",
+				"base_mode": "skip",
+				"eligible": false,
+				"reason": "2D .exr is not supported by the DirectStorage 2D importer",
+				"importer": importer,
+				"importer_version": iver,
+				"uid": uid,
+				"old_dests": old_dests,
+				"mapped_params": {},
 			})
 			continue
 
@@ -522,7 +575,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 			var params := {}
 			if cp.has_section("params"):
 				for k in cp.get_section_keys("params"):
-					params[k] = str(cp.get_value("params", k, ""))
+					params[k] = _import_value_to_string(cp.get_value("params", k, ""))
 
 			var mapped_res: Array
 			if ext == "dds":
@@ -760,7 +813,9 @@ static func rewrite_import(raw: PackedByteArray, mode: String, mapped_params: Di
 	var layered_target := str(mapped_params.get("__layered_target", "")) == "true"
 	var target_importer_name := LAYERED_IMPORTER if layered_target else TARGET_IMPORTER
 	var target_type := LAYERED_TYPE if layered_target else "Texture2D"
-	var target_params := DS_DEFAULTS.duplicate()
+	# Layered sidecars keep only their own 2d_array-style params. Seeding from
+	# the 2D DS_DEFAULTS injected unrelated compression/* keys into them.
+	var target_params := {} if layered_target else DS_DEFAULTS.duplicate()
 	for k in mapped_params.keys():
 		if k != "__layered_target":
 			target_params[k] = str(mapped_params[k])
@@ -949,10 +1004,11 @@ static func verify_migration(entries: Array) -> Array[Dictionary]:
 
 		var checks: Array[String] = []
 		var expected_importer := str(e.get("target_importer", TARGET_IMPORTER))
+		var expected_version := int(e.get("expected_version", TARGET_VERSION))
 		if importer != expected_importer:
 			checks.append("importer=%s (expected %s)" % [importer, expected_importer])
-		if iver != TARGET_VERSION:
-			checks.append("importer_version=%d (expected %d)" % [iver, TARGET_VERSION])
+		if iver != expected_version:
+			checks.append("importer_version=%d (expected %d)" % [iver, expected_version])
 		if not str(e.get("uid", "")).is_empty() and uid != str(e.get("uid", "")):
 			checks.append("UID changed")
 		if dests.is_empty():
