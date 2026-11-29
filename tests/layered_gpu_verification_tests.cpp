@@ -56,6 +56,10 @@ godot::String fixture_path() {
 	return godot::String("user://layered_gpu_verification.dstex");
 }
 
+godot::String chunked_fixture_path() {
+	return godot::String("user://layered_gpu_chunked_verification.dstex");
+}
+
 } // namespace
 
 GDEX_TEST_ASYNC_T(layered_gpu, gdeflate_upload_readback_every_layer,
@@ -171,6 +175,121 @@ GDEX_TEST_ASYNC_T(layered_gpu, gdeflate_upload_readback_every_layer,
 
 	// One frame for the GPU validation layer / render graph to settle before
 	// readback, then compare every layer against its authored pattern.
+	co_await ctx.await_frames(2);
+	for (int layer = 0; layer < kLayers; ++layer) {
+		const godot::PackedByteArray actual = rd->texture_get_data(tex_rid, static_cast<uint32_t>(layer));
+		GDEX_ASSERT_EQ(actual.size(), kLayerBytes);
+		const godot::PackedByteArray expected = layer_pattern(layer);
+		GDEX_EXPECT_EQ(std::memcmp(actual.ptr(), expected.ptr(), static_cast<size_t>(kLayerBytes)), 0);
+	}
+	godot::DSTextureCache::release_owned_rid(tex_rid);
+#endif
+}
+
+GDEX_TEST_ASYNC_T(layered_gpu, chunked_layered_upload_readback_every_layer,
+		TAG_ASYNC | TAG_INTEGRATION | TAG_SLOW) {
+#if !defined(_WIN32)
+	(void)ctx;
+	GDEX_SKIP("D3D12 layered GPU verification requires Windows.");
+	co_return;
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr || !ds->initialize_ds() || !ds->is_d3d12_backend() ||
+			!ds->is_gpu_decompression_enabled()) {
+		GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver).");
+		co_return;
+	}
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	godot::RenderingDevice *rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+	if (rd == nullptr || !rs->is_on_render_thread()) {
+		GDEX_SKIP("Layered GPU verification needs a D3D12 RenderingDevice on the render thread.");
+		co_return;
+	}
+
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int i = 0; i < kLayers; ++i) {
+		layers.push_back(layer_pattern(i));
+	}
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	const godot::String path = chunked_fixture_path();
+	// 1 KiB chunks force a multi-chunk table for every 16 KiB layer.
+	GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
+			path, layers, kWidth, kHeight, godot::Image::FORMAT_RGBA8, 1, 1,
+			false, false, 1)), static_cast<int64_t>(godot::OK));
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	ctx.add_teardown([ps, ds]() {
+		if (ds != nullptr) {
+			ds->shutdown_ds();
+		}
+		godot::DirAccess::remove_absolute(ps != nullptr
+				? ps->globalize_path(chunked_fixture_path()) : chunked_fixture_path());
+	});
+
+	const godot::Dictionary header = writer->read_header(path);
+	GDEX_ASSERT_FALSE(header.is_empty());
+	GDEX_ASSERT_TRUE(static_cast<bool>(header.get("chunked", false)));
+
+	godot::Ref<godot::RDTextureFormat> fmt =
+			godot::dsgd_texture_pipeline::build_gpu_destination_texture_format(
+					kWidth, kHeight, static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM), 1, kLayers);
+	godot::Ref<godot::RDTextureView> view;
+	view.instantiate();
+	const godot::RID tex_rid = ds->create_destination_texture(fmt, view);
+	GDEX_ASSERT_TRUE(tex_rid.is_valid());
+	const uint64_t native_format = rd->get_driver_resource(
+			godot::RenderingDevice::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, tex_rid, 0);
+	GDEX_ASSERT_NE(native_format, uint64_t(0));
+
+	godot::PackedInt64Array mip_offsets = header.get("mip_offsets", godot::PackedInt64Array());
+	godot::PackedInt32Array mip_sizes = header.get("mip_sizes", godot::PackedInt32Array());
+	godot::PackedInt32Array mip_uncompressed = header.get("mip_uncompressed_sizes", godot::PackedInt32Array());
+	godot::PackedInt32Array mip_pitches = header.get("mip_row_pitches", godot::PackedInt32Array());
+	godot::PackedInt32Array mip_chunk_counts = header.get("mip_chunk_counts", godot::PackedInt32Array());
+	godot::PackedInt64Array chunk_offsets = header.get("chunk_offsets", godot::PackedInt64Array());
+	godot::PackedInt32Array chunk_compressed = header.get("chunk_compressed_sizes", godot::PackedInt32Array());
+	godot::PackedInt32Array chunk_uncompressed = header.get("chunk_uncompressed_sizes", godot::PackedInt32Array());
+
+	godot::dsgd_texture_pipeline::GpuUploadPlanInput plan;
+	plan.file_path = &path;
+	plan.width = kWidth;
+	plan.height = kHeight;
+	plan.pixel_format = static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+	plan.mip_count = 1;
+	plan.array_layers = kLayers;
+	plan.chunked = true;
+	plan.compression_format = static_cast<uint8_t>(
+			static_cast<int>(header.get("compression_format",
+					static_cast<int>(godot::DSCompressionFormat::GDEFLATE))));
+	plan.mip_offsets = &mip_offsets;
+	plan.mip_sizes = &mip_sizes;
+	plan.mip_uncompressed_sizes = &mip_uncompressed;
+	plan.mip_row_pitches = &mip_pitches;
+	plan.mip_chunk_counts = &mip_chunk_counts;
+	plan.chunk_offsets = &chunk_offsets;
+	plan.chunk_compressed_sizes = &chunk_compressed;
+	plan.chunk_uncompressed_sizes = &chunk_uncompressed;
+
+	godot::Vector<godot::Ref<godot::DSRequest>> uploads;
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(
+			plan, tex_rid, native_format, uploads));
+	// One row-band request per chunk per layer, not a single whole-array one.
+	GDEX_EXPECT_GT(uploads.size(), kLayers);
+	bool submitted = true;
+	for (int i = 0; i < uploads.size(); ++i) {
+		if (!ds->enqueue_request(uploads[i], false)) {
+			submitted = false;
+		}
+	}
+	GDEX_ASSERT_TRUE(submitted);
+	ds->flush_batch();
+	GDEX_EXPECT_TRUE(ds->wait_for_completion(5000));
+	ds->collect_completed_results();
+	for (int i = 0; i < uploads.size(); ++i) {
+		GDEX_EXPECT_EQ(static_cast<int64_t>(uploads[i]->get_status()),
+				static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+	}
+
 	co_await ctx.await_frames(2);
 	for (int layer = 0; layer < kLayers; ++layer) {
 		const godot::PackedByteArray actual = rd->texture_get_data(tex_rid, static_cast<uint32_t>(layer));

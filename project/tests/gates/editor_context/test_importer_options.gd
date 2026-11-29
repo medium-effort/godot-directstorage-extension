@@ -230,6 +230,46 @@ func _run() -> void:
 	_check(int(migrated_resolved["color_space"]) == 1, "new keys keep the stored color space")
 	_check(int(migrated_resolved["compress_source"]) == Image.COMPRESS_SOURCE_SRGB, "new channel pack selects the sRGB source")
 
+	_test_layered_importer()
+
+
+func _test_layered_importer() -> void:
+	var layered_importer := ResourceImporterDirectStorageTexture2DArray.new()
+	var options := _defaults(layered_importer._get_import_options("", 0))
+	options["compression/gdeflate_level"] = 0 # raw footprints, no codec round-trip
+
+	# Two-slice stacked sheet: layers are sliced horizontally.
+	var sheet_path := TMP_DIR + "/layered_sheet.png"
+	_make_png(sheet_path, 64, 64, Image.FORMAT_RGBA8, false)
+	var generated: Array[String] = []
+	options["slices/horizontal"] = 2
+	options["slices/vertical"] = 1
+	var error: Error = layered_importer._import(sheet_path, TMP_DIR + "/layered_two", options, [], generated)
+	_check(error == OK, "layered importer accepts a 2-slice sheet (%s)" % error_string(error))
+	if error == OK and not generated.is_empty():
+		_cleanup.append(generated[0])
+		var dstex = ClassDB.instantiate("DSTex")
+		var header: Dictionary = dstex.read_header(generated[0])
+		_check(int(header.get("depth_or_layers", 0)) == 2, "layered import depth is 2")
+		_check(int(header.get("texture_type", 0)) == 1, "layered import is a 2D_ARRAY")
+		_check(int(header.get("width", 0)) == 32, "layered import slice width is 32")
+		_check(int(header.get("height", 0)) == 64, "layered import slice height is 64")
+
+	# One-slice LightmapGI atlas stays a 2D_ARRAY container.
+	var single_path := TMP_DIR + "/layered_single.png"
+	_make_png(single_path, 64, 64, Image.FORMAT_RGBA8, false)
+	var single_generated: Array[String] = []
+	options["slices/horizontal"] = 1
+	options["slices/vertical"] = 1
+	error = layered_importer._import(single_path, TMP_DIR + "/layered_one", options, [], single_generated)
+	_check(error == OK, "layered importer accepts a 1-slice atlas (%s)" % error_string(error))
+	if error == OK and not single_generated.is_empty():
+		_cleanup.append(single_generated[0])
+		var dstex2 = ClassDB.instantiate("DSTex")
+		var header2: Dictionary = dstex2.read_header(single_generated[0])
+		_check(int(header2.get("depth_or_layers", 0)) == 1, "one-slice import depth is 1")
+		_check(int(header2.get("texture_type", 0)) == 1, "one-slice import is a 2D_ARRAY")
+
 
 func _defaults(options: Array) -> Dictionary:
 	var result := {}

@@ -126,6 +126,24 @@ bool write_npot_v3_dstex(const char *p_path) {
 	return err == godot::OK;
 }
 
+bool write_layered_loader_dstex(const char *p_path) {
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	if (dstex.is_null()) {
+		return false;
+	}
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int layer = 0; layer < 2; ++layer) {
+		godot::PackedByteArray data = make_pattern_payload(LOADER_PAYLOAD_SIZE);
+		for (int64_t i = 0; i < data.size(); ++i) {
+			data[i] = static_cast<uint8_t>((data[i] + layer * 17) & 0xFF);
+		}
+		layers.push_back(data);
+	}
+	return dstex->write_layered_to_file(godot::String(p_path), layers,
+			LOADER_TEX_WIDTH, LOADER_TEX_HEIGHT, godot::Image::FORMAT_RGBA8, 1) == godot::OK;
+}
+
 void remove_user_file(const char *p_path) {
 	godot::Ref<godot::DirAccess> dir = godot::DirAccess::open("user://");
 	if (dir.is_valid()) {
@@ -161,11 +179,13 @@ void shutdown_ds_singleton() {
 // later resolve, and the copy has reported success over live scan windows.
 // On failure the exact step is logged so a locked destination is
 // distinguishable from a corrupt one.
-bool stage_textures_dspkg(::gdextest::TestContext &ctx, const char *p_dstex_path, const char *p_dspkg_path, const char *p_virtual_path, bool p_release_context = true, const char *p_second_virtual_path = nullptr, bool p_write_npot_v3 = false) {
+bool stage_textures_dspkg(::gdextest::TestContext &ctx, const char *p_dstex_path, const char *p_dspkg_path, const char *p_virtual_path, bool p_release_context = true, const char *p_second_virtual_path = nullptr, bool p_write_npot_v3 = false, bool p_write_layered = false) {
 	if (p_release_context) {
 		shutdown_ds_singleton();
 	}
-	if (p_write_npot_v3 ? !write_npot_v3_dstex(p_dstex_path) : !write_loose_dstex(p_dstex_path)) {
+	const bool source_ok = p_write_layered ? write_layered_loader_dstex(p_dstex_path)
+			: (p_write_npot_v3 ? write_npot_v3_dstex(p_dstex_path) : write_loose_dstex(p_dstex_path));
+	if (!source_ok) {
 		return false;
 	}
 	godot::Ref<godot::DSPkg> builder;
@@ -694,6 +714,76 @@ GDEX_TEST_T(loader, load_layered_dstex_returns_texture2darray, TAG_INTEGRATION) 
 	godot::Ref<godot::Texture2DArray> cpu_array = layered;
 	godot::Ref<godot::Texture2DArrayRD> rd_array = layered;
 	GDEX_EXPECT_TRUE(cpu_array.is_valid() || rd_array.is_valid());
+	remove_user_file(dstex_path);
+}
+
+GDEX_TEST_T(loader, archived_layered_entry_loads_as_texture2darray, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_loader_archived_layered.dstex";
+	const char *dspkg_path = "user://gdextest_loader_archived_layered.dspkg";
+	const char *virtual_path = "res://gdextest_loader_archived_layered_atlas.dstex";
+	if (!stage_textures_dspkg(ctx, dstex_path, dspkg_path, virtual_path, true, nullptr, false, true)) {
+		remove_user_file(dstex_path);
+		remove_user_file(dspkg_path);
+		GDEX_ABORT_TEST("layered textures.dspkg staging failed");
+	}
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	if (ps) {
+		ps->set_setting("dsgd_extension/force_archive_resolution", true);
+	}
+	ctx.add_teardown([ps]() {
+		if (ps) {
+			ps->set_setting("dsgd_extension/force_archive_resolution", false);
+		}
+	});
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	// The archive path must report and return an array, not a Texture2D.
+	GDEX_EXPECT_TRUE(loader->_get_resource_type(godot::String(virtual_path)) ==
+			godot::String("Texture2DArray"));
+	const godot::Variant result = loader->_load(godot::String(virtual_path), godot::String(""),
+			false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> layered(result);
+	GDEX_ASSERT_TRUE(layered.is_valid());
+	GDEX_EXPECT_EQ(layered->get_layers(), 2);
+	GDEX_EXPECT_EQ(layered->get_width(), LOADER_TEX_WIDTH);
+	GDEX_EXPECT_EQ(layered->get_height(), LOADER_TEX_HEIGHT);
+
+	godot::Error err = godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
+	(void)err;
+	remove_user_file(dstex_path);
+	remove_user_file(dspkg_path);
+}
+
+GDEX_TEST_T(loader, layered_cache_mode_reuse_returns_same_ref, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_loader_layered_reuse.dstex";
+	GDEX_ASSERT_TRUE(write_layered_loader_dstex(dstex_path));
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	const godot::String res_path(dstex_path);
+	godot::Ref<godot::TextureLayered> first(
+			loader->_load(res_path, godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_REUSE));
+	GDEX_ASSERT_TRUE(first.is_valid());
+	godot::Ref<godot::TextureLayered> second(
+			loader->_load(res_path, godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_REUSE));
+	GDEX_ASSERT_TRUE(second.is_valid());
+	// C2: the REUSE path must find the layered texture through the base accessor.
+	GDEX_EXPECT_TRUE(first.ptr() == second.ptr());
+	godot::Ref<godot::Texture> cached = cache->get_cached_texture(
+			res_path, godot::DSTextureCache::CACHE_MODE_REUSE);
+	GDEX_ASSERT_TRUE(cached.is_valid());
+	GDEX_EXPECT_TRUE(cached.ptr() == first.ptr());
+	GDEX_EXPECT_FALSE(cache->get_cached(res_path, godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+
 	remove_user_file(dstex_path);
 }
 
