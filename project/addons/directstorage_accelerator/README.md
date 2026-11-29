@@ -224,7 +224,7 @@ The exporter supports **Windows, Linux, and macOS** desktop presets, adding **ei
 
 - **`dsgd_extension/verify_pack_on_export`** (`bool`, default: `true`)
 
-  Scans a protected standalone `.pck` after export to verify its header, non-empty directory, and absence of plaintext key-file magic (`PACK_VERIFY status=ok`). Embedded PCKs print `status=unverified`; turning this off prints `status=skipped` with a warning and leaves the build unverified.
+  Scans a protected export after export to verify its header, non-empty directory, and absence of plaintext key-file magic (`PACK_VERIFY status=ok`). Both standalone `.pck` files and executables with an embedded PCK are scanned; for an embedded pack the scanner reads the pack slice through the trailer at the end of the binary. Only a pack shape that cannot be resolved is reported `status=unverified`. Turning this off prints `status=skipped` with a warning and leaves the build unverified.
 
 - **`dsgd_extension/enforce_archive_pairing`** (`bool`, default: `true`)
 

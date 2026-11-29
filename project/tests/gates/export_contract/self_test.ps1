@@ -101,7 +101,7 @@ Add-Assert 'subset_typo_partial_allowed.still_fails' (($r4.ExitCode -eq 1) -and 
 
 # ---- 13-15: a subset run that really executed a case is partial, not PASS.
 Write-Output ''
-Write-Output '[test] run 5: -Only key_scan_control (a case really runs, 22 of 23 cases do not)'
+Write-Output '[test] run 5: -Only key_scan_control (a case really runs, most cases do not)'
 $r5 = Invoke-GateRun 'subset_healthy_default' @('-Only', 'key_scan_control', '-WorkRoot', (Join-Path $OutRoot 'r5'))
 Add-Assert 'subset_healthy_default.exit_one' ($r5.ExitCode -eq 1) ('exit=' + $r5.ExitCode)
 Add-Assert 'subset_healthy_default.fails_closed' ($r5.Output -match '(?m)^\[gate\] RESULT FAIL coverage_incomplete') 'an incomplete subset must fail'

@@ -24,8 +24,9 @@ You get the strongest configuration by doing five things in this order:
 4. **Export.** The add-on generates a fresh archive key, builds the archive with it, and injects it
    into the encrypted PCK.
 5. **Boot the exported player and check the pack scan.** A build counts as protected only after the
-   export's own pack scan passes. For a standalone `.pck` preset the export performs that scan; for
-   an embedded PCK it prints `status=unverified`, so the scan below is still yours to run.
+   export's own pack scan passes. The export scans the pack for both standalone `.pck` presets and
+   embedded PCK executables (`PACK_VERIFY status=ok ... file=<exe>`), so the scan below is an
+   independent second opinion rather than a substitute for an unverified export.
 
 ---
 
@@ -229,9 +230,10 @@ Export normally. During the export the add-on:
 5. skips each bundled texture payload from the PCK,
 6. reopens the written archive with the generated key and id as a writer round-trip, and reports
    `Writer round-trip verified`,
-7. reads the written `.pck` back and verifies its header, non-empty directory and absence of the
-   key-file magic, printing `PACK_VERIFY status=ok ... file=<pack>` (an embedded PCK prints
-   `status=unverified` with a warning).
+7. reads the written pack back and verifies its header, non-empty directory and absence of the
+   key-file magic, printing `PACK_VERIFY status=ok ... file=<pack>`. For an embedded PCK the file is
+   the executable (or its temporary export name); the scanner finds the pack through the trailer at
+   the end of the binary. Only a shape that cannot be resolved stays `status=unverified`.
 
 The export option `dsgd_extension/verify_pack_on_export` (enabled by default) controls step 7. When
 turned off, the export prints `PACK_VERIFY status=skipped reason=disabled_by_setting` with a warning
@@ -264,14 +266,17 @@ cannot append user arguments. The full field and switch reference, the failure r
 ordering case that produces no line at all are in
 [verifying-an-exported-build.md](verifying-an-exported-build.md).
 
-Then scan the pack. The scanner ships with the add-on, so there is nothing to copy:
+Then scan the pack. The scanner ships with the add-on, so there is nothing to copy. Point it at the
+standalone pack, or directly at an executable with an embedded pack:
 
 ```text
 godot --headless --path <your-project> --script res://addons/directstorage_accelerator/tools/dspkg_pack_scan.gd -- --pack "<export-dir>/game.pck"
+godot --headless --path <your-project> --script res://addons/directstorage_accelerator/tools/dspkg_pack_scan.gd -- --pack "<export-dir>/game.exe"
 ```
 
-In the editor, the same scan is **Project > Tools > dsgd Tools... (DirectStorage) > Verify exported pack (DSPkg)...**. It needs neither the
-add-on binary nor a key to run: it only reads the pack you point it at.
+In the editor, the same scan is **Project > Tools > dsgd Tools... (DirectStorage) > Verify exported pack (DSPkg)...**. The file dialog
+accepts `.pck`, `.exe`, and all files for other desktop binaries. It needs neither the add-on binary
+nor a key to run: it only reads the pack you point it at.
 
 Require:
 

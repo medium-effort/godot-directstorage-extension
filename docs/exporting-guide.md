@@ -14,7 +14,7 @@ Make sure the following are in place before exporting:
 
 1. **Plugin enabled (`DSRuntime` autoload):** Keep the **dsgd - Unofficial DirectStorage binding** plugin enabled in **Project Settings > Plugins** so the `DSRuntime` autoload remains registered in `project.godot`. Exported builds depend on `DSRuntime` to locate and open `textures.dspkg` at startup and drive asynchronous prewarm.
 2. **DirectStorage runtime installed (Windows):** On Windows, install `dstorage.dll` and `dstoragecore.dll` via **Project > Tools > dsgd Tools... (DirectStorage) > Manage DirectStorage Runtime...** before exporting. These DLLs and their license texts are not bundled in the repository; Godot's GDExtension exporter copies them from `addons/directstorage_accelerator/bin/` into the export directory automatically.
-3. **Separate `.pck` export:** Use a standard separate `.pck` export (leave **Binary Format > Embed PCK** off). Full Embed PCK support is still on the roadmap, and protected embedded exports cannot be pack-verified automatically.
+3. **Pack layout:** A standard separate `.pck` export works as before. **Binary Format > Embed PCK** is also supported on desktop: Godot merges the executable and pack into one binary, while `textures.dspkg` must still ship as a separate physical file beside the executable. Do not put the `.dspkg` inside `res://`; it would break the Win32 DirectStorage file handle and DMA path. Both plaintext and protected embedded packs are scanned on export when `verify_pack_on_export` is on, and the editor scan dialog accepts the executable directly.
 
 ---
 

@@ -151,6 +151,112 @@ func test_chunk_boundary_needle_detection() -> void:
 	assert_eq(res.get("reason"), "key_magic_found")
 
 
+func _write_embedded(path: String, prefix: PackedByteArray, flags: int, entry_count: int, body: PackedByteArray, pack_size_override: int = -1, pack_magic_override: int = 0x43504447) -> int:
+	var pack_path := TMP_DIR.path_join("_inner.pck")
+	_write_pack(pack_path, flags, entry_count, body)
+	var pack_bytes := FileAccess.get_file_as_bytes(pack_path)
+	if pack_magic_override != 0x43504447 and pack_bytes.size() >= 4:
+		pack_bytes[0] = pack_magic_override & 0xFF
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	assert_not_null(f, "open embedded exe %s for write" % path)
+	f.store_buffer(prefix)
+	f.store_buffer(pack_bytes)
+	f.store_64(pack_bytes.size() if pack_size_override < 0 else pack_size_override)
+	f.store_32(0x43504447)
+	f.close()
+	return pack_bytes.size()
+
+
+func test_embedded_pack_verdicts_and_prefix_isolation() -> void:
+	var needle := _needle()
+	var prefix := PackedByteArray()
+	prefix.resize(32)
+	for i in needle.size():
+		prefix[4 + i] = needle[i]
+	var clean_body := PackedByteArray()
+	clean_body.resize(64)
+	clean_body.fill(0x5A)
+
+	var p_clean := TMP_DIR.path_join("embedded_clean.exe")
+	var pack_size := _write_embedded(p_clean, prefix, 0, 1, clean_body)
+	var r1: Dictionary = VerifyScript.verify_pack(p_clean)
+	assert_true(r1.get("ok"), "clean embedded pack must pass despite needle in the exe prefix")
+	assert_eq(r1.get("status"), "ok")
+	assert_eq(r1.get("reason"), "none")
+	assert_eq(r1.get("entries"), 1)
+	assert_eq(r1.get("bytes"), pack_size)
+
+	var leak_body := clean_body.duplicate()
+	for i in needle.size():
+		leak_body[16 + i] = needle[i]
+	var p_leak := TMP_DIR.path_join("embedded_leak.exe")
+	_write_embedded(p_leak, prefix, 0, 1, leak_body)
+	var r2: Dictionary = VerifyScript.verify_pack(p_leak)
+	assert_false(r2.get("ok"))
+	assert_eq(r2.get("reason"), "key_magic_found")
+
+	var p_enc := TMP_DIR.path_join("embedded_dir_encrypted.exe")
+	_write_embedded(p_enc, prefix, 1, 1, PackedByteArray())
+	var r3: Dictionary = VerifyScript.verify_pack(p_enc)
+	assert_true(r3.get("ok"))
+	assert_eq(r3.get("dir_encrypted"), "true")
+
+	# Corrupt fixtures use a needle-free prefix: with no recognisable pack the
+	# scanner falls back to the whole file, where a leaked prefix needle would
+	# correctly outrank the bad-header verdict.
+	var clean_prefix := PackedByteArray()
+	clean_prefix.resize(32)
+	var p_bad_size := TMP_DIR.path_join("embedded_bad_size.exe")
+	_write_embedded(p_bad_size, clean_prefix, 0, 1, clean_body, 40)
+	var r4: Dictionary = VerifyScript.verify_pack(p_bad_size)
+	assert_false(r4.get("ok"))
+	assert_eq(r4.get("reason"), "bad_header")
+
+	var p_bad_magic := TMP_DIR.path_join("embedded_bad_magic.exe")
+	_write_embedded(p_bad_magic, clean_prefix, 0, 1, clean_body, -1, 0x00)
+	var r5: Dictionary = VerifyScript.verify_pack(p_bad_magic)
+	assert_false(r5.get("ok"))
+	assert_eq(r5.get("reason"), "bad_header")
+
+	var p_no_trailer := TMP_DIR.path_join("plain_executable.exe")
+	var plain := PackedByteArray()
+	plain.resize(1000)
+	plain.fill(0x90)
+	var f6 := FileAccess.open(p_no_trailer, FileAccess.WRITE)
+	assert_not_null(f6, "open plain exe for write")
+	f6.store_buffer(plain)
+	f6.close()
+	var r6: Dictionary = VerifyScript.verify_pack(p_no_trailer)
+	assert_false(r6.get("ok"))
+	assert_eq(r6.get("reason"), "bad_header")
+
+
+func test_embedded_pack_step_reports_pack_slice_only() -> void:
+	var prefix := PackedByteArray()
+	prefix.resize(32)
+	var clean_body := PackedByteArray()
+	clean_body.resize(64)
+	clean_body.fill(0x5A)
+	var p_clean := TMP_DIR.path_join("embedded_step.exe")
+	var pack_size := _write_embedded(p_clean, prefix, 0, 1, clean_body)
+
+	var core: RefCounted = ScanCore.new()
+	var opened: Dictionary = core.call("start", p_clean)
+	assert_true(opened.get("ok", false), "embedded exe opens")
+	var progress: Dictionary = {}
+	var guard := 0
+	while guard < 256:
+		progress = core.call("step", 64)
+		guard += 1
+		if bool(progress.get("done", false)):
+			break
+	assert_true(bool(progress.get("done", false)), "stepping finishes")
+	assert_eq(progress.get("scanned"), pack_size)
+	assert_eq(progress.get("size"), pack_size)
+	assert_true(bool((core.call("get_verdict") as Dictionary).get("ok", false)))
+	core.call("close")
+
+
 static func _capture(text: String, pattern: String) -> String:
 	var regex := RegEx.new()
 	if regex.compile(pattern) != OK:

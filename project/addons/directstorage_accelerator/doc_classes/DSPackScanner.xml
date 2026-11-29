@@ -21,5 +21,13 @@
 			<param index="1" name="needle" type="PackedByteArray" />
 			<description>Scans [param path] in 4 MiB chunks using a single reusable buffer and returns a dictionary with keys [code]ok[/code] ([bool]), [code]found[/code] ([bool]), and [code]size[/code] ([int]).</description>
 		</method>
+		<method name="file_range_contains_bytes" qualifiers="static">
+			<return type="Dictionary" />
+			<param index="0" name="path" type="String" />
+			<param index="1" name="needle" type="PackedByteArray" />
+			<param index="2" name="offset" type="int" />
+			<param index="3" name="length" type="int" />
+			<description>Scans only the byte range starting at [param offset] and spanning [param length] bytes of [param path]. Used to check an embedded pack inside an executable without matching bytes in the template prefix or trailer. An out-of-bounds or negative range returns [code]ok = false[/code]; a valid range returns [code]size = length[/code] and [code]found[/code] reporting whether [param needle] occurs in the slice.</description>
+		</method>
 	</methods>
 </class>

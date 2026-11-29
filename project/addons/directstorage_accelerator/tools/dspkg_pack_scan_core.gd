@@ -31,8 +31,9 @@ extends RefCounted
 ## stronger finding and must be reported even when the pack shape is broken. The
 ## verdict can only be `ok` when the header is valid and no needle occurs.
 ##
-## Embedded packs (`embed_pck`) keep the magic at the end of an executable, so
-## this scanner expects a standalone `.pck`; it does not scan executables.
+## Embedded packs (`embed_pck`) keep the pack at the end of an executable, with a
+## 12-byte trailer (`uint64 pck_size`, then `GDPC`) in the final bytes. This
+## scanner accepts both shapes and reports progress against the pack slice only.
 ##
 ## Positive control: the probe exporter under `.agents/scratch/key_scan_control/`
 ## produces the leak fixture by packing `magic16 || random32` in the clear. The
@@ -79,7 +80,12 @@ const USAGE := "usage: godot --headless --path project --script res://addons/dir
 
 var _file: FileAccess = null
 var _opened: bool = false
+## Total bytes in the scanned file (a standalone pack or an executable).
 var _size: int = 0
+## Slice of _size that holds the pack: [0, _size) for a standalone .pck, or
+## [_pack_offset, _pack_offset + _pack_size) for an embedded pack.
+var _pack_offset: int = 0
+var _pack_size: int = 0
 var _needle: PackedByteArray = PackedByteArray()
 var _anchor: int = 0
 var _carry: PackedByteArray = PackedByteArray()
@@ -105,6 +111,8 @@ func start(pack_path: String) -> Dictionary:
 	_short_read = false
 	_finished = false
 	_position = 0
+	_pack_offset = 0
+	_pack_size = 0
 	_carry = PackedByteArray()
 	_header = {}
 	_dir_encrypted = false
@@ -122,6 +130,21 @@ func start(pack_path: String) -> Dictionary:
 	_needle = _derive_key_magic()
 	_anchor = _needle.slice(0, ANCHOR_SIZE).decode_s64(0)
 
+	# Resolve a standalone pack at offset 0, or the pack slice described by the
+	# trailer of an embedded executable. An unresolved shape still scans the
+	# whole file so a key leak outranks the bad-header verdict.
+	var bounds := _resolve_pack_bounds()
+	if bool(bounds.get("ok", false)):
+		_pack_offset = int(bounds["offset"])
+		_pack_size = int(bounds["size"])
+	else:
+		# No recognisable pack shape: scan the whole file so a key leak still
+		# outranks the bad-header verdict, as it did before trailer support.
+		_pack_offset = 0
+		_pack_size = _size
+		_header = {"ok": false, "reason": REASON_BAD_HEADER, "detail": String(bounds.get("detail", ""))}
+		return {"ok": true, "reason": "", "detail": ""}
+
 	# Parse the header first; its verdict decides whether an absent needle may
 	# be reported as `ok`. The scan still runs even when the header is broken.
 	_header = _read_pack_header()
@@ -134,23 +157,29 @@ func start(pack_path: String) -> Dictionary:
 func scan_all() -> Dictionary:
 	if _finished or _file == null:
 		_finished = true
-		return {"done": true, "scanned": _position, "size": _size}
-	if _native_scanner != null and _position == 0:
-		var res: Dictionary = _native_scanner.call(&"file_contains_bytes", _pack_path, _needle)
+		return {"done": true, "scanned": _position, "size": _pack_size}
+	if _native_scan_available() and _position == 0:
+		var res: Dictionary = {}
+		if _pack_offset == 0:
+			# Standalone pack: keep using the original two-argument binding so
+			# an older native DLL without range support still works.
+			res = _native_scanner.call(&"file_contains_bytes", _pack_path, _needle)
+		else:
+			res = _native_scanner.call(&"file_range_contains_bytes", _pack_path, _needle, _pack_offset, _pack_size)
 		if not bool(res.get("ok", false)):
 			_short_read = true
 			_finished = true
-			return {"done": true, "scanned": _position, "size": _size}
-		_position = _size
+			return {"done": true, "scanned": _position, "size": _pack_size}
+		_position = _pack_size
 		if bool(res.get("found", false)):
 			_hit = true
 		_finished = true
-		return {"done": true, "scanned": _size, "size": _size}
+		return {"done": true, "scanned": _pack_size, "size": _pack_size}
 	while true:
 		var s := step(SCAN_CHUNK_SIZE)
 		if s.get("done", true):
 			return s
-	return {"done": true, "scanned": _position, "size": _size}
+	return {"done": true, "scanned": _position, "size": _pack_size}
 
 
 ## Reads at most `max_bytes` more of the file and reports progress. Returns
@@ -158,19 +187,19 @@ func scan_all() -> Dictionary:
 func step(max_bytes: int) -> Dictionary:
 	if _finished or _file == null:
 		_finished = true
-		return {"done": true, "scanned": _position, "size": _size}
+		return {"done": true, "scanned": _position, "size": _pack_size}
 
-	if _native_scanner != null and _position == 0 and max_bytes >= _size:
+	if _native_scan_available() and _position == 0 and max_bytes >= _pack_size:
 		return scan_all()
 
-	var want: int = mini(maxi(1, max_bytes), _size - _position)
+	var want: int = mini(maxi(1, max_bytes), _pack_size - _position)
 	if want > 0:
-		_file.seek(_position)
+		_file.seek(_pack_offset + _position)
 		var chunk := _file.get_buffer(want)
 		if chunk.size() != want:
 			_short_read = true
 			_finished = true
-			return {"done": true, "scanned": _position, "size": _size}
+			return {"done": true, "scanned": _position, "size": _pack_size}
 
 		var window := PackedByteArray()
 		window.append_array(_carry)
@@ -178,20 +207,20 @@ func step(max_bytes: int) -> Dictionary:
 		if _window_contains_needle(window):
 			_hit = true
 			_finished = true
-			return {"done": true, "scanned": _position, "size": _size}
+			return {"done": true, "scanned": _position, "size": _pack_size}
 
 		var keep: int = mini(SCAN_CARRY_SIZE, window.size())
 		_carry = window.slice(window.size() - keep)
 		_position += want
 
-	if _position >= _size:
+	if _position >= _pack_size:
 		_finished = true
-	return {"done": _finished, "scanned": _position, "size": _size}
+	return {"done": _finished, "scanned": _position, "size": _pack_size}
 
 
-## Bytes examined so far, and the total, for a progress bar.
+## Bytes examined so far, and the pack slice size, for a progress bar.
 func get_progress() -> Dictionary:
-	return {"scanned": _position, "size": _size}
+	return {"scanned": _position, "size": _pack_size}
 
 
 ## Whether the pack's file directory is encrypted, i.e. whether the export that
@@ -260,15 +289,48 @@ func _derive_key_magic() -> PackedByteArray:
 	return context.finish().slice(0, KEY_MAGIC_SIZE)
 
 
+## True when the native scanner can cover the whole pack slice in one call.
+## An older DLL without file_range_contains_bytes still handles standalone packs.
+func _native_scan_available() -> bool:
+	if _native_scanner == null:
+		return false
+	return _pack_offset == 0 or _native_scanner.has_method(&"file_range_contains_bytes")
+
+
+## Resolves the pack slice: a standalone PCK starts at byte 0, while an embedded
+## executable ends with [uint64 pck_size][uint32 GDPC] and holds the pack at
+## file_size - 12 - pck_size. Bounds are checked before any seek.
+func _resolve_pack_bounds() -> Dictionary:
+	if _size < PACK_V2_HEADER_SIZE:
+		return {"ok": false, "detail": "the file is %d bytes, shorter than the smallest pack header" % _size}
+	_file.seek(0)
+	if int(_file.get_32()) == PACK_HEADER_MAGIC:
+		return {"ok": true, "offset": 0, "size": _size}
+	if _size < PACK_V2_HEADER_SIZE + 12:
+		return {"ok": false, "detail": "the file is neither a standalone pack nor an executable with an embedded-pack trailer"}
+	_file.seek(_size - 12)
+	var trailer_pck_size := int(_file.get_64())
+	if trailer_pck_size < PACK_V2_HEADER_SIZE or trailer_pck_size > _size - 12:
+		return {"ok": false, "detail": "invalid embedded pack size %d" % trailer_pck_size}
+	var trailer_magic := int(_file.get_32())
+	if trailer_magic != PACK_HEADER_MAGIC:
+		return {"ok": false, "detail": "the file does not start with the GDPC pack magic and has no embedded-pack trailer"}
+	var offset := _size - 12 - trailer_pck_size
+	_file.seek(offset)
+	if int(_file.get_32()) != PACK_HEADER_MAGIC:
+		return {"ok": false, "detail": "the embedded pack at %d does not start with the GDPC magic" % offset}
+	return {"ok": true, "offset": offset, "size": trailer_pck_size}
+
+
 ## Accepts the formats the engine reads: v2 keeps the directory immediately after
 ## the header, v3/v4 store its offset in the header. The entry count is plaintext
 ## in both the encrypted and the unencrypted directory, because the exporter
 ## writes it before the directory body is encrypted.
 func _read_pack_header() -> Dictionary:
-	if _size < PACK_V2_HEADER_SIZE:
-		return _header_failure(REASON_BAD_HEADER, "the file is %d bytes, shorter than the smallest pack header" % _size)
+	if _pack_size < PACK_V2_HEADER_SIZE:
+		return _header_failure(REASON_BAD_HEADER, "the pack is %d bytes, shorter than the smallest pack header" % _pack_size)
 
-	_file.seek(0)
+	_file.seek(_pack_offset)
 	if _file.get_32() != PACK_HEADER_MAGIC:
 		return _header_failure(REASON_BAD_HEADER, "the file does not start with the GDPC pack magic")
 	var version := _file.get_32()
@@ -278,13 +340,13 @@ func _read_pack_header() -> Dictionary:
 	var header_size := PACK_V2_HEADER_SIZE
 	var dir_offset := PACK_V2_HEADER_SIZE
 	if version != PACK_FORMAT_VERSION_V2:
-		if _size < PACK_V3_V4_HEADER_SIZE:
-			return _header_failure(REASON_BAD_HEADER, "the file is %d bytes, shorter than the v3/v4 pack header" % _size)
+		if _pack_size < PACK_V3_V4_HEADER_SIZE:
+			return _header_failure(REASON_BAD_HEADER, "the pack is %d bytes, shorter than the v3/v4 pack header" % _pack_size)
 		header_size = PACK_V3_V4_HEADER_SIZE
-		_file.seek(32)
+		_file.seek(_pack_offset + 32)
 		dir_offset = _file.get_64()
 
-	_file.seek(20)
+	_file.seek(_pack_offset + 20)
 	var pack_flags := _file.get_32()
 
 	# The directory-encrypted bit is the only header field that says whether the
@@ -298,15 +360,15 @@ func _read_pack_header() -> Dictionary:
 		return _header_failure(REASON_DIRECTORY_PAST_EOF, "the directory offset does not fit in a signed 64-bit range")
 	if dir_offset < header_size:
 		return _header_failure(REASON_BAD_HEADER, "the directory offset %d points inside the %d-byte header" % [dir_offset, header_size])
-	if dir_offset > _size - 4:
-		return _header_failure(REASON_DIRECTORY_PAST_EOF, "the directory offset %d leaves no room for the entry count in a %d-byte file" % [dir_offset, _size])
+	if dir_offset > _pack_size - 4:
+		return _header_failure(REASON_DIRECTORY_PAST_EOF, "the directory offset %d leaves no room for the entry count in a %d-byte pack" % [dir_offset, _pack_size])
 
-	_file.seek(dir_offset)
+	_file.seek(_pack_offset + dir_offset)
 	var entry_count := _file.get_32()
 	if entry_count == 0:
 		return _header_failure(REASON_ZERO_ENTRIES, "the directory declares zero entries")
 
-	var available := _size - dir_offset - 4
+	var available := _pack_size - dir_offset - 4
 	if (pack_flags & PACK_DIR_ENCRYPTED) == 0:
 		var needed := entry_count * PACK_MIN_ENTRY_SIZE
 		if needed > available:
