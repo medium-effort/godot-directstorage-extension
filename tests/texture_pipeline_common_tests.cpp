@@ -431,4 +431,15 @@ GDEX_TEST_T(texture_pipeline_common, build_gpu_destination_texture_format_layere
 	GDEX_EXPECT_EQ(fmt->get_mipmaps(), 2u);
 }
 
+GDEX_TEST_T(texture_pipeline_common, build_gpu_destination_texture_format_single_slice_array, TAG_UNIT) {
+	(void)ctx;
+	// One-slice LightmapGI atlases are explicitly layered containers.
+	godot::Ref<godot::RDTextureFormat> fmt = godot::dsgd_texture_pipeline::build_gpu_destination_texture_format(
+			64, 64, static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM), 1, 1, true);
+	GDEX_ASSERT_TRUE(fmt.is_valid());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(fmt->get_texture_type()),
+			static_cast<int64_t>(godot::RenderingDevice::TEXTURE_TYPE_2D_ARRAY));
+	GDEX_EXPECT_EQ(fmt->get_array_layers(), 1u);
+}
+
 } // namespace

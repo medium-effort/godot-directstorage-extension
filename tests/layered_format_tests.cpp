@@ -410,3 +410,40 @@ GDEX_TEST_T(layered_format, cache_keeps_base_texture_accessor, TAG_INTEGRATION) 
 	GDEX_EXPECT_FALSE(cache->get_cached("res://layered_cache_contract",
 			godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
 }
+
+GDEX_TEST_T(layered_format, single_slice_array_contract, TAG_UNIT) {
+	(void)ctx;
+	prepare_scratch();
+	ctx.add_teardown([]() { clear_scratch(); });
+
+	// LightmapGI emits 2d_array_texture even when one atlas page suffices.
+	const godot::String src = scratch_file("one_slice.dstex");
+	GDEX_EXPECT_EQ(static_cast<int64_t>(write_valid_layered(src, 1)), static_cast<int64_t>(godot::OK));
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	const godot::Dictionary header = dstex->read_header(src);
+	GDEX_EXPECT_FALSE(header.is_empty());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(header.get("depth_or_layers", 0)), int64_t(1));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(header.get("texture_type", 0)),
+			int64_t(DSTEX_TEXTURE_TYPE_2D_ARRAY));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(header.get("subresource_count", 0)), int64_t(kMips));
+
+	const godot::String archive = scratch_file("one_slice.dspkg");
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_EXPECT_EQ(static_cast<int64_t>(builder->create(archive)), static_cast<int64_t>(godot::OK));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(builder->add_texture("res://one_slice_atlas.dstex", src)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_EXPECT_EQ(static_cast<int64_t>(reader->open(archive)), static_cast<int64_t>(godot::OK));
+	const godot::Dictionary info = reader->get_entry_info("res://one_slice_atlas.dstex");
+	GDEX_EXPECT_FALSE(info.is_empty());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("depth_or_layers", 0)), int64_t(1));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("texture_type", 0)),
+			int64_t(DSTEX_TEXTURE_TYPE_2D_ARRAY));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("mip_count", 0)), int64_t(kMips));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("subresource_count", 0)), int64_t(kMips));
+	GDEX_EXPECT_TRUE((static_cast<uint64_t>(info.get("capabilities", 0)) & DSPKG_CAP_LAYERED_TEXTURE) != 0);
+}

@@ -354,6 +354,8 @@ bool DSPreloader::fill_from_dspkg(const String &p_engine_path, Payload &r_out) {
 	r_out.mip_count = info["mip_count"];
 	r_out.array_layers = info.has("depth_or_layers")
 			? static_cast<uint32_t>(info["depth_or_layers"]) : 1u;
+	r_out.layered = r_out.array_layers > 1 ||
+			(info.has("texture_type") && static_cast<uint32_t>(info["texture_type"]) == DSTEX_TEXTURE_TYPE_2D_ARRAY);
 	r_out.is_v2 = (bool)info.get("has_gpu_metadata", false);
 	r_out.as_image_texture = (bool)info.get("as_image_texture", false);
 	r_out.compression_format = static_cast<uint8_t>(entry_compression_format);
@@ -511,7 +513,7 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 			UtilityFunctions::push_error("DSTex: Layer count requires DSTEX_CAP_LAYERED.");
 			return false;
 		}
-		if (layered && (v3_ext.depth_or_layers < 2 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS)) {
+		if (layered && (v3_ext.depth_or_layers < 1 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS)) {
 			UtilityFunctions::push_error("DSTex: Invalid layered depth_or_layers.");
 			return false;
 		}
@@ -755,6 +757,8 @@ bool DSPreloader::payload_from_header(const String &p_engine_path, const String 
 			return false;
 		}
 		r_out.array_layers = static_cast<uint32_t>(full.get("depth_or_layers", 1));
+		r_out.layered = r_out.array_layers > 1 ||
+				static_cast<uint32_t>(full.get("texture_type", DSTEX_TEXTURE_TYPE_2D)) == DSTEX_TEXTURE_TYPE_2D_ARRAY;
 		r_out.width = full.get("width", 0);
 		r_out.height = full.get("height", 0);
 		r_out.logical_width = full.get("logical_width", 0);
@@ -1273,7 +1277,9 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 		// engine probe redundant on hit. No lock-nesting change;
 		// take_over_path stays outside the cache lock.
 		if (cache) {
-			Ref<Texture2D> hit = cache->get_cached(path, DSTextureCache::CACHE_MODE_REUSE);
+			// Base-texture accessor: a prewarmed layered texture is a
+			// Texture2DArrayRD and invisible to the 2D-only get_cached().
+			Ref<Texture> hit = cache->get_cached_texture(path, DSTextureCache::CACHE_MODE_REUSE);
 			if (hit.is_valid()) {
 				r_skipped_cached++;
 				continue;
@@ -1304,7 +1310,7 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 		// _load stored the .dstex key but the engine path alias is missing):
 		// alias the engine path without spending a stream request.
 		if (cache && payload.payload_key != payload.engine_path) {
-			Ref<Texture2D> payload_hit = cache->get_cached(payload.payload_key, DSTextureCache::CACHE_MODE_REUSE);
+			Ref<Texture> payload_hit = cache->get_cached_texture(payload.payload_key, DSTextureCache::CACHE_MODE_REUSE);
 			if (payload_hit.is_valid()) {
 				cache->add_alias(payload.payload_key, payload.engine_path);
 				r_skipped_cached++;
@@ -2091,7 +2097,7 @@ void DSPreloader::alloc_gpu_item_on_render_thread(RenderingDevice *p_rd, DSConte
 	// Mirror the loader can_attempt_gpu texture_create (Component 1 sRGB
 	// share included) so 3D PBR albedo sampling stays valid.
 	Ref<RDTextureFormat> rd_fmt = dsgd_texture_pipeline::build_gpu_destination_texture_format(
-			m.width, m.height, m.pixel_format, m.mip_count, m.array_layers);
+			m.width, m.height, m.pixel_format, m.mip_count, m.array_layers, m.layered);
 
 	Ref<RDTextureView> rd_view;
 	rd_view.instantiate();
@@ -2343,7 +2349,7 @@ void DSPreloader::complete_gpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 		return;
 	}
 	Ref<Texture> gpu_texture;
-	if (p_entry.meta.array_layers > 1) {
+	if (p_entry.meta.layered || p_entry.meta.array_layers > 1) {
 		Ref<Texture2DArrayRD> layered_rd;
 		layered_rd.instantiate();
 		layered_rd->set_texture_rd_rid(p_entry.gpu_tex_rid);
@@ -2634,7 +2640,7 @@ Ref<Texture> DSPreloader::build_texture(const Payload &p_meta, const std::vector
 		return Ref<Texture>();
 	}
 
-	if (p_meta.array_layers > 1) {
+	if (p_meta.layered || p_meta.array_layers > 1) {
 		const size_t subresources = static_cast<size_t>(p_meta.mip_count) * p_meta.array_layers;
 		if (p_buffers.size() != subresources) {
 			UtilityFunctions::push_warning("DSPreloader: Layered request/buffer count mismatch for '", p_meta.engine_path, "'; dropping prewarmed texture.");

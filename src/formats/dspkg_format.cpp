@@ -303,7 +303,9 @@ uint64_t entry_logical_tlv_size(const DSPkgStagedEntry &p_entry) {
 // Layered textures always carry their descriptor: the layer count changes how
 // the mip table is interpreted, so it must never be inferred from the codec.
 bool staged_entry_needs_layered_tlv(const DSPkgStagedEntry &p_entry) {
-	return p_entry.depth_or_layers > 1;
+	// texture_type is the explicit 2D_ARRAY marker; depth 1 is legal.
+	return p_entry.depth_or_layers > 1 ||
+			p_entry.texture_type == DSTEX_TEXTURE_TYPE_2D_ARRAY;
 }
 
 uint64_t entry_layered_tlv_size(const DSPkgStagedEntry &p_entry) {
@@ -1145,7 +1147,11 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 	entry.pixel_format = dstex_header.get("pixel_format", 0);
 	entry.mip_count = mip_count;
 	entry.depth_or_layers = depth_or_layers;
-	entry.texture_type = depth_or_layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	// Preserve the source container's explicit 2D_ARRAY marker, including a
+	// one-slice atlas whose depth_or_layers is 1.
+	entry.texture_type = (depth_or_layers > 1 ||
+			static_cast<uint32_t>(dstex_header.get("texture_type", DSTEX_TEXTURE_TYPE_2D)) == DSTEX_TEXTURE_TYPE_2D_ARRAY)
+			? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
 	entry.subresource_count = subresources;
 	entry.flags = dstex_header.get("flags", 0);
 	entry.source_mip_offsets = source_mip_offsets;
@@ -1734,7 +1740,8 @@ Error DSPkg::finalize() {
 			}
 		}
 		for (uint32_t i = 0; i < count; ++i) {
-			if (sorted_entries[i]->depth_or_layers > 1) {
+			if (sorted_entries[i]->depth_or_layers > 1 ||
+					sorted_entries[i]->texture_type == DSTEX_TEXTURE_TYPE_2D_ARRAY) {
 				header_v5.capabilities |= DSPKG_CAP_LAYERED_TEXTURE;
 				break;
 			}
@@ -2789,7 +2796,7 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 						// produce a bounded, overflow-free subresource count.
 						uint64_t layered_subresources = 0;
 						if (layered_type != DSTEX_TEXTURE_TYPE_2D_ARRAY ||
-								layered_depth < 2 || layered_depth > DSTEX_MAX_ARRAY_LAYERS ||
+								layered_depth < 1 || layered_depth > DSTEX_MAX_ARRAY_LAYERS ||
 								!checked_multiply(entry.mip_count, layered_depth, layered_subresources) ||
 								layered_subresources == 0 || layered_subresources > DSTEX_MAX_SUBRESOURCES) {
 							return fail(ERR_FILE_CORRUPT, "Invalid layered texture descriptor.");

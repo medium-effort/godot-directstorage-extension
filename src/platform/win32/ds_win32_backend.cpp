@@ -619,7 +619,8 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 		if (is_v3) {
 			const bool layered = (capabilities & DSTEX_CAP_LAYERED) != 0;
 			if (layered) {
-				if (v3_ext.depth_or_layers < 2 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
+				// DSTEX_CAP_LAYERED marks an explicit 2D_ARRAY; one slice is valid.
+				if (v3_ext.depth_or_layers < 1 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
 					return false;
 				}
 				layers = v3_ext.depth_or_layers;
