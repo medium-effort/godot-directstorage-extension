@@ -1395,6 +1395,12 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		UtilityFunctions::push_error("DSTex: Texture footprint exceeds the container limit of ", DSTEX_MAX_TOTAL_BYTES, " bytes.");
 		return ERR_INVALID_DATA;
 	}
+	// Guard the per-layer multiplication itself: a legal single-layer footprint
+	// can still overflow the container limit once every layer is counted.
+	if (layers > 1 && footprint_size > DSTEX_MAX_TOTAL_BYTES / layers) {
+		UtilityFunctions::push_error("DSTex: Layered texture footprint exceeds the container limit of ", DSTEX_MAX_TOTAL_BYTES, " bytes.");
+		return ERR_INVALID_DATA;
+	}
 
 	const uint64_t total_footprint = footprint_size * layers;
 	const uint64_t total_natural = natural_size * layers;
@@ -1831,8 +1837,17 @@ Error DSTex::write_layered_to_file(const String &p_path, const TypedArray<Packed
 			return ERR_INVALID_DATA;
 		}
 	}
+	// layer_count <= DSTEX_MAX_ARRAY_LAYERS, but a hostile caller can still
+	// supply a single enormous layer whose product wraps or exceeds the
+	// container limit before write_to_file() gets a chance to validate it.
+	const uint64_t total_layer_bytes = static_cast<uint64_t>(layer_size) * static_cast<uint64_t>(layer_count);
+	if (total_layer_bytes == 0 || total_layer_bytes > DSTEX_MAX_TOTAL_BYTES ||
+			total_layer_bytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+		UtilityFunctions::push_error("DSTex: Layered payload exceeds the container limit.");
+		return ERR_INVALID_DATA;
+	}
 	PackedByteArray packed;
-	packed.resize(layer_size * layer_count);
+	packed.resize(static_cast<int64_t>(total_layer_bytes));
 	uint8_t *writer = packed.ptrw();
 	for (int i = 0; i < layer_count; ++i) {
 		const PackedByteArray &data = p_layer_data[i];
@@ -2030,7 +2045,9 @@ Dictionary DSTex::read_header(const String &p_path) {
 		}
 	} else if (header.version == 2 || header.version == 3) {
 		uint64_t file_len = file->get_length();
-		DSTexMipEntryV2 entries[DSTEX_MAX_SUBRESOURCES];
+		// subresources is bounded (<= DSTEX_MAX_SUBRESOURCES) but a 96 KiB
+		// fixed stack array on every read is wasteful; allocate what is used.
+		std::vector<DSTexMipEntryV2> entries(static_cast<size_t>(subresources));
 		for (uint32_t i = 0; i < subresources; ++i) {
 			DSTexMipEntryV2 mip_entry;
 			PackedByteArray mip_bytes = file->get_buffer(sizeof(DSTexMipEntryV2));
@@ -2079,14 +2096,14 @@ Dictionary DSTex::read_header(const String &p_path) {
 			mip_uncompressed_sizes[i] = static_cast<int32_t>(mip_entry.uncompressed_size);
 			mip_row_pitches[i] = static_cast<int32_t>(mip_entry.row_pitch);
 		}
-		if (!DSTex::mip_table_is_sane(header, entries, layers)) {
+		if (!DSTex::mip_table_is_sane(header, entries.data(), layers)) {
 			UtilityFunctions::push_error("DSTex: Mip table does not match the header totals or the declared mip layout.");
 			file->close();
 			return Dictionary();
 		}
 		if (header.version == 2) {
 			String order_error;
-			if (!ds_v2_mip_payload_order_is_sane(header, entries, order_error)) {
+			if (!ds_v2_mip_payload_order_is_sane(header, entries.data(), order_error)) {
 				UtilityFunctions::push_error(order_error);
 				file->close();
 				return Dictionary();
@@ -2094,7 +2111,7 @@ Dictionary DSTex::read_header(const String &p_path) {
 		}
 		if (header.version == 3) {
 			String chunk_error;
-			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries,mip_chunk_counts, chunk_offsets,
+			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries.data(),mip_chunk_counts, chunk_offsets,
 						chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, chunk_error)) {
 				UtilityFunctions::push_error(chunk_error);
 				file->close();
@@ -2335,7 +2352,9 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			return Dictionary();
 		}
 	} else if (header.version == 2 || header.version == 3) {
-		DSTexMipEntryV2 entries[DSTEX_MAX_SUBRESOURCES];
+		// subresources is bounded (<= DSTEX_MAX_SUBRESOURCES) but a 96 KiB
+		// fixed stack array on every read is wasteful; allocate what is used.
+		std::vector<DSTexMipEntryV2> entries(static_cast<size_t>(subresources));
 		for (uint32_t i = 0; i < subresources; ++i) {
 			DSTexMipEntryV2 mip_entry;
 			PackedByteArray mip_bytes = file->get_buffer(sizeof(DSTexMipEntryV2));
@@ -2378,14 +2397,14 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			mip_uncompressed_sizes[i] = static_cast<int32_t>(mip_entry.uncompressed_size);
 			mip_row_pitches[i] = static_cast<int32_t>(mip_entry.row_pitch);
 		}
-		if (!DSTex::mip_table_is_sane(header, entries, layers)) {
+		if (!DSTex::mip_table_is_sane(header, entries.data(), layers)) {
 			UtilityFunctions::push_error("DSTex: Mip table does not match the header totals or the declared mip layout.");
 			file->close();
 			return Dictionary();
 		}
 		if (header.version == 2) {
 			String order_error;
-			if (!ds_v2_mip_payload_order_is_sane(header, entries, order_error)) {
+			if (!ds_v2_mip_payload_order_is_sane(header, entries.data(), order_error)) {
 				UtilityFunctions::push_error(order_error);
 				file->close();
 				return Dictionary();
@@ -2398,7 +2417,7 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			PackedInt32Array chunk_uncompressed;
 			bool chunked = false;
 			String chunk_error;
-			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries,chunk_counts, chunk_offsets,
+			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries.data(),chunk_counts, chunk_offsets,
 						chunk_compressed, chunk_uncompressed, chunked, chunk_error)) {
 				UtilityFunctions::push_error(chunk_error);
 				file->close();
@@ -2446,7 +2465,10 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 		file->seek(data_offset);
 		compressed_data = file->get_buffer(static_cast<int64_t>(header.compressed_size));
 	} else {
-		for (uint32_t i = 0; i < header.mip_count; ++i) {
+		// The payload loop must cover every SUBRESOURCE, not just the mip
+		// levels of one layer; otherwise read_from_file() silently drops all
+		// layers past layer 0 from compressed_data / mip_data.
+		for (uint32_t i = 0; i < subresources; ++i) {
 			if (mip_offsets[i] < 0 || mip_sizes[i] < 0) {
 				UtilityFunctions::push_error("DSTex: Invalid mip offset/size (negative).");
 				file->close();

@@ -717,3 +717,80 @@ func test_layered_import_rewrite_preserves_slices_and_uid() -> void:
 	assert_eq(int(cp.get_value("params", "slices/horizontal", 0)), 4)
 	assert_eq(int(cp.get_value("params", "slices/vertical", 0)), 2)
 	assert_eq(str(cp.get_value("params", "__layered_target", "")), "")
+
+
+func test_layered_scan_states_and_2d_exr_exclusion() -> void:
+	var atlas := TEST_DIR + "/baked.exr"
+	_write_bytes(atlas, PackedByteArray([0, 0, 0, 0]))
+	_write_text(atlas + ".import", (
+		"[remap]\n\nimporter=\"2d_array_texture\"\nimporter_version=7\n"
+		+ "type=\"CompressedTexture2DArray\"\nuid=\"uid://gut_baked_layered\"\npath=\"%s\"\n\n" % TEST_CTEX
+		+ "[deps]\n\nsource_file=\"%s\"\ndest_files=[\"%s\"]\n\n" % [atlas, TEST_CTEX]
+		+ "[params]\n\nslices/horizontal=1\nslices/vertical=2\ncompress/mode=2\n"
+	))
+	var already := TEST_DIR + "/already.exr"
+	_write_bytes(already, PackedByteArray([0, 0, 0, 0]))
+	_write_text(already + ".import", (
+		"[remap]\n\nimporter=\"directstorage_texture_2d_array\"\nimporter_version=1\n"
+		+ "type=\"Texture2DArray\"\nuid=\"uid://gut_already_layered\"\npath=\"%s\"\n\n" % TEST_CTEX
+		+ "[deps]\n\nsource_file=\"%s\"\ndest_files=[\"%s\"]\n\n" % [already, TEST_CTEX]
+		+ "[params]\n\nslices/vertical=2\n"
+	))
+	var hdr := TEST_DIR + "/sky.exr"
+	_write_bytes(hdr, PackedByteArray([0, 0, 0, 0]))
+	_write_text(hdr + ".import", (
+		"[remap]\n\nimporter=\"texture\"\nimporter_version=5\n"
+		+ "type=\"CompressedTexture2D\"\nuid=\"uid://gut_2d_exr\"\npath=\"%s\"\n\n" % TEST_CTEX
+		+ "[deps]\n\nsource_file=\"%s\"\ndest_files=[\"%s\"]\n\n" % [hdr, TEST_CTEX]
+		+ "[params]\n\ncompress/mode=2\n"
+	))
+
+	var plan: Array = CORE.scan()
+	var baked := _find_entry(plan, atlas)
+	assert_eq(str(baked.get("mode", "")), "adopt")
+	assert_eq(int(baked.get("expected_version", 0)), CORE.LAYERED_IMPORTER_VERSION)
+	assert_eq(str(baked.get("mapped_params", {}).get("compress/mode", "")), "0")
+	var migrated := _find_entry(plan, already)
+	assert_eq(str(migrated.get("mode", "")), "up_to_date")
+	var plain_2d := _find_entry(plan, hdr)
+	assert_eq(str(plain_2d.get("mode", "")), "skip")
+	assert_false(bool(plain_2d.get("eligible", true)))
+
+
+func test_layered_verify_uses_expected_version() -> void:
+	var source := TEST_DIR + "/verify_layered.exr"
+	var artifact := "res://.godot/imported/gut_verify_layered.dstex"
+	_extra_artifacts.append(artifact)
+	_write_bytes(artifact, "DTEX".to_utf8_buffer() + PackedByteArray([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+	_write_bytes(source, PackedByteArray([0, 0, 0, 0]))
+	_write_text(source + ".import", (
+		"[remap]\n\nimporter=\"directstorage_texture_2d_array\"\nimporter_version=1\n"
+		+ "type=\"Texture2DArray\"\nuid=\"uid://gut_verify_layered\"\npath=\"%s\"\n\n" % artifact
+		+ "[deps]\n\nsource_file=\"%s\"\ndest_files=[\"%s\"]\n\n" % [source, artifact]
+		+ "[params]\n\nslices/vertical=2\n"
+	))
+	var results: Array = CORE.verify_migration([{
+		"source": source,
+		"uid": "uid://gut_verify_layered",
+		"target_importer": CORE.LAYERED_IMPORTER,
+		"expected_version": CORE.LAYERED_IMPORTER_VERSION,
+	}])
+	var result := _find_entry(results, source)
+	assert_true(bool(result.get("verified", false)), str(result.get("detail", "")))
+
+
+func test_layered_importer_accepts_godot_vram_modes() -> void:
+	var LayeredImporter = preload("res://addons/directstorage_accelerator/scripts/ds_layered_importer.gd")
+	assert_true(LayeredImporter._is_vram_compressed(0))
+	assert_true(LayeredImporter._is_vram_compressed(2))
+	assert_false(LayeredImporter._is_vram_compressed(1))
+	assert_false(LayeredImporter._is_vram_compressed(3))
+
+
+func test_preloader_exr_eligibility_and_dependency_resolution() -> void:
+	var Preloader = preload("res://addons/directstorage_accelerator/scripts/ds_preloader.gd")
+	assert_true("exr" in Preloader.PREWARMABLE_EXTENSIONS)
+	assert_eq(
+		Preloader._resolve_dependency_path("uid://abc123::CompressedTexture2DArray::res://baked.exr"),
+		"res://baked.exr"
+	)

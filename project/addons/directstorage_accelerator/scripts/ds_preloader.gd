@@ -42,7 +42,9 @@ const LOG_PREFIX: String = "[dsgd Extension] "
 
 ## Texture extensions accepted by the native preloader
 ## (mirrors [code]DSPreloader::is_engine_source_path[/code]).
-const PREWARMABLE_EXTENSIONS: PackedStringArray = ["png", "jpg", "jpeg", "webp"]
+# .exr is included for layered LightmapGI atlases; _is_excluded_import() still
+# filters out 2D .exr/HDRIs that are not using the DirectStorage layered importer.
+const PREWARMABLE_EXTENSIONS: PackedStringArray = ["png", "jpg", "jpeg", "webp", "exr"]
 
 ## Extensions excluded as format-incompatible: EXR/HDR images need float
 ## formats the streaming pipeline does not produce.
@@ -725,7 +727,12 @@ static func _warn_legacy_lightmap_dependency(lmbake_path: String, dep_paths: Pac
 	if _warned_legacy_lightmaps.has(lmbake_path):
 		return
 	for dep in dep_paths:
-		var dep_path: String = String(dep)
+		# get_dependencies() yields "uid://...::Type::res://path.exr"; without
+		# resolving it, dep_path + ".import" never exists and this warning is
+		# dead code.
+		var dep_path: String = _resolve_dependency_path(String(dep))
+		if dep_path.is_empty():
+			continue
 		var ext := dep_path.get_extension().to_lower()
 		if ext != "exr" and ext != "png":
 			continue

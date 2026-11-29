@@ -147,7 +147,8 @@ private:
 			const String &p_cache_key,
 			const String &p_original_cache_key,
 			int32_t p_cache_mode,
-			int p_compression_format) const;
+			int p_compression_format,
+			bool p_as_image_texture) const;
 
 protected:
 	static void _bind_methods();
