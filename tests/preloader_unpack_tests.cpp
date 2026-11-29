@@ -9,6 +9,7 @@
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
+#include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/memory.hpp>
 
@@ -1404,4 +1405,33 @@ GDEX_TEST_T(preloader, gpu_chunk_planner_enforces_caps_without_splitting_texture
 	(void)ctx;
 	GDEX_SKIP("The GPU chunk-planner seam is compiled out of release builds.");
 #endif
+}
+
+GDEX_TEST_T(preloader_gpu, one_slice_array_is_not_gpu_eligible, TAG_UNIT) {
+	(void)ctx;
+	// Godot's TextureLayeredRD rejects TEXTURE_TYPE_2D_ARRAY with one layer,
+	// so prewarming such a payload on the GPU would hand out an RID-less wrapper.
+	godot::DSPreloader::Payload payload;
+	payload.is_v2 = true;
+	payload.width = 64;
+	payload.height = 64;
+	payload.mip_count = 1;
+	payload.array_layers = 1;
+	payload.pixel_format = static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+	payload.mip_offsets.push_back(512);
+	payload.mip_sizes.push_back(16384);
+	payload.mip_uncompressed_sizes.push_back(16384);
+	// A normal one-layer 2D texture is still eligible.
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(payload));
+
+	// Only the explicitly layered one-slice shape must be rejected.
+	payload.layered = true;
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(payload));
+
+	payload.array_layers = 2;
+	payload.mip_offsets.push_back(2048);
+	payload.mip_sizes.push_back(16384);
+	payload.mip_uncompressed_sizes.push_back(16384);
+	payload.layered = true;
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(payload));
 }

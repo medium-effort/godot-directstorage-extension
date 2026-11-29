@@ -270,6 +270,27 @@ func _test_layered_importer() -> void:
 		_check(int(header2.get("depth_or_layers", 0)) == 1, "one-slice import depth is 1")
 		_check(int(header2.get("texture_type", 0)) == 1, "one-slice import is a 2D_ARRAY")
 
+	# Opt-in setting stores one-slice layers uncompressed on disk.
+	const ONE_SLICE_SETTING := "dsgd_extension/skip_compression_on_single_layer_lightmap"
+	var had_setting := ProjectSettings.has_setting(ONE_SLICE_SETTING)
+	var prev_setting: Variant = ProjectSettings.get_setting(ONE_SLICE_SETTING) if had_setting else null
+	ProjectSettings.set_setting(ONE_SLICE_SETTING, true)
+	var uncompressed_generated: Array[String] = []
+	options["slices/horizontal"] = 1
+	options["slices/vertical"] = 1
+	options["compression/gdeflate_level"] = 3
+	error = layered_importer._import(single_path, TMP_DIR + "/layered_one_uncompressed", options, [], uncompressed_generated)
+	_check(error == OK, "one-slice uncompressed import returns OK (%s)" % error_string(error))
+	if error == OK and not uncompressed_generated.is_empty():
+		_cleanup.append(uncompressed_generated[0])
+		var dstex3 = ClassDB.instantiate("DSTex")
+		var header3: Dictionary = dstex3.read_header(uncompressed_generated[0])
+		_check(int(header3.get("compression_format", -1)) == 0, "one-slice setting forces NONE codec")
+	if had_setting:
+		ProjectSettings.set_setting(ONE_SLICE_SETTING, prev_setting)
+	else:
+		ProjectSettings.clear(ONE_SLICE_SETTING)
+
 
 func _defaults(options: Array) -> Dictionary:
 	var result := {}
