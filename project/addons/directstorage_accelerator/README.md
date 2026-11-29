@@ -129,6 +129,14 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 
   Default profile used by the **Project Default** importer preset for newly imported images (`0` = 3D Streaming, `1` = CPU / ImageTexture). Existing `.import` files keep their stored values.
 
+- **`dsgd_extension/track_imports`** (`bool`, default: `true`)
+
+  Maintains a small ledger at `res://.godot/dsgd/import_manifest.json` recording which source files were imported by DirectStorage and the options used. The ledger is derived data under `.godot`: a missing or invalid file is rebuilt by a scan, and headless or gdextest runs never write it. The **dsgd Tools... > Rebuild DirectStorage import manifest...** command regenerates it on demand.
+
+- **`dsgd_extension/auto_restore_imports_on_enable`** (`bool`, default: `false`)
+
+  When the addon is enabled and the ledger shows sidecars that Godot rewrote to its built-in importer, restore them automatically instead of asking. With the default `false`, one confirmation prompt offers "Reimport these" or "Open migration tool". Headless runs skip restore unless the `DSGD_HEADLESS_RESTORE=1` environment variable is set.
+
 - **`dsgd_extension/staging_buffer_size_mb`** (`int`, default: `32`)
 
   Staging buffer size in megabytes allocated by DirectStorage for unbuffered DMA transfers (editor slider range: `16`–`2048` MiB in steps of `16`; runtime clamped range: `1`–`2048` MiB). Chunked textures bound a request at one chunk (8 MiB by default), so the default is sized for that; raise it only for legacy un-chunked assets whose mip exceeds the buffer.

@@ -1,0 +1,24 @@
+[gd_scene format=3 uid="uid://dh6ej2rt1b3nb"]
+
+[ext_resource type="Script" uid="uid://oto10bjglclj" path="res://addons/directstorage_accelerator/tools/ds_restore_dialog.gd" id="1_6dbuy"]
+
+[node name="DSRestoreDialog" type="ConfirmationDialog" unique_id=342304374]
+title = "Restore DirectStorage imports"
+size = Vector2i(1110, 200)
+min_size = Vector2i(540, 200)
+ok_button_text = "Reimport these"
+dialog_text = "Godot replaced these DirectStorage imports with its built-in importer while the addon was disabled. Restore them with their original settings?"
+cancel_button_text = "Later"
+script = ExtResource("1_6dbuy")
+
+[node name="MigrationButton" type="Button" parent="." unique_id=1602369339]
+anchors_preset = 2
+anchor_top = 1.0
+anchor_bottom = 1.0
+offset_left = 8.0
+offset_top = -39.0
+offset_right = 173.0
+offset_bottom = -8.0
+text = "Open migration tool"
+
+[connection signal="pressed" from="MigrationButton" to="." method="_on_migration_button_pressed"]
