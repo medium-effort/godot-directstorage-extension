@@ -67,7 +67,8 @@ Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 		uint32_t p_height,
 		uint32_t p_pixel_format,
 		uint32_t p_mip_count,
-		uint32_t p_array_layers = 1);
+		uint32_t p_array_layers = 1,
+		bool p_layered = false);
 
 // Non-owning input descriptor for GPU upload unit enumeration and DSRequest
 // assembly, shared between DSResourceFormatLoader and DSPreloader.

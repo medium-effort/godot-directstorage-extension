@@ -155,7 +155,9 @@ String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 			Ref<DSTex> dstex;
 			dstex.instantiate();
 			const Dictionary header = dstex.is_valid() ? dstex->read_header(p_path) : Dictionary();
-			if (!header.is_empty() && static_cast<int>(header.get("depth_or_layers", 1)) > 1) {
+			if (!header.is_empty() &&
+					(static_cast<int>(header.get("depth_or_layers", 1)) > 1 ||
+							static_cast<int>(header.get("texture_type", 0)) == DSTEX_TEXTURE_TYPE_2D_ARRAY)) {
 				return "Texture2DArray";
 			}
 			return "Texture2D";
@@ -168,7 +170,8 @@ String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 			Ref<DSPkg> pkg = _get_or_open_archive(archive_path);
 			if (pkg.is_valid()) {
 				const Dictionary info = pkg->get_entry_info(p_path);
-				if (info.has("depth_or_layers") && static_cast<int>(info["depth_or_layers"]) > 1) {
+				if ((info.has("depth_or_layers") && static_cast<int>(info["depth_or_layers"]) > 1) ||
+						(info.has("texture_type") && static_cast<int>(info["texture_type"]) == DSTEX_TEXTURE_TYPE_2D_ARRAY)) {
 					return "Texture2DArray";
 				}
 			}
@@ -457,9 +460,11 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		bool p_as_image_texture,
 		uint32_t p_logical_width,
 		uint32_t p_logical_height,
-		uint32_t p_array_layers) const {
+		uint32_t p_array_layers,
+		bool p_is_layered) const {
 	(void)p_is_srgb;
-	if (p_array_layers > 1) {
+	// An explicit 2D_ARRAY marker is authoritative even at one layer.
+	if (p_is_layered || p_array_layers > 1) {
 		return _load_layered_texture_payload(p_file_path, p_offset, p_compressed_size, p_original_size,
 				p_width, p_height, p_pixel_format, p_array_layers, p_mip_count, p_is_v2,
 				p_mip_offsets, p_mip_sizes, p_mip_uncompressed_sizes, p_mip_row_pitches,
@@ -1101,7 +1106,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		const String &p_cache_key, const String &p_original_cache_key,
 		int32_t p_cache_mode, int p_compression_format, bool p_as_image_texture) const {
 	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
-	if (p_array_layers < 2 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
+	if (p_array_layers < 1 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
 			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
 			subresources > DSTEX_MAX_SUBRESOURCES) {
 		UtilityFunctions::push_error("DSResourceFormatLoader: Invalid layered subresource table for '", p_cache_key, "'.");
@@ -1143,7 +1148,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 
 	if (can_attempt_gpu) {
 		Ref<RDTextureFormat> rd_fmt = dsgd_texture_pipeline::build_gpu_destination_texture_format(
-				p_width, p_height, p_pixel_format, p_mip_count, p_array_layers);
+				p_width, p_height, p_pixel_format, p_mip_count, p_array_layers, true);
 		Ref<RDTextureView> rd_view;
 		rd_view.instantiate();
 		const RID tex_rid = rd->texture_create(rd_fmt, rd_view, TypedArray<PackedByteArray>());
@@ -1490,6 +1495,11 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 					DSTex::is_rd_format_srgb(pixel_format);
 			uint32_t mip_count = entry_info["mip_count"];
 			uint32_t depth_or_layers = entry_info.has("depth_or_layers") ? static_cast<uint32_t>(entry_info["depth_or_layers"]) : 1u;
+			// A one-slice 2D_ARRAY is still layered: the archive TLV records
+			// texture_type even when depth_or_layers is 1.
+			bool is_layered = depth_or_layers > 1 ||
+					(entry_info.has("texture_type") &&
+							static_cast<uint32_t>(entry_info["texture_type"]) == DSTEX_TEXTURE_TYPE_2D_ARRAY);
 			bool is_v2 = entry_info.has("has_gpu_metadata") ? (bool)entry_info["has_gpu_metadata"] : false;
 			int entry_kind = entry_info.has("entry_kind") ? (int)entry_info["entry_kind"] : 0;
 			int compression_format = entry_info.has("compression_format") ? (int)entry_info["compression_format"] : 1;
@@ -1528,7 +1538,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			uint32_t logical_width = entry_info.has("logical_width") ? static_cast<uint32_t>(entry_info["logical_width"]) : 0;
 			uint32_t logical_height = entry_info.has("logical_height") ? static_cast<uint32_t>(entry_info["logical_height"]) : 0;
 
-			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers);
+			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers, is_layered);
 		}
 		UtilityFunctions::push_error("DSResourceFormatLoader: Failed to get entry info from res://textures.dspkg for ", target_path);
 		return Variant();
@@ -1549,6 +1559,9 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 		bool as_image_texture = (header.has("flags") && (static_cast<uint32_t>(header["flags"]) & 2U) != 0) || (header.has("as_image_texture") && (bool)header["as_image_texture"]);
 		uint32_t mip_count = header["mip_count"];
 		uint32_t depth_or_layers = header.has("depth_or_layers") ? static_cast<uint32_t>(header["depth_or_layers"]) : 1u;
+		bool is_layered = depth_or_layers > 1 ||
+				(header.has("texture_type") &&
+						static_cast<uint32_t>(header["texture_type"]) == DSTEX_TEXTURE_TYPE_2D_ARRAY);
 		uint64_t original_size = header["original_size"];
 		uint64_t compressed_size = header["compressed_size"];
 		const int header_version = header.has("version") ? (int)header["version"] : 1;
@@ -1602,7 +1615,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			data_offset = (data_offset + 511) & ~uint64_t(511);
 		}
 
-		return _load_texture_payload(p_path, data_offset, compressed_size, original_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers);
+		return _load_texture_payload(p_path, data_offset, compressed_size, original_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers, is_layered);
 	}
 
 	if (ext == "dspkg") {

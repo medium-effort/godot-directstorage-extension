@@ -134,16 +134,19 @@ Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 		uint32_t p_height,
 		uint32_t p_pixel_format,
 		uint32_t p_mip_count,
-		uint32_t p_array_layers) {
+		uint32_t p_array_layers,
+		bool p_layered) {
 	Ref<RDTextureFormat> rd_fmt;
 	rd_fmt.instantiate();
 	rd_fmt->set_width(static_cast<int32_t>(p_width));
 	rd_fmt->set_height(static_cast<int32_t>(p_height));
 	rd_fmt->set_format(static_cast<RenderingDevice::DataFormat>(p_pixel_format));
 	rd_fmt->set_mipmaps(static_cast<int32_t>(p_mip_count > 0 ? p_mip_count : 1));
-	if (p_array_layers > 1) {
+	if (p_layered || p_array_layers > 1) {
+		// A one-slice 2D_ARRAY is still an array container; p_layered carries
+		// the explicit capability/texture_type signal when depth is 1.
 		rd_fmt->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D_ARRAY);
-		rd_fmt->set_array_layers(p_array_layers);
+		rd_fmt->set_array_layers(p_array_layers > 0 ? p_array_layers : 1U);
 	} else {
 		rd_fmt->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
 	}

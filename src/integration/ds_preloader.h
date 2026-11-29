@@ -92,9 +92,11 @@ public:
 		uint32_t pixel_format = 0;
 		bool is_srgb = false;
 		uint32_t mip_count = 0;
-		// 1 for standard 2D, >= 2 for a 2D_ARRAY. Mip tables are then indexed
-		// by layer * mip_count + mip and have that many entries.
+		// 1 for standard 2D or a one-slice 2D_ARRAY; `layered` is the explicit
+		// signal from the capability/texture_type. Mip tables are indexed by
+		// layer * mip_count + mip and have that many entries.
 		uint32_t array_layers = 1;
+		bool layered = false;
 		bool is_v2 = false;
 		bool as_image_texture = false;
 		// Payload codec as declared by the container (DSCompressionFormat).

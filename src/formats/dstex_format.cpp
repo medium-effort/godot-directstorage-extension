@@ -251,7 +251,9 @@ static bool dstex_resolve_layers(const DSTexHeader &p_header, const DSTexHeaderV
 	}
 	const bool layered = (p_header.reserved & DSTEX_CAP_LAYERED) != 0;
 	if (layered) {
-		if (p_ext.depth_or_layers < 2 || p_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
+		// DSTEX_CAP_LAYERED is the explicit 2D_ARRAY marker. A one-slice
+		// LightmapGI atlas is still an array container (depth_or_layers == 1).
+		if (p_ext.depth_or_layers < 1 || p_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
 			UtilityFunctions::push_error("DSTex: Invalid layered depth_or_layers.");
 			return false;
 		}
@@ -1623,7 +1625,9 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	header.reserved = needs_v3
 			? (static_cast<uint64_t>(store_uncompressed ? DSCompressionFormat::NONE : DSCompressionFormat::GDEFLATE) |
 					(any_chunked ? DSTEX_CAP_CHUNKED : 0) |
-					(layers > 1 ? DSTEX_CAP_LAYERED : 0))
+					// An explicitly supplied depth marks the container as a
+					// 2D_ARRAY even when it has a single slice.
+					(p_depth_or_layers > 0 ? DSTEX_CAP_LAYERED : 0))
 			: 0;
 
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::WRITE);
@@ -1819,8 +1823,10 @@ Error DSTex::write_layered_to_file(const String &p_path, const TypedArray<Packed
 		int p_width, int p_height, int p_format, int p_mip_count, int p_compression_level,
 		bool p_is_srgb, bool p_as_image_texture, int p_chunk_size_kb) {
 	const int layer_count = p_layer_data.size();
-	if (layer_count < 2 || layer_count > static_cast<int>(DSTEX_MAX_ARRAY_LAYERS)) {
-		UtilityFunctions::push_error("DSTex: A layered container needs 2..", DSTEX_MAX_ARRAY_LAYERS, " layers.");
+	// LightmapGI writes a 2D_ARRAY sidecar even when the scene fits on one
+	// atlas page. One layer is a valid explicit array container.
+	if (layer_count < 1 || layer_count > static_cast<int>(DSTEX_MAX_ARRAY_LAYERS)) {
+		UtilityFunctions::push_error("DSTex: A layered container needs 1..", DSTEX_MAX_ARRAY_LAYERS, " layers.");
 		return ERR_INVALID_PARAMETER;
 	}
 	int64_t layer_size = -1;
@@ -1998,7 +2004,8 @@ Dictionary DSTex::read_header(const String &p_path) {
 	result["logical_width"] = (header.version == 3 && v3_ext.logical_width > 0) ? v3_ext.logical_width : header.width;
 	result["logical_height"] = (header.version == 3 && v3_ext.logical_height > 0) ? v3_ext.logical_height : header.height;
 	result["depth_or_layers"] = layers;
-	result["texture_type"] = layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	result["texture_type"] = ((header.reserved & DSTEX_CAP_LAYERED) != 0 || layers > 1)
+			? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
 	result["subresource_count"] = static_cast<int64_t>(subresources);
 	result["is_srgb"] = (header.flags & DSTEX_FLAG_SRGB) != 0 || is_rd_format_srgb(static_cast<int>(header.pixel_format));
 	result["as_image_texture"] = (header.flags & DSTEX_FLAG_AS_IMAGE_TEXTURE) != 0;
@@ -2309,7 +2316,8 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 	header_dict["logical_width"] = (header.version == 3 && v3_ext.logical_width > 0) ? v3_ext.logical_width : header.width;
 	header_dict["logical_height"] = (header.version == 3 && v3_ext.logical_height > 0) ? v3_ext.logical_height : header.height;
 	header_dict["depth_or_layers"] = layers;
-	header_dict["texture_type"] = layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	header_dict["texture_type"] = ((header.reserved & DSTEX_CAP_LAYERED) != 0 || layers > 1)
+			? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
 	header_dict["subresource_count"] = static_cast<int64_t>(subresources);
 	header_dict["capabilities"] = header.version == 3 ? header.reserved : 0;
 	header_dict["compression_format"] = header.version == 3 ?

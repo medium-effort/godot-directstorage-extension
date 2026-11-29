@@ -120,7 +120,8 @@ private:
 			bool p_as_image_texture = false,
 			uint32_t p_logical_width = 0,
 			uint32_t p_logical_height = 0,
-			uint32_t p_array_layers = 1) const;
+			uint32_t p_array_layers = 1,
+			bool p_is_layered = false) const;
 
 	// Layered (2D_ARRAY) variant. Kept separate so the mature 2D path above
 	// stays byte-for-byte unchanged for standard textures.
