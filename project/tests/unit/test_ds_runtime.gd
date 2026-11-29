@@ -207,3 +207,33 @@ func _stage_pair(key: String) -> String:
 	imp.store_string("[remap]\n\npath=\"" + dstex_path + "\"\n")
 	imp.close()
 	return png_path
+
+
+func test_non_dsgd_lightmap_warning_records_ctexarray_once() -> void:
+	var root := get_tree().root
+	var runtime: Node = root.get_node_or_null("DSRuntime")
+	if runtime == null:
+		runtime = root.get_node_or_null("DSBatchManager")
+	assert_not_null(runtime, "DSRuntime autoload present")
+	if runtime == null:
+		return
+
+	var data := LightmapGIData.new()
+	var ctexarray := CompressedTexture2DArray.new()
+	var layers: Array[TextureLayered] = []
+	layers.append(ctexarray)
+	data.lightmap_textures = layers
+	var lightmap := LightmapGI.new()
+	lightmap.light_data = data
+	add_child_autofree(lightmap)
+
+	var key := str(data.get_path()) if not str(data.get_path()).is_empty() else str(lightmap.get_path())
+	runtime.call("_on_node_added_warning_check", lightmap)
+	var warned: Dictionary = runtime.get("_non_dsgd_lightmap_warned")
+	assert_true(warned.has(key), "one-shot warning records the .ctexarray lightmap")
+
+	# A second scan of the same node must not record it again.
+	runtime.call("_on_node_added_warning_check", lightmap)
+	warned = runtime.get("_non_dsgd_lightmap_warned")
+	assert_eq(warned.size(), 1, "warning is one-shot per lightmap data")
+
