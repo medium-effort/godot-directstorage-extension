@@ -26,11 +26,17 @@ const RUNTIME_MENU_ITEM: String = "Manage DirectStorage Runtime..."
 const RUNTIME_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/runtime_manager_dialog.tscn"
 const MIGRATION_MENU_ITEM: String = "Migrate textures to DirectStorage..."
 const MIGRATION_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_migration_dialog.tscn"
+const REBUILD_MANIFEST_MENU_ITEM: String = "Rebuild DirectStorage import manifest..."
+const RESTORE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_restore_dialog.tscn"
 const TOOLS_SUBMENU_NAME: String = "dsgd Tools... (DirectStorage)"
 const TOOLS_SUBMENU_VERIFY_ID: int = 0
 const TOOLS_SUBMENU_RUNTIME_ID: int = 1
 const TOOLS_SUBMENU_MIGRATION_ID: int = 2
+const TOOLS_SUBMENU_REBUILD_MANIFEST_ID: int = 3
+const TRACK_IMPORTS_SETTING: String = "dsgd_extension/track_imports"
+const AUTO_RESTORE_SETTING: String = "dsgd_extension/auto_restore_imports_on_enable"
 const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd")
+const MANIFEST = preload("uid://bpvs13oyasrxr")
 const IMPORT_PROFILE_SETTING: String = "dsgd_extension/default_import_profile"
 const AUTO_CONVERT_LIGHTMAP_SETTING: String = "dsgd_extension/auto_convert_baked_lightmaps"
 const LAYERED_IMPORTER_NAME: String = "directstorage_texture_2d_array"
@@ -67,6 +73,11 @@ var _lightmap_warning_emitted: bool = false
 ## Rebuilt once per reimport batch, not once per reimported .exr/.png file.
 var _lmbake_paths_cache: Array[String] = []
 var _lmbake_paths_cache_valid: bool = false
+
+var _manifest_scan_connected: bool = false
+var _restoring: bool = false
+var _is_exiting: bool = false
+var _restore_dialog: Window = null
 
 
 ## Registers the autoload, import plugin, export plugin, and DirectStorage
@@ -164,6 +175,8 @@ func _enter_tree() -> void:
 		ds_context.initialize_ds()
 		_warn_if_runtime_missing(ds_context)
 
+	_setup_import_manifest.call_deferred()
+
 
 ## Unregisters the import plugin, export plugin, and tool menu item when the
 ## editor stops this plugin: a normal editor shutdown and a user-initiated
@@ -177,6 +190,8 @@ func _enter_tree() -> void:
 ## Only `_disable_plugin()`, which the engine calls for a user-initiated
 ## disable alone, unregisters the autoload.
 func _exit_tree() -> void:
+	_is_exiting = true
+	_disconnect_import_tracking()
 	if _importer != null:
 		remove_import_plugin(_importer)
 		_importer = null
@@ -204,6 +219,9 @@ func _exit_tree() -> void:
 	if is_instance_valid(_migration_dialog):
 		_migration_dialog.queue_free()
 		_migration_dialog = null
+	if is_instance_valid(_restore_dialog):
+		_restore_dialog.queue_free()
+		_restore_dialog = null
 
 	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
 		var fs := EditorInterface.get_resource_filesystem()
@@ -248,6 +266,238 @@ func _disable_plugin() -> void:
 		LOG_PREFIX + "Addon disabled in Project Settings. %s autoload and editor hooks unregistered."
 		% AUTOLOAD_NAME
 	)
+
+
+static func _is_headless() -> bool:
+	return DisplayServer.get_name() == "headless"
+
+
+static func _is_test_harness() -> bool:
+	for arg in OS.get_cmdline_user_args():
+		if arg == "--gdextest-run" or arg == "--gdextest-list":
+			return true
+	return false
+
+
+func _supported_extensions() -> PackedStringArray:
+	if _importer == null:
+		return PackedStringArray()
+	return _importer.call("_get_recognized_extensions")
+
+
+func _connect_import_tracking() -> void:
+	if _manifest_scan_connected or _is_exiting or _is_headless() or _is_test_harness():
+		return
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs == null:
+		return
+	if not fs.is_connected("resources_reimported", _on_resources_reimported):
+		fs.connect("resources_reimported", _on_resources_reimported)
+	_manifest_scan_connected = true
+
+
+func _disconnect_import_tracking() -> void:
+	if not _manifest_scan_connected:
+		return
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null and fs.is_connected("resources_reimported", _on_resources_reimported):
+		fs.disconnect("resources_reimported", _on_resources_reimported)
+	_manifest_scan_connected = false
+
+
+func _wait_for_import_idle() -> void:
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs == null:
+		return
+	var deadline := Time.get_ticks_msec() + 30000
+	while (fs.is_scanning() or fs.is_importing()) and Time.get_ticks_msec() < deadline and not _is_exiting:
+		await get_tree().process_frame
+
+
+func _setup_import_manifest() -> void:
+	if not bool(ProjectSettings.get_setting(TRACK_IMPORTS_SETTING, true)) or _is_test_harness():
+		return
+	await _wait_for_import_idle()
+	if _is_exiting:
+		return
+	var loaded := MANIFEST.load_manifest()
+	if not loaded.get("ok", false):
+		var seeded := MANIFEST.seed_from_project(_supported_extensions())
+		var err: int = MANIFEST.save_manifest(seeded)
+		if err != OK:
+			push_warning(LOG_PREFIX + "Import ledger could not be written (%s)." % error_string(err))
+		_connect_import_tracking()
+		return
+	var plan := MANIFEST.build_restore_plan(loaded.get("data", {}), _supported_extensions())
+	var victims: Array[Dictionary] = plan.get("victims", [])
+	if victims.is_empty():
+		_connect_import_tracking()
+		return
+	if _is_headless() or EditorInterface.get_editor_main_screen() == null:
+		if OS.get_environment("DSGD_HEADLESS_RESTORE") == "1":
+			_perform_restore(victims)
+		else:
+			print(LOG_PREFIX + "Import ledger: %d stale sidecar(s) found; restore skipped in headless mode." % victims.size())
+		return
+	if bool(ProjectSettings.get_setting(AUTO_RESTORE_SETTING, false)):
+		_perform_restore(victims)
+	else:
+		_show_restore_prompt(victims)
+
+
+func _show_restore_prompt(victims: Array[Dictionary]) -> void:
+	var scene := ResourceLoader.load(RESTORE_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if scene == null:
+		push_error(LOG_PREFIX + "Restore dialog missing at " + RESTORE_DIALOG_SCENE_PATH)
+		_connect_import_tracking()
+		return
+	var dialog := scene.instantiate() as ConfirmationDialog
+	if dialog == null:
+		_connect_import_tracking()
+		return
+	_restore_dialog = dialog
+	var paths := PackedStringArray()
+	for victim in victims:
+		paths.append(str(victim.get("source", "")))
+	if dialog.has_method("configure"):
+		dialog.call("configure", victims.size(), paths)
+	dialog.confirmed.connect(func() -> void: _perform_restore(victims))
+	dialog.canceled.connect(_on_restore_declined)
+	if dialog.has_signal("open_migration_requested"):
+		dialog.connect("open_migration_requested", _on_restore_migration_requested)
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		EditorInterface.popup_dialog_centered(dialog)
+		return
+	base.add_child(dialog)
+	dialog.popup_centered()
+
+
+func _on_restore_declined() -> void:
+	_connect_import_tracking()
+
+
+func _on_restore_migration_requested() -> void:
+	_connect_import_tracking()
+	_on_migration_menu()
+
+
+func _on_resources_reimported(paths: PackedStringArray) -> void:
+	_on_lightmap_resources_reimported(paths)
+	_on_tracker_resources_reimported(paths)
+
+
+func _on_tracker_resources_reimported(paths: PackedStringArray) -> void:
+	if _restoring or _is_exiting or _is_headless() or _is_test_harness():
+		return
+	if not bool(ProjectSettings.get_setting(TRACK_IMPORTS_SETTING, true)):
+		return
+	var loaded := MANIFEST.load_manifest()
+	if not loaded.get("ok", false):
+		return
+	var data: Dictionary = loaded.get("data", {})
+	var supported := _supported_extensions()
+	var changed := false
+	for raw_path in paths:
+		var source := String(raw_path)
+		var import_path := source + ".import"
+		if not supported.has(source.get_extension().to_lower()) or not FileAccess.file_exists(import_path):
+			MANIFEST.untrack_entry(data, source)
+			changed = true
+			continue
+		var config := ConfigFile.new()
+		if config.load(import_path) != OK:
+			continue
+		var importer := str(config.get_value("remap", "importer", ""))
+		if importer != MANIFEST.IMPORTER_NAME:
+			MANIFEST.untrack_entry(data, source)
+			changed = true
+			continue
+		var params := {}
+		if config.has_section("params"):
+			for key in config.get_section_keys("params"):
+				params[str(key)] = str(config.get_value("params", key, ""))
+		MANIFEST.record_entry(
+			data, source,
+			str(config.get_value("remap", "uid", "")),
+			FileAccess.get_md5(source),
+			MANIFEST.IMPORTER_SCRIPT.FORMAT_VERSION,
+			params
+		)
+		changed = true
+	if changed:
+		var err: int = MANIFEST.save_manifest(data)
+		if err != OK:
+			push_warning(LOG_PREFIX + "Import ledger could not be updated (%s)." % error_string(err))
+
+
+func _perform_restore(victims: Array[Dictionary]) -> void:
+	_restoring = true
+	var applied := MANIFEST.apply_restore(victims)
+	var reimport_paths: Array[String] = []
+	for path in applied.get("reimport", []):
+		reimport_paths.append(String(path))
+	var failed_write: Array[Dictionary] = applied.get("failed", [])
+	if not reimport_paths.is_empty():
+		EditorInterface.get_resource_filesystem().reimport_files(reimport_paths)
+		await _wait_for_import_idle()
+	var verified := MANIFEST.verify_restore(victims)
+	var good_count := 0
+	var bad_results: Array[Dictionary] = []
+	var by_source := {}
+	for victim in victims:
+		by_source[str(victim.get("source", ""))] = victim
+	var loaded := MANIFEST.load_manifest()
+	var data: Dictionary = loaded.get("data", MANIFEST._blank()) if loaded.get("ok", false) else MANIFEST._blank()
+	for result in verified:
+		var source := str(result.get("source", ""))
+		if not bool(result.get("verified", false)):
+			bad_results.append(result)
+			MANIFEST.untrack_entry(data, source)
+			continue
+		good_count += 1
+		var victim: Dictionary = by_source.get(source, {})
+		var entry: Dictionary = victim.get("entry", {})
+		MANIFEST.record_entry(
+			data, source,
+			str(entry.get("uid", "")),
+			FileAccess.get_md5(source),
+			MANIFEST.IMPORTER_SCRIPT.FORMAT_VERSION,
+			entry.get("params", {})
+		)
+	for failure in failed_write:
+		MANIFEST.untrack_entry(data, str(failure.get("source", "")))
+	var err: int = MANIFEST.save_manifest(data)
+	if err != OK:
+		push_warning(LOG_PREFIX + "Import ledger could not be saved after restore (%s)." % error_string(err))
+	print(
+		LOG_PREFIX + "Import restore finished: %d restored, %d failed, %d skipped."
+		% [good_count, bad_results.size() + failed_write.size(), victims.size() - good_count - bad_results.size() - failed_write.size()]
+	)
+	if not bad_results.is_empty() and not _is_headless() and EditorInterface.get_editor_main_screen() != null:
+		var lines := PackedStringArray()
+		for result in bad_results:
+			lines.append(str(result.get("source", "")) + ": " + str(result.get("detail", "")))
+		var dialog := AcceptDialog.new()
+		dialog.title = "DirectStorage restore results"
+		dialog.dialog_text = "Some assets could not be restored:\n\n" + "\n".join(lines)
+		var base := EditorInterface.get_base_control()
+		if base != null:
+			base.add_child(dialog)
+		EditorInterface.popup_dialog_centered(dialog)
+	_restoring = false
+	_connect_import_tracking()
+
+
+func _on_rebuild_manifest_menu() -> void:
+	if _is_test_harness() or _is_exiting:
+		return
+	var data := MANIFEST.seed_from_project(_supported_extensions())
+	var err: int = MANIFEST.save_manifest(data)
+	if err != OK:
+		push_error(LOG_PREFIX + "Could not rebuild the import ledger (%s)." % error_string(err))
+		return
+	print(LOG_PREFIX + "Import ledger rebuilt with %d asset(s)." % (data.get("entries", {}) as Dictionary).size())
 
 
 ## Carries export-preset options across the settings rename.
@@ -725,6 +975,7 @@ func _add_tools_submenu() -> void:
 	_tools_submenu.add_item(VERIFY_MENU_ITEM, TOOLS_SUBMENU_VERIFY_ID)
 	_tools_submenu.add_item(RUNTIME_MENU_ITEM, TOOLS_SUBMENU_RUNTIME_ID)
 	_tools_submenu.add_item(MIGRATION_MENU_ITEM, TOOLS_SUBMENU_MIGRATION_ID)
+	_tools_submenu.add_item(REBUILD_MANIFEST_MENU_ITEM, TOOLS_SUBMENU_REBUILD_MANIFEST_ID)
 	_tools_submenu.id_pressed.connect(_on_tools_submenu_pressed)
 	add_tool_submenu_item(TOOLS_SUBMENU_NAME, _tools_submenu)
 
@@ -737,6 +988,8 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_runtime_menu()
 		TOOLS_SUBMENU_MIGRATION_ID:
 			_on_migration_menu()
+		TOOLS_SUBMENU_REBUILD_MANIFEST_ID:
+			_on_rebuild_manifest_menu()
 
 
 ## LightmapGI writes a 2d_array_texture sidecar and then calls
@@ -768,7 +1021,7 @@ func _on_resources_reimporting(sources: PackedStringArray) -> void:
 
 ## Warning-only path. The actual conversion happens in _on_resources_reimporting
 ## so the bake's own import produces the layered artifact directly.
-func _on_resources_reimported(sources: PackedStringArray) -> void:
+func _on_lightmap_resources_reimported(sources: PackedStringArray) -> void:
 	if not Engine.is_editor_hint():
 		return
 	if bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false)):
@@ -885,3 +1138,4 @@ func _collect_lmbake_paths(dir: EditorFileSystemDirectory, depth: int, out: Arra
 			out.append(base.path_join(name))
 	for i in dir.get_subdir_count():
 		_collect_lmbake_paths(dir.get_subdir(i), depth + 1, out)
+
