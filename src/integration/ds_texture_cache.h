@@ -10,6 +10,7 @@
 
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/classes/ref.hpp>
+#include <godot_cpp/classes/texture.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
@@ -51,7 +52,7 @@ private:
 	bool warned_prewarm_hard_cap = false;
 
 	struct CacheEntry {
-		Ref<Texture2D> texture;
+		Ref<Texture> texture;
 		List<String>::Element *lru_element = nullptr;
 		Vector<String> aliases;
 		bool prewarm_origin = false;
@@ -62,8 +63,8 @@ private:
 	List<String> lru_list;
 	HashSet<String> in_flight_takeovers;
 
-	bool _is_entry_evictable_locked(const String &p_path, const Ref<Texture2D> &p_texture) const;
-	bool _evict_oldest(std::vector<Ref<Texture2D>> &r_evicted, bool p_skip_prewarm = false);
+	bool _is_entry_evictable_locked(const String &p_path, const Ref<Texture> &p_texture) const;
+	bool _evict_oldest(std::vector<Ref<Texture>> &r_evicted, bool p_skip_prewarm = false);
 	void _remove_entry(const String &p_canonical_path);
 	void _bind_alias_locked(const String &p_canonical_path, const String &p_alias_path);
 	void _unbind_alias_locked(const String &p_alias_path);
@@ -98,7 +99,10 @@ public:
 	DSTextureCache();
 	~DSTextureCache();
 
+	// 2D-only compatibility view: returns null when the cached entry is layered.
 	Ref<Texture2D> get_cached(const String &p_path, int p_cache_mode = CACHE_MODE_REUSE);
+	// Base-texture view used by layered (Texture2DArrayRD / Texture2DArray) callers.
+	Ref<Texture> get_cached_texture(const String &p_path, int p_cache_mode = CACHE_MODE_REUSE);
 	// Returns true when the cache took ownership of p_texture. False means the
 	// call was a no-op (disabled cache, ignored mode, null/invalid texture or
 	// empty path). On false, a caller that created a Texture2DRD still owns the
@@ -110,6 +114,8 @@ public:
 	// p_prewarm marks entries stored by a prewarm batch; evicting one before
 	// its batch finishes is counted/warned once (C++-only, not a new binding).
 	bool store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false);
+	// Base-texture variant for layered textures. C++ callers only (not bound).
+	bool store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false);
 	void add_alias(const String &p_canonical_path, const String &p_alias_path);
 	void remove_alias(const String &p_alias_path);
 	bool has_alias(const String &p_alias_path) const;

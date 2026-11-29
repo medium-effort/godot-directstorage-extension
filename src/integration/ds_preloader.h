@@ -67,6 +67,7 @@
 
 namespace godot {
 
+class Texture;
 class Texture2D;
 class RenderingDevice;
 class DSContext;
@@ -91,6 +92,9 @@ public:
 		uint32_t pixel_format = 0;
 		bool is_srgb = false;
 		uint32_t mip_count = 0;
+		// 1 for standard 2D, >= 2 for a 2D_ARRAY. Mip tables are then indexed
+		// by layer * mip_count + mip and have that many entries.
+		uint32_t array_layers = 1;
 		bool is_v2 = false;
 		bool as_image_texture = false;
 		// Payload codec as declared by the container (DSCompressionFormat).
@@ -473,7 +477,7 @@ private:
 	// compressed footprints). Mirrors _load_texture_payload's split.
 	static bool expand_requests(const Payload &p_payload, uint64_t p_tag, Vector<Ref<DSRequest>> &r_out);
 
-	static Ref<Texture2D> build_texture(const Payload &p_meta, const std::vector<PackedByteArray> &p_buffers);
+	static Ref<Texture> build_texture(const Payload &p_meta, const std::vector<PackedByteArray> &p_buffers);
 
 	// GPU chunk pipeline (all render-thread-affine RD work happens in
 	// process_gpu_chunk_on_render_thread; pump/attach/orphan helpers run

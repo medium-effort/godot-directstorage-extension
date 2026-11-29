@@ -30,6 +30,9 @@
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/texture.hpp>
+#include <godot_cpp/classes/texture2d_array.hpp>
+#include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/thread.hpp>
 #include <godot_cpp/classes/time.hpp>
@@ -98,6 +101,7 @@ static dsgd_texture_pipeline::GpuUploadPlanInput make_gpu_upload_plan_input(cons
 	input.height = p_meta.height;
 	input.pixel_format = p_meta.pixel_format;
 	input.mip_count = p_meta.mip_count;
+	input.array_layers = p_meta.array_layers;
 	input.compression_format = p_meta.compression_format;
 	input.data_offset = p_meta.data_offset;
 	input.compressed_size = p_meta.compressed_size;
@@ -441,7 +445,6 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 	}
 	DSTexHeader header;
 	memcpy(&header, bulk.ptr(), sizeof(DSTexHeader));
-
 	// Validation mirrors DSTex::read_header (magic, dimensions, 1..16 mips, the
 	// dstex_sizes_are_sane() size contract, mip-table bounds) and adds the
 	// per-mip sum contract that DSPkg::open() and the Win32 enqueue path already
@@ -467,6 +470,7 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 	// v1/v2 carry no codec field, so their payload is GDeflate by definition.
 	DSCompressionFormat payload_format = DSCompressionFormat::GDEFLATE;
 	uint64_t header_capabilities = 0;
+	uint32_t header_layers = 1;
 	if (header.version == 3) {
 		if (bulk.size() < static_cast<int64_t>(sizeof(DSTexHeaderV3))) {
 			return false;
@@ -480,10 +484,16 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 			UtilityFunctions::push_error("DSTex: v3 logical dimensions exceed storage dimensions.");
 			return false;
 		}
-		if (v3_ext.depth_or_layers > 1) {
-			UtilityFunctions::push_error("DSTex: Preload does not support 3D/array textures until wired.");
+		const bool layered = (header.reserved & DSTEX_CAP_LAYERED) != 0;
+		if (v3_ext.depth_or_layers > 1 && !layered) {
+			UtilityFunctions::push_error("DSTex: Layer count requires DSTEX_CAP_LAYERED.");
 			return false;
 		}
+		if (layered && (v3_ext.depth_or_layers < 2 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS)) {
+			UtilityFunctions::push_error("DSTex: Invalid layered depth_or_layers.");
+			return false;
+		}
+		header_layers = layered ? v3_ext.depth_or_layers : 1U;
 		const uint64_t capabilities = header.reserved;
 		if ((capabilities & ~DSTEX_CAP_KNOWN_MASK) != 0) {
 			UtilityFunctions::push_error("DSTex: Unknown v3 capability bits.");
@@ -518,7 +528,7 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 		UtilityFunctions::push_error("DSTex: Invalid mip count (must be 1..16).");
 		return false;
 	}
-	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size)) {
+	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size, header_layers)) {
 		UtilityFunctions::push_error("DSTex: Header sizes exceed sane texture bounds (FMT-01).");
 		return false;
 	}
@@ -582,6 +592,13 @@ bool DSPreloader::read_header_uncached(const String &p_dstex_path, PayloadHeader
 			filled.mip_sizes[i] = static_cast<int32_t>(mip_entry.size);
 		}
 	} else if (header.version == 2 || header.version == 3) {
+		if ((header_capabilities & DSTEX_CAP_LAYERED) != 0) {
+			// Layered subresource tables can be far longer than the fixed
+			// 16-slot header cache. The full validated header is re-read by
+			// payload_from_header(), so defer all table checks to it.
+			filled.capabilities = header_capabilities;
+			return true;
+		}
 		// Each table entry is a uint32 and there are at most 16 of them, so the
 		// sums cannot overflow uint64 and need no guard of their own.
 		DSTexMipEntryV2 entries[DSTEX_MAX_MIP_COUNT];
@@ -698,6 +715,52 @@ bool DSPreloader::payload_from_header(const String &p_engine_path, const String 
 	r_out.compressed_size = p_header.compressed_size;
 	r_out.compression_format = p_header.compression_format;
 	r_out.is_v2 = p_header.version >= 2;
+	// Layered files have up to DSTEX_MAX_SUBRESOURCES table entries, far more
+	// than the fixed 16-slot header cache. Re-read the validated header so the
+	// payload carries the full variable-length tables; the 2D fast path below
+	// is unchanged. A zero version means a stale/empty cache record, which the
+	// full parse also repairs.
+	if (p_header.version == 0 || (p_header.capabilities & DSTEX_CAP_LAYERED) != 0) {
+		Ref<DSTex> full_reader;
+		full_reader.instantiate();
+		const Dictionary full = full_reader->read_header(p_dstex_path);
+		if (full.is_empty()) {
+			r_out = Payload();
+			return false;
+		}
+		r_out.array_layers = static_cast<uint32_t>(full.get("depth_or_layers", 1));
+		r_out.width = full.get("width", 0);
+		r_out.height = full.get("height", 0);
+		r_out.logical_width = full.get("logical_width", 0);
+		r_out.logical_height = full.get("logical_height", 0);
+		r_out.pixel_format = full.get("pixel_format", 0);
+		r_out.mip_count = full.get("mip_count", 0);
+		r_out.original_size = full.get("original_size", 0);
+		r_out.compressed_size = full.get("compressed_size", 0);
+		r_out.compression_format = full.get("compression_format", static_cast<int>(DSCompressionFormat::GDEFLATE));
+		const uint32_t flags = full.get("flags", 0);
+		r_out.is_srgb = (flags & 1U) != 0 || DSTex::is_rd_format_srgb((int)r_out.pixel_format);
+		r_out.as_image_texture = (flags & 2U) != 0;
+		const int version = full.get("version", 0);
+		r_out.is_v2 = version >= 2;
+		r_out.mip_offsets = (PackedInt64Array)full.get("mip_offsets", PackedInt64Array());
+		r_out.mip_sizes = (PackedInt32Array)full.get("mip_sizes", PackedInt32Array());
+		r_out.mip_uncompressed_sizes = (PackedInt32Array)full.get("mip_uncompressed_sizes", PackedInt32Array());
+		r_out.mip_row_pitches = (PackedInt32Array)full.get("mip_row_pitches", PackedInt32Array());
+		r_out.mip_chunk_counts = (PackedInt32Array)full.get("mip_chunk_counts", PackedInt32Array());
+		r_out.chunk_offsets = (PackedInt64Array)full.get("chunk_offsets", PackedInt64Array());
+		r_out.chunk_compressed_sizes = (PackedInt32Array)full.get("chunk_compressed_sizes", PackedInt32Array());
+		r_out.chunk_uncompressed_sizes = (PackedInt32Array)full.get("chunk_uncompressed_sizes", PackedInt32Array());
+		r_out.chunked = static_cast<bool>(full.get("chunked", false));
+		const uint64_t entry_size = version == 1 ? sizeof(DSTexMipEntry) : sizeof(DSTexMipEntryV2);
+		uint64_t data_offset = dstex_header_size(version) +
+				entry_size * static_cast<uint64_t>(r_out.mip_count) * r_out.array_layers;
+		if (r_out.is_v2) {
+			data_offset = (data_offset + 511) & ~uint64_t(511);
+		}
+		r_out.data_offset = data_offset;
+		return true;
+	}
 	// Bulk mip-table copy: one resize (single zero-fill alloc) + one memcpy
 	// per table instead of 4*mip_count bounds-checked operator[] pairs. Array SHAPES unchanged — v1 keeps all
 	// four tables sized mip_count (zero-filled tail, exactly as the element
@@ -869,7 +932,7 @@ bool DSPreloader::validate_payload(const Payload &p_payload) {
 		UtilityFunctions::push_warning("DSPreloader: Invalid dimensions or mip count for '", p_payload.engine_path, "'; skipping prewarm.");
 		return false;
 	}
-	if (!dstex_sizes_are_sane(p_payload.width, p_payload.height, p_payload.original_size, p_payload.compressed_size)) {
+	if (!dstex_sizes_are_sane(p_payload.width, p_payload.height, p_payload.original_size, p_payload.compressed_size, p_payload.array_layers)) {
 		UtilityFunctions::push_warning("DSPreloader: Header sizes exceed sane texture bounds for '", p_payload.engine_path, "'; skipping prewarm.");
 		return false;
 	}
@@ -883,7 +946,7 @@ bool DSPreloader::validate_payload(const Payload &p_payload) {
 		return false;
 	}
 	if (p_payload.is_v2) {
-		int64_t mips = (int64_t)p_payload.mip_count;
+		const int64_t mips = static_cast<int64_t>(p_payload.mip_count) * p_payload.array_layers;
 		if (p_payload.mip_offsets.size() < mips || p_payload.mip_sizes.size() < mips || p_payload.mip_uncompressed_sizes.size() < mips) {
 			UtilityFunctions::push_warning("DSPreloader: Incomplete v2 mip metadata for '", p_payload.engine_path, "'; skipping prewarm.");
 			return false;
@@ -982,13 +1045,14 @@ bool DSPreloader::prevalidate_gdeflate_payload(const Payload &p_payload, Ref<Fil
 		uint64_t offset;
 		uint64_t declared_size;
 	};
+	const uint32_t subresource_total = p_payload.mip_count * p_payload.array_layers;
 	std::vector<Stream> streams;
-	streams.reserve(static_cast<size_t>(p_payload.mip_count) + 4);
+	streams.reserve(static_cast<size_t>(subresource_total) + 4);
 	if (!p_payload.is_v2) {
 		streams.push_back({ p_payload.data_offset, p_payload.original_size });
 	} else if (p_payload.chunked) {
 		int64_t chunk_cursor = 0;
-		for (uint32_t i = 0; i < p_payload.mip_count; ++i) {
+		for (uint32_t i = 0; i < subresource_total; ++i) {
 			const int32_t count = p_payload.mip_chunk_counts.size() > static_cast<int64_t>(i)
 					? p_payload.mip_chunk_counts[i]
 					: 1;
@@ -1008,7 +1072,7 @@ bool DSPreloader::prevalidate_gdeflate_payload(const Payload &p_payload, Ref<Fil
 			}
 		}
 	} else {
-		for (uint32_t i = 0; i < p_payload.mip_count; ++i) {
+		for (uint32_t i = 0; i < subresource_total; ++i) {
 			streams.push_back({ static_cast<uint64_t>(p_payload.mip_offsets[i]),
 					static_cast<uint64_t>(p_payload.mip_uncompressed_sizes[i]) });
 		}
@@ -1061,13 +1125,14 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 		r_out.push_back(req);
 		return true;
 	}
-	r_out.reserve((int64_t)p_payload.mip_count);
+	const uint32_t subresource_total = p_payload.mip_count * p_payload.array_layers;
+	r_out.reserve((int64_t)subresource_total);
 	if (p_payload.chunked) {
 		// One request per chunk so each stream gets its own destination buffer;
 		// complete_cpu_entry() concatenates the buffers back into one footprint
 		// per mip before build_texture() sees them.
 		int64_t chunk_cursor = 0;
-		for (uint32_t i = 0; i < p_payload.mip_count; ++i) {
+		for (uint32_t i = 0; i < subresource_total; ++i) {
 			const int32_t count = p_payload.mip_chunk_counts.size() > static_cast<int64_t>(i)
 					? p_payload.mip_chunk_counts[i]
 					: 1;
@@ -1118,7 +1183,7 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 	const int64_t *offsets = p_payload.mip_offsets.ptr();
 	const int32_t *sizes = p_payload.mip_sizes.ptr();
 	const int32_t *uncomps = p_payload.mip_uncompressed_sizes.ptr();
-	for (uint32_t i = 0; i < p_payload.mip_count; ++i) {
+	for (uint32_t i = 0; i < subresource_total; ++i) {
 		uint64_t size = (uint64_t)(int64_t)sizes[i];
 		uint64_t uncomp = (uint64_t)(int64_t)uncomps[i];
 		if (size == 0 || size > UINT32_MAX || uncomp == 0 || uncomp > UINT32_MAX || uncomp > MAX_PREWARM_REQUEST_BYTES) {
@@ -1318,15 +1383,16 @@ static size_t count_cpu_requests_for_payload(const DSPreloader::Payload &p_meta)
 	if (!p_meta.is_v2 || p_meta.mip_count == 0) {
 		return 1;
 	}
+	const uint32_t subresource_total = p_meta.mip_count * p_meta.array_layers;
 	if (!p_meta.chunked) {
-		return static_cast<size_t>(p_meta.mip_count);
+		return static_cast<size_t>(subresource_total);
 	}
 	// Mirror expand_requests(): a chunked v3 payload emits one request per
-	// chunk (or one whole-mip request when a mip has <= 1 chunk). This total
-	// is locked at resolution time and drives is_prewarm_complete(), so it
-	// must count the same units the enqueue loop actually produces.
+	// chunk (or one whole-subresource request when a mip has <= 1 chunk). This
+	// total is locked at resolution time and drives is_prewarm_complete(), so
+	// it must count the same units the enqueue loop actually produces.
 	size_t requests = 0;
-	for (uint32_t i = 0; i < p_meta.mip_count; ++i) {
+	for (uint32_t i = 0; i < subresource_total; ++i) {
 		const int32_t chunks = p_meta.mip_chunk_counts.size() > static_cast<int64_t>(i)
 				? p_meta.mip_chunk_counts[i]
 				: 1;
@@ -1599,7 +1665,7 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 	if (!ds_prewarm_format_eligible(static_cast<int>(p_payload.pixel_format))) {
 		return false;
 	}
-	const int64_t mips = (int64_t)p_payload.mip_count;
+	const int64_t mips = static_cast<int64_t>(p_payload.mip_count) * p_payload.array_layers;
 	if (p_payload.mip_offsets.size() < mips || p_payload.mip_sizes.size() < mips ||
 			p_payload.mip_uncompressed_sizes.size() < mips) {
 		return false;
@@ -1987,7 +2053,7 @@ void DSPreloader::alloc_gpu_item_on_render_thread(RenderingDevice *p_rd, DSConte
 	// Mirror the loader can_attempt_gpu texture_create (Component 1 sRGB
 	// share included) so 3D PBR albedo sampling stays valid.
 	Ref<RDTextureFormat> rd_fmt = dsgd_texture_pipeline::build_gpu_destination_texture_format(
-			m.width, m.height, m.pixel_format, m.mip_count);
+			m.width, m.height, m.pixel_format, m.mip_count, m.array_layers);
 
 	Ref<RDTextureView> rd_view;
 	rd_view.instantiate();
@@ -2238,9 +2304,18 @@ void DSPreloader::complete_gpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 		UtilityFunctions::push_warning("DSPreloader: texture cache will not own GPU prewarm texture '", p_entry.meta.engine_path, "'; releasing its RID (sync load remains available).");
 		return;
 	}
-	Ref<Texture2DRD> tex_rd;
-	tex_rd.instantiate();
-	tex_rd->set_texture_rd_rid(p_entry.gpu_tex_rid);
+	Ref<Texture> gpu_texture;
+	if (p_entry.meta.array_layers > 1) {
+		Ref<Texture2DArrayRD> layered_rd;
+		layered_rd.instantiate();
+		layered_rd->set_texture_rd_rid(p_entry.gpu_tex_rid);
+		gpu_texture = layered_rd;
+	} else {
+		Ref<Texture2DRD> tex_rd;
+		tex_rd.instantiate();
+		tex_rd->set_texture_rd_rid(p_entry.gpu_tex_rid);
+		gpu_texture = tex_rd;
+	}
 	// NOTE: no size override here. The wrap above executes asynchronously on
 	// the render thread, so the RS wrapper RID is not available yet, and the
 	// device RID lives in the RD namespace that texture_set_size_override
@@ -2251,7 +2326,7 @@ void DSPreloader::complete_gpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 	const String alias = (p_entry.meta.payload_key != p_entry.meta.engine_path) ? p_entry.meta.payload_key : String();
 	// can_own() is a pre-check, not a reservation. If the cache was disabled
 	// between it and store(), store() reports refusal and we still own the RID.
-	if (!p_cache->store(p_entry.meta.engine_path, tex_rd, DSTextureCache::CACHE_MODE_REUSE, alias, true)) {
+	if (!p_cache->store_texture(p_entry.meta.engine_path, gpu_texture, DSTextureCache::CACHE_MODE_REUSE, alias, true)) {
 		queue_gpu_orphan_rid(p_entry.gpu_tex_rid);
 		UtilityFunctions::push_warning("DSPreloader: texture cache refused ownership of GPU prewarm texture '", p_entry.meta.engine_path, "' (disabled or raced); releasing its RID.");
 		return;
@@ -2343,7 +2418,8 @@ void DSPreloader::complete_cpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 	std::vector<PackedByteArray> buffers;
 	if (p_entry.meta.chunked) {
 		int64_t request_cursor = 0;
-		for (uint32_t mip = 0; mip < p_entry.meta.mip_count; ++mip) {
+		const uint32_t subresource_total = p_entry.meta.mip_count * p_entry.meta.array_layers;
+		for (uint32_t mip = 0; mip < subresource_total; ++mip) {
 			const int32_t count = p_entry.meta.mip_chunk_counts.size() > static_cast<int64_t>(mip)
 					? p_entry.meta.mip_chunk_counts[mip]
 					: 1;
@@ -2403,7 +2479,7 @@ void DSPreloader::complete_cpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 			buffers.push_back(p_entry.requests[r]->get_destination_buffer());
 		}
 	}
-	Ref<Texture2D> tex = build_texture(p_entry.meta, buffers);
+	Ref<Texture> tex = build_texture(p_entry.meta, buffers);
 	if (!tex.is_valid()) {
 		UtilityFunctions::push_warning("DSPreloader: Failed to build prewarmed texture for ", p_entry.meta.engine_path, ".");
 		return;
@@ -2411,7 +2487,7 @@ void DSPreloader::complete_cpu_entry(const Tracked &p_entry, DSTextureCache *p_c
 	const String alias = (p_entry.meta.payload_key != p_entry.meta.engine_path) ? p_entry.meta.payload_key : String();
 	// Report the decision: a refused store (cache disabled or raced) keeps
 	// nothing resident, so it must not count as stored.
-	if (p_cache->store(p_entry.meta.engine_path, tex, DSTextureCache::CACHE_MODE_REUSE, alias, true)) {
+	if (p_cache->store_texture(p_entry.meta.engine_path, tex, DSTextureCache::CACHE_MODE_REUSE, alias, true)) {
 		r_stored = 1;
 	} else {
 		UtilityFunctions::print_verbose("DSPreloader: cache refused prewarmed texture '", p_entry.meta.engine_path, "'; not counted as stored.");
@@ -2511,13 +2587,63 @@ Array DSPreloader::_debug_plan_gpu_chunk_slices_for_testing(const PackedInt32Arr
 }
 #endif
 
-Ref<Texture2D> DSPreloader::build_texture(const Payload &p_meta, const std::vector<PackedByteArray> &p_buffers) {
+Ref<Texture> DSPreloader::build_texture(const Payload &p_meta, const std::vector<PackedByteArray> &p_buffers) {
 	if (p_meta.width == 0 || p_meta.height == 0 || p_meta.mip_count == 0 || p_buffers.empty()) {
 		return Ref<Texture2D>();
 	}
 	const int img_fmt = DSTex::rd_format_to_godot_format((int)p_meta.pixel_format);
 	if (img_fmt == Image::FORMAT_MAX || !DSTex::is_format_supported(img_fmt)) {
-		return Ref<Texture2D>();
+		return Ref<Texture>();
+	}
+
+	if (p_meta.array_layers > 1) {
+		const size_t subresources = static_cast<size_t>(p_meta.mip_count) * p_meta.array_layers;
+		if (p_buffers.size() != subresources) {
+			UtilityFunctions::push_warning("DSPreloader: Layered request/buffer count mismatch for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return Ref<Texture>();
+		}
+		TypedArray<Ref<Image>> images;
+		for (uint32_t layer = 0; layer < p_meta.array_layers; ++layer) {
+			PackedByteArray layer_data;
+			uint32_t mip_w = p_meta.width;
+			uint32_t mip_h = p_meta.height;
+			bool layer_ok = true;
+			for (uint32_t mip = 0; mip < p_meta.mip_count; ++mip) {
+				const size_t sub = static_cast<size_t>(layer) * p_meta.mip_count + mip;
+				const DSTexMipLayout layout = DSTex::get_mip_layout(mip_w, mip_h, img_fmt);
+				if (layout.footprint_size == 0 || p_buffers[sub].size() != static_cast<int64_t>(layout.footprint_size)) {
+					layer_ok = false;
+					break;
+				}
+				const int64_t before = layer_data.size();
+				layer_data.resize(before + static_cast<int64_t>(layout.source_size));
+				uint8_t *dst = layer_data.ptrw() + before;
+				const uint8_t *src = p_buffers[sub].ptr();
+				for (uint64_t r = 0; r < layout.row_count; ++r) {
+					memcpy(dst + r * layout.source_row_bytes, src + r * layout.row_pitch,
+							static_cast<size_t>(layout.source_row_bytes));
+				}
+				mip_w = std::max<uint32_t>(1, mip_w / 2);
+				mip_h = std::max<uint32_t>(1, mip_h / 2);
+			}
+			if (!layer_ok) {
+				UtilityFunctions::push_warning("DSPreloader: Failed to decode layer ", layer, " of '", p_meta.engine_path, "'.");
+				return Ref<Texture>();
+			}
+			Ref<Image> image = Image::create_from_data((int)p_meta.width, (int)p_meta.height,
+					p_meta.mip_count > 1, (Image::Format)img_fmt, layer_data);
+			if (image.is_null() || image->is_empty()) {
+				return Ref<Texture>();
+			}
+			images.push_back(image);
+		}
+		Ref<Texture2DArray> array_texture;
+		array_texture.instantiate();
+		if (array_texture->create_from_images(images) != OK) {
+			UtilityFunctions::push_warning("DSPreloader: Failed to create Texture2DArray for '", p_meta.engine_path, "'.");
+			return Ref<Texture>();
+		}
+		return array_texture;
 	}
 
 	size_t expected_mips = p_meta.is_v2 ? (size_t)p_meta.mip_count : 1;

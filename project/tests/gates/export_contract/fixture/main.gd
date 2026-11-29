@@ -26,5 +26,24 @@ func _ready() -> void:
 		str(FileAccess.file_exists("res://assets/used.dstex")),
 		str(FileAccess.file_exists("res://assets/unused.dstex")),
 	])
+	# Opt-in second probe for the layered export case. Kept off by default so
+	# the 24 existing cases keep their single-line probe grammar unchanged.
+	if user_args.contains("--dspkg-layered-probe") and ClassDB.class_exists("DSPkg") and FileAccess.file_exists("res://textures.dspkg"):
+		var pkg = ClassDB.instantiate("DSPkg")
+		if pkg != null and pkg.has_method("open") and pkg.call("open", "res://textures.dspkg") == OK:
+			var info = pkg.call("get_entry_info", "res://assets/layered.dstex")
+			if info is Dictionary and not info.is_empty():
+				print("DSPKG_LAYERED_PROBE version=%d depth=%d texture_type=%d caps=%d subresources=%d payload_layered=%s" % [
+					int(info.get("format_version", 0)),
+					int(info.get("depth_or_layers", 1)),
+					int(info.get("texture_type", 0)),
+					int(info.get("capabilities", 0)),
+					int(info.get("subresource_count", 0)),
+					str(FileAccess.file_exists("res://assets/layered.dstex")),
+				])
+			else:
+				print("DSPKG_LAYERED_PROBE entry_missing=1")
+		else:
+			print("DSPKG_LAYERED_PROBE open_failed=1")
 	await get_tree().process_frame
 	get_tree().quit(0)

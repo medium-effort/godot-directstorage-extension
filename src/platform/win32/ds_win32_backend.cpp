@@ -565,13 +565,13 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 				header.mip_count == 0 || header.mip_count > DSTEX_MAX_MIP_COUNT ||
 				header.compressed_size == 0 || header.original_size == 0 ||
 				(header.flags & ~(DSTEX_FLAG_SRGB | DSTEX_FLAG_AS_IMAGE_TEXTURE)) != 0 ||
-				!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size) ||
 				header.mip_count > (std::numeric_limits<uint64_t>::max() - sizeof(DSTexHeader)) / sizeof(DSTexMipEntryV2)) {
 			return false;
 		}
 
 		const bool is_v3 = header.version == 3;
 		uint64_t capabilities = 0;
+		DSTexHeaderV3Ext v3_ext = {};
 		if (!is_v3) {
 			if (header.reserved != 0) {
 				return false;
@@ -584,16 +584,12 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 			if (ext_data.size() != static_cast<int64_t>(sizeof(DSTexHeaderV3Ext))) {
 				return false;
 			}
-			DSTexHeaderV3Ext v3_ext = {};
 			std::memcpy(&v3_ext, ext_data.ptr(), sizeof(v3_ext));
 			if (v3_ext.reserved0 != 0) {
 				return false;
 			}
 			if (v3_ext.logical_width > header.width || v3_ext.logical_height > header.height) {
 				return false;
-			}
-			if (v3_ext.depth_or_layers > 1) {
-				return false; // Fail closed until 3D/array textures are wired to GPU DMA
 			}
 			capabilities = header.reserved;
 			if ((capabilities & ~DSTEX_CAP_KNOWN_MASK) != 0) {
@@ -619,14 +615,33 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 			}
 		}
 
+		uint32_t layers = 1;
+		if (is_v3) {
+			const bool layered = (capabilities & DSTEX_CAP_LAYERED) != 0;
+			if (layered) {
+				if (v3_ext.depth_or_layers < 2 || v3_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
+					return false;
+				}
+				layers = v3_ext.depth_or_layers;
+			} else if (v3_ext.depth_or_layers > 1) {
+				// A layer count without the capability bit is a malformed header.
+				return false;
+			}
+		}
+		const uint64_t subresources = static_cast<uint64_t>(header.mip_count) * layers;
+		if (subresources > DSTEX_MAX_SUBRESOURCES ||
+				!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size, layers)) {
+			return false;
+		}
+
 		uint64_t file_length = static_cast<uint64_t>(file->get_length());
 		uint64_t header_size = dstex_header_size(header.version);
-		uint64_t mip_table_end = header_size + static_cast<uint64_t>(header.mip_count) * sizeof(DSTexMipEntryV2);
+		uint64_t mip_table_end = header_size + subresources * sizeof(DSTexMipEntryV2);
 		if (mip_table_end > file_length) {
 			return false;
 		}
-		r_entries.resize(header.mip_count);
-		for (uint32_t mip_index = 0; mip_index < header.mip_count; mip_index++) {
+		r_entries.resize(static_cast<int64_t>(subresources));
+		for (uint64_t mip_index = 0; mip_index < subresources; mip_index++) {
 			PackedByteArray entry_data = file->get_buffer(sizeof(DSTexMipEntryV2));
 			if (entry_data.size() != static_cast<int64_t>(sizeof(DSTexMipEntryV2))) {
 				r_entries.clear();
@@ -654,13 +669,13 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 
 		if (is_v3) {
 			if (p_single_mip_index >= 0) {
-				if (static_cast<uint64_t>(p_single_mip_index) >= header.mip_count ||
+				if (static_cast<uint64_t>(p_single_mip_index) >= subresources ||
 						r_entries[static_cast<int64_t>(p_single_mip_index)].chunk_count > 1) {
 					r_entries.clear();
 					return false;
 				}
 			} else {
-				for (uint32_t mip_index = 0; mip_index < header.mip_count; mip_index++) {
+				for (uint64_t mip_index = 0; mip_index < subresources; mip_index++) {
 					if (r_entries[mip_index].chunk_count > 1) {
 						// Multi-mip whole-texture requests cannot target chunked mips.
 						r_entries.clear();
@@ -673,7 +688,7 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 		// Same structural contract as DSTex::read_header/preloader: each mip
 		// footprint must match the declared layout and the table must add up to
 		// the header totals.
-		if (!DSTex::mip_table_is_sane(header, r_entries.ptr())) {
+		if (!DSTex::mip_table_is_sane(header, r_entries.ptr(), layers)) {
 			r_entries.clear();
 			return false;
 		}
@@ -683,8 +698,8 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 		std::vector<std::vector<DSChunkEntry>> chunk_tables;
 		uint64_t total_chunk_entries = 0;
 		if (is_v3) {
-			chunk_tables.resize(header.mip_count);
-			for (uint32_t mip_index = 0; mip_index < header.mip_count; mip_index++) {
+			chunk_tables.resize(static_cast<size_t>(subresources));
+			for (uint64_t mip_index = 0; mip_index < subresources; mip_index++) {
 				const uint32_t chunk_count = r_entries[mip_index].chunk_count;
 				if (chunk_count > 1) {
 					if (total_chunk_entries > std::numeric_limits<uint64_t>::max() - chunk_count) {
@@ -709,7 +724,7 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 		if (is_v3) {
 			const DSCompressionFormat format = DSTex::get_compression_format(capabilities);
 			bool any_chunked = false;
-			for (uint32_t mip_index = 0; mip_index < header.mip_count; mip_index++) {
+			for (uint64_t mip_index = 0; mip_index < subresources; mip_index++) {
 				const DSTexMipEntryV2 &mip_entry = r_entries[mip_index];
 				const uint32_t chunk_count = mip_entry.chunk_count;
 				if (chunk_count == 1) {
@@ -755,7 +770,7 @@ bool Win32Backend::get_texture_mip_entries(const String &p_path, uint64_t p_offs
 		uint64_t compressed_size = 0;
 		uint64_t uncompressed_size = 0;
 		uint64_t previous_end = chunk_table_end;
-		for (uint32_t mip_index = 0; mip_index < header.mip_count; mip_index++) {
+		for (uint64_t mip_index = 0; mip_index < subresources; mip_index++) {
 			const DSTexMipEntryV2 &entry = r_entries[mip_index];
 			if (entry.compressed_size == 0 || entry.uncompressed_size == 0 ||
 					entry.row_pitch == 0 || entry.row_pitch % 256 != 0 ||

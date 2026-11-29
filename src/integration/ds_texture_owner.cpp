@@ -35,7 +35,7 @@ std::atomic<bool> s_release_allowed{ true };
 
 } // namespace
 
-void DSTextureOwner::attach(const Ref<Texture2D> &p_texture, const RID &p_rid) {
+void DSTextureOwner::attach(const Ref<Texture> &p_texture, const RID &p_rid) {
 	if (p_texture.is_null() || !p_texture.is_valid() || !p_rid.is_valid()) {
 		return;
 	}
@@ -75,7 +75,7 @@ void DSTextureOwner::attach(const Ref<Texture2D> &p_texture, const RID &p_rid) {
 	}
 }
 
-void DSTextureOwner::disarm(const Ref<Texture2D> &p_texture) {
+void DSTextureOwner::disarm(const Ref<Texture> &p_texture) {
 	if (p_texture.is_null() || !p_texture.is_valid()) {
 		return;
 	}
@@ -91,7 +91,7 @@ void DSTextureOwner::disarm(const Ref<Texture2D> &p_texture) {
 	}
 }
 
-bool DSTextureOwner::has_owner(const Ref<Texture2D> &p_texture) {
+bool DSTextureOwner::has_owner(const Ref<Texture> &p_texture) {
 	if (p_texture.is_null() || !p_texture.is_valid()) {
 		return false;
 	}

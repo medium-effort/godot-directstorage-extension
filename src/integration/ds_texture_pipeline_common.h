@@ -66,7 +66,8 @@ Ref<DSPkg> open_archive_with_pairing(const String &p_archive_path,
 Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 		uint32_t p_height,
 		uint32_t p_pixel_format,
-		uint32_t p_mip_count);
+		uint32_t p_mip_count,
+		uint32_t p_array_layers = 1);
 
 // Non-owning input descriptor for GPU upload unit enumeration and DSRequest
 // assembly, shared between DSResourceFormatLoader and DSPreloader.
@@ -77,6 +78,8 @@ struct GpuUploadPlanInput {
 	uint32_t height = 0;
 	uint32_t pixel_format = 0;
 	uint32_t mip_count = 0;
+	// > 1 for a 2D_ARRAY: the mip tables are indexed by layer * mip_count + mip.
+	uint32_t array_layers = 1;
 	uint8_t compression_format = 1; // DSCompressionFormat::GDEFLATE
 	uint64_t data_offset = 0;
 	uint64_t compressed_size = 0;
@@ -96,6 +99,7 @@ struct GpuUploadPlanInput {
 
 struct GpuUploadUnit {
 	uint32_t mip = 0;
+	uint32_t subresource = 0; // layer * mip_count + mip (0 for standard 2D)
 	int64_t chunk_index = -1; // -1 for single-chunk whole-subresource mips
 	uint32_t region_top = 0;
 	uint32_t region_bottom = 0;

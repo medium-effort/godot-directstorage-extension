@@ -682,3 +682,38 @@ func test_dds_edge_cases_and_lifecycle() -> void:
 	assert_eq(str(restored_cp.get_value("remap", "importer", "")), "dds")
 	assert_eq(str(restored_cp.get_value("remap", "type", "")), "CompressedTexture2D")
 	assert_eq(str(restored_cp.get_value("remap", "uid", "")), "uid://ds_dxt1_test_uid")
+
+
+func test_layered_import_rewrite_preserves_slices_and_uid() -> void:
+	var raw := (
+		"[remap]\n\n"
+		+ "importer=\"2d_array_texture\"\n"
+		+ "importer_version=7\n"
+		+ "type=\"CompressedTexture2DArray\"\n"
+		+ "uid=\"uid://layered_lightmap_test\"\n"
+		+ "path=\"res://.godot/imported/lightmap.ctexarray\"\n\n"
+		+ "[params]\n\n"
+		+ "slices/horizontal=4\n"
+		+ "slices/vertical=2\n"
+		+ "compress/mode=2\n"
+	)
+	var params := {
+		"slices/horizontal": "4",
+		"slices/vertical": "2",
+		"compress/mode": "2",
+		"__layered_target": "true",
+	}
+	var rewritten := CORE.rewrite_import(raw.to_utf8_buffer(), "adopt", params)
+	assert_ne(rewritten.size(), 0)
+	var cp := ConfigFile.new()
+	var tmp_path := "user://gut_layered_rewrite.import"
+	var f := FileAccess.open(tmp_path, FileAccess.WRITE)
+	f.store_buffer(rewritten)
+	f.close()
+	assert_eq(cp.load(tmp_path), OK)
+	assert_eq(str(cp.get_value("remap", "importer", "")), CORE.LAYERED_IMPORTER)
+	assert_eq(str(cp.get_value("remap", "type", "")), CORE.LAYERED_TYPE)
+	assert_eq(str(cp.get_value("remap", "uid", "")), "uid://layered_lightmap_test")
+	assert_eq(int(cp.get_value("params", "slices/horizontal", 0)), 4)
+	assert_eq(int(cp.get_value("params", "slices/vertical", 0)), 2)
+	assert_eq(str(cp.get_value("params", "__layered_target", "")), "")

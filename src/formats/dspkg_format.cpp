@@ -300,6 +300,20 @@ uint64_t entry_logical_tlv_size(const DSPkgStagedEntry &p_entry) {
 	return staged_entry_needs_logical_tlv(p_entry) ? (DS_TLV_HEADER_SIZE + sizeof(DSPkgTextureLogical)) : 0;
 }
 
+// Layered textures always carry their descriptor: the layer count changes how
+// the mip table is interpreted, so it must never be inferred from the codec.
+bool staged_entry_needs_layered_tlv(const DSPkgStagedEntry &p_entry) {
+	return p_entry.depth_or_layers > 1;
+}
+
+uint64_t entry_layered_tlv_size(const DSPkgStagedEntry &p_entry) {
+	return staged_entry_needs_layered_tlv(p_entry) ? (DS_TLV_HEADER_SIZE + sizeof(DSPkgTextureLayered)) : 0;
+}
+
+uint64_t entry_extension_tlv_size(const DSPkgStagedEntry &p_entry) {
+	return entry_logical_tlv_size(p_entry) + entry_layered_tlv_size(p_entry);
+}
+
 struct DSPkgTlvSummary {
 	bool has_crypto = false;
 	bool has_provenance = false;
@@ -417,6 +431,38 @@ bool parse_entry_logical_tlv(const uint8_t *p_data, uint64_t p_size, bool &r_fou
 			memcpy(&logical, p_data + cursor + DS_TLV_HEADER_SIZE, sizeof(DSPkgTextureLogical));
 			r_logical_width = logical.logical_width;
 			r_logical_height = logical.logical_height;
+			r_found = true;
+			return true;
+		}
+		cursor += padded_size;
+	}
+	return true;
+}
+
+// Scans an already-validated entry TLV table for DS_TLV_TAG_TEXTURE_LAYERED.
+bool parse_entry_layered_tlv(const uint8_t *p_data, uint64_t p_size, bool &r_found,
+		uint32_t &r_texture_type, uint32_t &r_depth_or_layers) {
+	r_found = false;
+	uint64_t cursor = 0;
+	while (cursor < p_size) {
+		uint32_t tag = 0;
+		uint32_t payload_size = 0;
+		memcpy(&tag, p_data + cursor, 4);
+		memcpy(&payload_size, p_data + cursor + 4, 4);
+		uint64_t padded_size = 0;
+		if (!checked_add(DS_TLV_HEADER_SIZE, payload_size, padded_size) ||
+				!align_up(padded_size, 8, padded_size) ||
+				padded_size > p_size - cursor) {
+			return false;
+		}
+		if (tag == DS_TLV_TAG_TEXTURE_LAYERED) {
+			if (payload_size != sizeof(DSPkgTextureLayered)) {
+				return false;
+			}
+			DSPkgTextureLayered layered{};
+			memcpy(&layered, p_data + cursor + DS_TLV_HEADER_SIZE, sizeof(DSPkgTextureLayered));
+			r_texture_type = layered.texture_type;
+			r_depth_or_layers = layered.depth_or_layers;
 			r_found = true;
 			return true;
 		}
@@ -911,11 +957,19 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 
 	int dstex_version = dstex_header.get("version", 0);
 	uint32_t mip_count = dstex_header.get("mip_count", 0);
+	uint32_t depth_or_layers = dstex_version == DSTEX_VERSION_V3
+			? static_cast<uint32_t>(dstex_header.get("depth_or_layers", 1)) : 1U;
+	if (depth_or_layers == 0 || depth_or_layers > DSTEX_MAX_ARRAY_LAYERS ||
+			static_cast<uint64_t>(mip_count) * depth_or_layers > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_error("DSPkg: .dstex layered subresource count is invalid: ", p_dstex_path);
+		return ERR_INVALID_DATA;
+	}
+	const uint32_t subresources = mip_count * depth_or_layers;
 	PackedInt64Array source_mip_offsets = dstex_header.get("mip_offsets", PackedInt64Array());
 	PackedInt32Array source_mip_sizes = dstex_header.get("mip_sizes", PackedInt32Array());
-	if (source_mip_offsets.size() != static_cast<int64_t>(mip_count) ||
-			source_mip_sizes.size() != static_cast<int64_t>(mip_count)) {
-		UtilityFunctions::push_error("DSPkg: .dstex mip table does not match its declared mip count: ", p_dstex_path);
+	if (source_mip_offsets.size() != static_cast<int64_t>(subresources) ||
+			source_mip_sizes.size() != static_cast<int64_t>(subresources)) {
+		UtilityFunctions::push_error("DSPkg: .dstex mip table does not match its declared subresource count: ", p_dstex_path);
 		return ERR_INVALID_DATA;
 	}
 
@@ -944,7 +998,7 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 			PackedInt64Array src_chunk_offsets = dstex_header.get("chunk_offsets", PackedInt64Array());
 			PackedInt32Array src_chunk_compressed = dstex_header.get("chunk_compressed_sizes", PackedInt32Array());
 			PackedInt32Array src_chunk_uncompressed = dstex_header.get("chunk_uncompressed_sizes", PackedInt32Array());
-			if (src_chunk_counts.size() != static_cast<int64_t>(mip_count) || src_chunk_offsets.size() == 0 ||
+			if (src_chunk_counts.size() != static_cast<int64_t>(subresources) || src_chunk_offsets.size() == 0 ||
 					src_chunk_compressed.size() != src_chunk_offsets.size() ||
 					src_chunk_uncompressed.size() != src_chunk_offsets.size()) {
 				UtilityFunctions::push_error("DSPkg: chunked .dstex has an incomplete chunk table: ", p_dstex_path);
@@ -979,7 +1033,7 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 		}
 	}
 
-	entry.gpu_metadata = metadata_arrays_are_valid(source_metadata, mip_count);
+	entry.gpu_metadata = metadata_arrays_are_valid(source_metadata, subresources);
 	uint64_t gpu_footprint = 0;
 	if (entry.gpu_metadata) {
 		entry.mip_sizes = source_metadata.get("mip_sizes", PackedInt32Array());
@@ -1036,7 +1090,7 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 	if (entry.chunked) {
 		uint64_t chunk_span = 0;
 		int64_t chunk_cursor = 0;
-		for (uint32_t mip = 0; mip < mip_count; ++mip) {
+		for (uint32_t mip = 0; mip < subresources; ++mip) {
 			if (mip > 0 && !align_up(chunk_span, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, chunk_span)) {
 				UtilityFunctions::push_error("DSPkg: chunked payload span alignment overflow: ", p_dstex_path);
 				return ERR_INVALID_DATA;
@@ -1086,6 +1140,9 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 	}
 	entry.pixel_format = dstex_header.get("pixel_format", 0);
 	entry.mip_count = mip_count;
+	entry.depth_or_layers = depth_or_layers;
+	entry.texture_type = depth_or_layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	entry.subresource_count = subresources;
 	entry.flags = dstex_header.get("flags", 0);
 	entry.source_mip_offsets = source_mip_offsets;
 	entry.source_mip_sizes = source_mip_sizes;
@@ -1217,6 +1274,7 @@ Error DSPkg::finalize() {
 						entry.logical_height == canon.logical_height &&
 						entry.pixel_format == canon.pixel_format &&
 						entry.mip_count == canon.mip_count &&
+						entry.depth_or_layers == canon.depth_or_layers &&
 						entry.compression_format == canon.compression_format &&
 						entry.gpu_metadata == canon.gpu_metadata &&
 						entry.chunked == canon.chunked &&
@@ -1243,7 +1301,7 @@ Error DSPkg::finalize() {
 		const uint8_t out_compression = should_repack_entry(entry)
 				? static_cast<uint8_t>(DSCompressionFormat::NONE)
 				: entry.compression_format;
-		if (out_chunked || entry_logical_tlv_size(entry) > 0 ||
+		if (out_chunked || entry_extension_tlv_size(entry) > 0 ||
 				out_compression != static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)) {
 			write_v5 = true;
 			break;
@@ -1261,7 +1319,7 @@ Error DSPkg::finalize() {
 		}
 		uint16_t path_len = static_cast<uint16_t>(utf8_path.length());
 		uint64_t entry_size = 0;
-		uint32_t mip_count = item.mip_count;
+		uint32_t mip_count = item.subresource_count;
 		uint64_t metadata_size = 0;
 		if (write_gpu_metadata &&
 				(!checked_multiply(mip_count, sizeof(DSPkgMipEntry), metadata_size) ||
@@ -1274,8 +1332,8 @@ Error DSPkg::finalize() {
 		}
 		if (write_v5) {
 			// Texture entries carry no entry metadata, only the extension
-			// table (logical-size TLV when the staged size differs).
-			uint64_t ext_size = entry_logical_tlv_size(item);
+			// table (logical-size and layered-descriptor TLVs as needed).
+			uint64_t ext_size = entry_extension_tlv_size(item);
 			if (!checked_add(entry_size, ext_size, entry_size)) {
 				UtilityFunctions::push_error("DSPkg: Entry extension size overflow.");
 				return ERR_INVALID_PARAMETER;
@@ -1353,7 +1411,7 @@ Error DSPkg::finalize() {
 		uint32_t w = item.width;
 		uint32_t h = item.height;
 		uint32_t fmt = item.pixel_format;
-		uint32_t mips_count = item.mip_count;
+		uint32_t mips_count = item.subresource_count;
 		const PackedInt32Array &mip_sizes_entry = item.mip_sizes;
 		const PackedInt32Array &mip_uncompressed_sizes = item.mip_uncompressed_sizes;
 		const PackedInt32Array &mip_row_pitches = item.mip_row_pitches;
@@ -1444,15 +1502,21 @@ Error DSPkg::finalize() {
 					(static_cast<uint32_t>(DSGaclTransform::NONE) << 16);
 			writer.put_32(descriptor);
 			writer.put_32(0); // metadata_size: texture entries carry none
-			const uint64_t ext_size = entry_logical_tlv_size(item);
+			const uint64_t ext_size = entry_extension_tlv_size(item);
 			writer.put_32(static_cast<uint32_t>(ext_size));
-			if (ext_size > 0) {
+			if (entry_logical_tlv_size(item) > 0) {
 				const uint32_t lw = item.logical_width == 0 ? item.width : item.logical_width;
 				const uint32_t lh = item.logical_height == 0 ? item.height : item.logical_height;
 				writer.put_32(DS_TLV_TAG_TEXTURE_LOGICAL);
 				writer.put_32(sizeof(DSPkgTextureLogical));
 				writer.put_32(lw);
 				writer.put_32(lh);
+			}
+			if (entry_layered_tlv_size(item) > 0) {
+				writer.put_32(DS_TLV_TAG_TEXTURE_LAYERED);
+				writer.put_32(sizeof(DSPkgTextureLayered));
+				writer.put_32(item.texture_type);
+				writer.put_32(item.depth_or_layers);
 			}
 		}
 
@@ -1659,6 +1723,12 @@ Error DSPkg::finalize() {
 		for (uint32_t i = 0; i < count; ++i) {
 			if (sorted_entries[i]->chunked && !should_repack_entry(*sorted_entries[i])) {
 				header_v5.capabilities |= DSPKG_CAP_CHUNKED;
+				break;
+			}
+		}
+		for (uint32_t i = 0; i < count; ++i) {
+			if (sorted_entries[i]->depth_or_layers > 1) {
+				header_v5.capabilities |= DSPKG_CAP_LAYERED_TEXTURE;
 				break;
 			}
 		}
@@ -1883,7 +1953,7 @@ Error DSPkg::finalize() {
 		}
 
 		const bool repack_entry = should_repack_entry(item);
-		const uint32_t mips = item.mip_count;
+		const uint32_t mips = item.subresource_count;
 		if (item.chunked) {
 			// Mirror add_texture's chunk span: 512-aligned mip starts, 8-aligned
 			// chunks after the first (omitted when repacking to NONE), each
@@ -2482,7 +2552,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 	bool used_mesh = false;
 	bool used_content_hash = false;
 	bool used_shared_payload = false;
+	bool used_layered = false;
 	const bool allow_shared_payload = is_v5 && (loaded_capabilities & DSPKG_CAP_SHARED_PAYLOAD) != 0;
+	const bool layered_archive = is_v5 && (loaded_capabilities & DSPKG_CAP_LAYERED_TEXTURE) != 0;
 	HashMap<uint64_t, uint64_t> seen_payload_ends;
 	HashMap<uint64_t, String> canonical_path_by_offset;
 	DSPkgTlvSummary entry_tlv_summary;
@@ -2572,8 +2644,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 					return fail(ERR_FILE_CORRUPT, "Texture entry flags have reserved bits set.");
 				}
 				if (entry.width == 0 || entry.height == 0 || entry.mip_count == 0 ||
-						entry.mip_count > DSTEX_MAX_MIP_COUNT ||
-						!dstex_sizes_are_sane(entry.width, entry.height, entry.original_size, entry.compressed_size)) {
+						entry.mip_count > (layered_archive ? DSTEX_MAX_SUBRESOURCES : DSTEX_MAX_MIP_COUNT) ||
+						(!layered_archive &&
+								!dstex_sizes_are_sane(entry.width, entry.height, entry.original_size, entry.compressed_size))) {
 					return fail(ERR_FILE_CORRUPT, "Invalid entry dimensions or mip count.");
 				}
 				if (entry.metadata_size != 0) {
@@ -2682,6 +2755,31 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 						}
 						entry.logical_width = logical_w;
 						entry.logical_height = logical_h;
+					}
+					bool has_layered = false;
+					uint32_t layered_type = 0;
+					uint32_t layered_depth = 0;
+					if (!parse_entry_layered_tlv(tlv_data, entry.extensions_size, has_layered,
+								layered_type, layered_depth)) {
+						return fail(ERR_FILE_CORRUPT, "Entry layered-descriptor record is malformed.");
+					}
+					if (has_layered) {
+						// A descriptor without the archive capability is a
+						// reader/version mismatch: fail closed.
+						if (!layered_archive) {
+							return fail(ERR_FILE_CORRUPT, "Layered texture TLV requires DSPKG_CAP_LAYERED_TEXTURE.");
+						}
+						if (!ds_texture_type_is_valid(layered_type) ||
+								layered_depth < 2 || layered_depth > DSTEX_MAX_ARRAY_LAYERS ||
+								entry.mip_count % layered_depth != 0 ||
+								entry.mip_count / layered_depth == 0 ||
+								entry.mip_count / layered_depth > DSTEX_MAX_MIP_COUNT) {
+							return fail(ERR_FILE_CORRUPT, "Invalid layered texture descriptor.");
+						}
+						entry.texture_type = layered_type;
+						entry.depth_or_layers = layered_depth;
+						entry.subresource_count = entry.mip_count;
+						used_layered = true;
 					}
 				}
 				if (!reader.skip(entry.extensions_size)) {
@@ -2986,6 +3084,7 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 			{ DSPKG_CAP_CRYPTO_V2, has_crypto_tlv },
 			{ DSPKG_CAP_MULTI_ARCHIVE, has_archive_set_tlv },
 			{ DSPKG_CAP_SHARED_PAYLOAD, used_shared_payload },
+			{ DSPKG_CAP_LAYERED_TEXTURE, used_layered },
 		};
 		for (const CapabilityUse &use : capability_uses) {
 			if (((loaded_capabilities & use.bit) != 0) != use.used) {
@@ -3142,6 +3241,9 @@ Dictionary DSPkg::get_entry_info(const String &p_resource_path) const {
 	result["logical_height"] = entry.logical_height > 0 ? entry.logical_height : entry.height;
 	result["pixel_format"] = entry.pixel_format;
 	result["mip_count"] = entry.mip_count;
+	result["depth_or_layers"] = entry.depth_or_layers;
+	result["texture_type"] = entry.texture_type;
+	result["subresource_count"] = entry.subresource_count;
 	result["flags"] = entry.flags;
 	result["entry_kind"] = loaded_header.version == DSPKG_VERSION_V5 ?
 			static_cast<int>(entry.entry_kind) : static_cast<int>(DSPkgEntryKind::TEXTURE);

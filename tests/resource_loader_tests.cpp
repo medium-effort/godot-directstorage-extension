@@ -21,11 +21,15 @@
 #include <godot_cpp/classes/resource_loader.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/classes/texture2d_array.hpp>
+#include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
+#include <godot_cpp/classes/texture_layered.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/string_name.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/variant.hpp>
 
@@ -291,7 +295,9 @@ GDEX_TEST_T(loader, handles_type_accepts_2d_family_rejects_layered, TAG_INTEGRAT
 	// Rejection is silent by contract: this is a query predicate the engine
 	// calls for every registered loader, so no engine error may be logged here.
 	GDEX_EXPECT_FALSE(loader->_handles_type(texture3d));
-	GDEX_EXPECT_FALSE(loader->_handles_type(texture2d_array));
+	// Layered 2D textures are served by the same container; 3D and Cubemap stay
+	// silent rejections until a consumer exists for them.
+	GDEX_EXPECT_TRUE(loader->_handles_type(texture2d_array));
 	GDEX_EXPECT_FALSE(loader->_handles_type(cubemap));
 }
 
@@ -647,6 +653,47 @@ GDEX_TEST_T(loader, cache_mode_reuse_returns_same_ref, TAG_INTEGRATION) {
 	GDEX_ASSERT_TRUE(cached.is_valid());
 	GDEX_EXPECT_TRUE(cached.ptr() == first.ptr());
 
+	remove_user_file(dstex_path);
+}
+
+GDEX_TEST_T(loader, load_layered_dstex_returns_texture2darray, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_loader_layered.dstex";
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int layer = 0; layer < 2; ++layer) {
+		godot::PackedByteArray data;
+		data.resize(LOADER_PAYLOAD_SIZE);
+		for (int64_t i = 0; i < data.size(); ++i) {
+			data[i] = static_cast<uint8_t>((i * 41 + layer * 17) & 0xFF);
+		}
+		layers.push_back(data);
+	}
+	GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
+			godot::String(dstex_path), layers, LOADER_TEX_WIDTH, LOADER_TEX_HEIGHT,
+			godot::Image::FORMAT_RGBA8, 1)),
+			static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	GDEX_EXPECT_TRUE(loader->_handles_type(godot::StringName("Texture2DArray")));
+	GDEX_EXPECT_TRUE(loader->_handles_type(godot::StringName("CompressedTexture2DArray")));
+	GDEX_EXPECT_TRUE(loader->_get_resource_type(godot::String(dstex_path)) ==
+			godot::String("Texture2DArray"));
+
+	const godot::Variant result = loader->_load(godot::String(dstex_path), godot::String(""),
+			false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> layered(result);
+	GDEX_ASSERT_TRUE(layered.is_valid());
+	GDEX_EXPECT_EQ(layered->get_layers(), 2);
+	GDEX_EXPECT_EQ(layered->get_width(), LOADER_TEX_WIDTH);
+	GDEX_EXPECT_EQ(layered->get_height(), LOADER_TEX_HEIGHT);
+	// Headless loads the CPU path and returns a Texture2DArray. A D3D12 host
+	// with a live RenderingDevice returns Texture2DArrayRD instead.
+	godot::Ref<godot::Texture2DArray> cpu_array = layered;
+	godot::Ref<godot::Texture2DArrayRD> rd_array = layered;
+	GDEX_EXPECT_TRUE(cpu_array.is_valid() || rd_array.is_valid());
 	remove_user_file(dstex_path);
 }
 

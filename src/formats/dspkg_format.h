@@ -151,7 +151,13 @@ struct DSPkgEntry {
 	uint32_t logical_width = 0;
 	uint32_t logical_height = 0;
 	uint32_t pixel_format = 0;
+	// TOC subresource count. For layered textures this is mip_count * layers.
 	uint32_t mip_count = 0;
+	// 1 for standard 2D, >= 2 for a 2D_ARRAY. texture_type follows
+	// DSTEX_TEXTURE_TYPE_* (0 = 2D, 1 = 2D_ARRAY).
+	uint32_t depth_or_layers = 1;
+	uint32_t texture_type = DSTEX_TEXTURE_TYPE_2D;
+	uint32_t subresource_count = 1;
 	uint32_t flags = 0;
 	uint8_t entry_kind = 0;
 	uint8_t compression_format = 0;
@@ -203,6 +209,9 @@ struct DSPkgStagedEntry {
 	uint32_t logical_height = 0;
 	uint32_t pixel_format = 0;
 	uint32_t mip_count = 0;
+	uint32_t depth_or_layers = 1;
+	uint32_t texture_type = DSTEX_TEXTURE_TYPE_2D;
+	uint32_t subresource_count = 1;
 	uint32_t flags = 0;
 	// Source payload codec (DSCompressionFormat). A NONE payload forces the
 	// archive to v5, the only layout with a per-entry codec field.

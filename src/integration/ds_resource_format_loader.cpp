@@ -27,9 +27,12 @@
 #include <godot_cpp/classes/rd_texture_view.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
+#include <godot_cpp/classes/texture2d_array.hpp>
+#include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/thread.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
 
@@ -136,7 +139,10 @@ bool DSResourceFormatLoader::_recognize_path(const String &p_path, const StringN
 // hint and is never dispatched for a type this predicate rejected.
 bool DSResourceFormatLoader::_handles_type(const StringName &p_type) const {
 	const String type_str = p_type;
-	if (type_str.is_empty() || type_str == "Texture2D" || type_str == "CompressedTexture2D" || type_str == "Resource" || type_str == "Texture" || type_str == "RefCounted" || type_str == "Object") {
+	if (type_str.is_empty() || type_str == "Texture2D" || type_str == "CompressedTexture2D" ||
+			type_str == "TextureLayered" || type_str == "Texture2DArray" ||
+			type_str == "CompressedTexture2DArray" ||
+			type_str == "Resource" || type_str == "Texture" || type_str == "RefCounted" || type_str == "Object") {
 		return true;
 	}
 	return false;
@@ -145,6 +151,12 @@ bool DSResourceFormatLoader::_handles_type(const StringName &p_type) const {
 String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 	String ext = p_path.get_extension().to_lower();
 	if (ext == "dstex") {
+		Ref<DSTex> dstex;
+		dstex.instantiate();
+		const Dictionary header = dstex.is_valid() ? dstex->read_header(p_path) : Dictionary();
+		if (!header.is_empty() && static_cast<int>(header.get("depth_or_layers", 1)) > 1) {
+			return "Texture2DArray";
+		}
 		return "Texture2D";
 	}
 	if (ext == "dspkg") {
@@ -428,8 +440,16 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		int p_compression_format,
 		bool p_as_image_texture,
 		uint32_t p_logical_width,
-		uint32_t p_logical_height) const {
+		uint32_t p_logical_height,
+		uint32_t p_array_layers) const {
 	(void)p_is_srgb;
+	if (p_array_layers > 1) {
+		return _load_layered_texture_payload(p_file_path, p_offset, p_compressed_size, p_original_size,
+				p_width, p_height, p_pixel_format, p_array_layers, p_mip_count, p_is_v2,
+				p_mip_offsets, p_mip_sizes, p_mip_uncompressed_sizes, p_mip_row_pitches,
+				p_mip_chunk_counts, p_chunk_offsets, p_chunk_compressed_sizes, p_chunk_uncompressed_sizes,
+				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_compression_format);
+	}
 	// The codec comes from the container header, never from the extension: a
 	// writer that loses to its own compression stores NONE payloads, and those
 	// must not be handed to DirectStorage as GDeflate.
@@ -1052,6 +1072,243 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	return Variant();
 }
 
+Variant DSResourceFormatLoader::_load_layered_texture_payload(
+		const String &p_file_path, uint64_t /*p_offset*/, uint64_t /*p_compressed_size*/,
+		uint64_t /*p_original_size*/, uint32_t p_width, uint32_t p_height,
+		uint32_t p_pixel_format, uint32_t p_array_layers, uint32_t p_mip_count,
+		bool p_is_v2, const PackedInt64Array &p_mip_offsets,
+		const PackedInt32Array &p_mip_sizes, const PackedInt32Array &p_mip_uncompressed_sizes,
+		const PackedInt32Array &p_mip_row_pitches, const PackedInt32Array &p_mip_chunk_counts,
+		const PackedInt64Array &p_chunk_offsets, const PackedInt32Array &p_chunk_compressed_sizes,
+		const PackedInt32Array &p_chunk_uncompressed_sizes, bool p_chunked,
+		const String &p_cache_key, const String &p_original_cache_key,
+		int32_t p_cache_mode, int p_compression_format) const {
+	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
+	if (p_array_layers < 2 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
+			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
+			subresources > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Invalid layered subresource table for '", p_cache_key, "'.");
+		return Variant();
+	}
+	if (p_width == 0 || p_height == 0 || p_pixel_format >= RenderingDevice::DATA_FORMAT_MAX) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Invalid layered texture dimensions or format for '", p_cache_key, "'.");
+		return Variant();
+	}
+	const int img_fmt = DSTex::rd_format_to_godot_format(p_pixel_format);
+	if (img_fmt == Image::FORMAT_MAX || !DSTex::is_format_supported(img_fmt)) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Unsupported layered texture format for '", p_cache_key, "'.");
+		return Variant();
+	}
+	if (p_mip_offsets.size() < static_cast<int64_t>(subresources) ||
+			p_mip_sizes.size() < static_cast<int64_t>(subresources) ||
+			p_mip_uncompressed_sizes.size() < static_cast<int64_t>(subresources) ||
+			p_mip_row_pitches.size() < static_cast<int64_t>(subresources) ||
+			p_mip_chunk_counts.size() < static_cast<int64_t>(subresources)) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Layered mip table is shorter than the subresource count for '", p_cache_key, "'.");
+		return Variant();
+	}
+	const bool is_gdeflate = p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	if (!is_gdeflate && p_compression_format != static_cast<int>(DSCompressionFormat::NONE)) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Unsupported layered payload codec ", p_compression_format, " for '", p_cache_key, "'.");
+		return Variant();
+	}
+
+	DSContext *ds_ctx = DSContext::get_singleton();
+	_maybe_initialize_context(ds_ctx);
+	RenderingServer *rs = RenderingServer::get_singleton();
+	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+	const bool gpu_active = ds_ctx != nullptr && ds_ctx->is_gpu_decompression_enabled();
+	const bool can_attempt_gpu = gpu_active && p_is_v2 && !p_chunked && rd != nullptr && rs != nullptr &&
+			rs->is_on_render_thread() &&
+			rs->get_current_rendering_driver_name().to_lower() == "d3d12";
+
+	if (can_attempt_gpu) {
+		Ref<RDTextureFormat> rd_fmt = dsgd_texture_pipeline::build_gpu_destination_texture_format(
+				p_width, p_height, p_pixel_format, p_mip_count, p_array_layers);
+		Ref<RDTextureView> rd_view;
+		rd_view.instantiate();
+		const RID tex_rid = rd->texture_create(rd_fmt, rd_view, TypedArray<PackedByteArray>());
+		if (tex_rid.is_valid()) {
+			const uint64_t native_format = rd->get_driver_resource(
+					RenderingDevice::DRIVER_RESOURCE_TEXTURE_DATA_FORMAT, tex_rid, 0);
+			if (native_format != 0) {
+				dsgd_texture_pipeline::GpuUploadPlanInput plan;
+				plan.file_path = &p_file_path;
+				plan.debug_label = &p_cache_key;
+				plan.width = p_width;
+				plan.height = p_height;
+				plan.pixel_format = p_pixel_format;
+				plan.mip_count = p_mip_count;
+				plan.array_layers = p_array_layers;
+				plan.compression_format = static_cast<uint8_t>(p_compression_format);
+				plan.chunked = p_chunked;
+				plan.mip_offsets = &p_mip_offsets;
+				plan.mip_sizes = &p_mip_sizes;
+				plan.mip_uncompressed_sizes = &p_mip_uncompressed_sizes;
+				plan.mip_row_pitches = &p_mip_row_pitches;
+				plan.mip_chunk_counts = &p_mip_chunk_counts;
+				plan.chunk_offsets = &p_chunk_offsets;
+				plan.chunk_compressed_sizes = &p_chunk_compressed_sizes;
+				plan.chunk_uncompressed_sizes = &p_chunk_uncompressed_sizes;
+				Vector<Ref<DSRequest>> uploads;
+				if (dsgd_texture_pipeline::build_gpu_upload_requests(plan, tex_rid, native_format, uploads) &&
+						!uploads.is_empty()) {
+					bool all_completed = true;
+					for (int i = 0; i < uploads.size(); ++i) {
+						if (!ds_ctx->enqueue_request(uploads[i], false)) {
+							all_completed = false;
+						}
+					}
+					if (all_completed) {
+						ds_ctx->flush_batch();
+						for (int i = 0; i < uploads.size(); ++i) {
+							if (uploads[i]->get_status() != DSRequest::STATUS_COMPLETED) {
+								all_completed = false;
+								break;
+							}
+						}
+					}
+					if (all_completed) {
+						Ref<Texture2DArrayRD> tex_rd;
+						tex_rd.instantiate();
+						tex_rd->set_texture_rd_rid(tex_rid);
+						const String alias = (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key)
+								? p_original_cache_key : String();
+						DSTextureCache *cache = DSTextureCache::get_singleton();
+						if (cache == nullptr || !cache->store_texture(p_cache_key, tex_rd,
+									p_cache_mode, alias)) {
+							DSTextureOwner::attach(tex_rd, tex_rid);
+						}
+						if (ds_ctx != nullptr) {
+							ds_ctx->note_loader_gpu_load();
+						}
+						return tex_rd;
+					}
+				}
+			}
+			// A failed upload leaves the RID owned by the backend; release_owned_rid
+			// honours in-flight state before freeing it.
+			DSTextureCache::release_owned_rid(tex_rid);
+		}
+	}
+
+	// CPU path: one natural mip chain per layer, assembled into a Texture2DArray.
+	Ref<GDeflateDecompressor> decompressor;
+	decompressor.instantiate();
+	Ref<FileAccess> file = FileAccess::open(p_file_path, FileAccess::READ);
+	if (file.is_null() || !file->is_open()) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Could not open layered payload for '", p_cache_key, "'.");
+		return Variant();
+	}
+	TypedArray<Ref<Image>> images;
+	for (uint32_t layer = 0; layer < p_array_layers; ++layer) {
+		PackedByteArray layer_data;
+		uint32_t mip_w = p_width;
+		uint32_t mip_h = p_height;
+		bool layer_ok = true;
+		for (uint32_t mip = 0; mip < p_mip_count; ++mip) {
+			const int64_t sub = static_cast<int64_t>(layer) * p_mip_count + mip;
+			const DSTexMipLayout layout = DSTex::get_mip_layout(mip_w, mip_h, img_fmt);
+			if (layout.footprint_size == 0) {
+				layer_ok = false;
+				break;
+			}
+			PackedByteArray footprint;
+			if (p_chunked && p_mip_chunk_counts[sub] > 1) {
+				footprint.resize(static_cast<int64_t>(p_mip_uncompressed_sizes[sub]));
+				int64_t chunk_cursor = 0;
+				for (int64_t s = 0; s < sub; ++s) {
+					if (p_mip_chunk_counts[s] > 1) {
+						chunk_cursor += p_mip_chunk_counts[s];
+					}
+				}
+				const uint32_t pitch = static_cast<uint32_t>(p_mip_row_pitches[sub]);
+				uint64_t rows_written = 0;
+				for (int32_t c = 0; c < p_mip_chunk_counts[sub]; ++c, ++chunk_cursor) {
+					if (chunk_cursor >= p_chunk_offsets.size() ||
+							chunk_cursor >= p_chunk_compressed_sizes.size() ||
+							chunk_cursor >= p_chunk_uncompressed_sizes.size()) {
+						layer_ok = false;
+						break;
+					}
+					file->seek(static_cast<uint64_t>(p_chunk_offsets[chunk_cursor]));
+					const int64_t compressed_size = p_chunk_compressed_sizes[chunk_cursor];
+					const PackedByteArray compressed = file->get_buffer(compressed_size);
+					if (compressed.size() != compressed_size || pitch == 0) {
+						layer_ok = false;
+						break;
+					}
+					const int64_t expected = p_chunk_uncompressed_sizes[chunk_cursor];
+					const PackedByteArray decoded = is_gdeflate
+							? decompressor->decompress(compressed, static_cast<int64_t>(expected))
+							: compressed;
+					if (decoded.size() != expected ||
+							rows_written * pitch + expected > static_cast<uint64_t>(layout.footprint_size)) {
+						layer_ok = false;
+						break;
+					}
+					memcpy(footprint.ptrw() + rows_written * pitch, decoded.ptr(), static_cast<size_t>(expected));
+					rows_written += expected / pitch;
+				}
+				if (!layer_ok || rows_written * pitch != static_cast<uint64_t>(layout.footprint_size)) {
+					layer_ok = false;
+					break;
+				}
+			} else {
+				file->seek(static_cast<uint64_t>(p_mip_offsets[sub]));
+				const int64_t compressed_size = p_mip_sizes[sub];
+				const PackedByteArray compressed = file->get_buffer(compressed_size);
+				if (compressed.size() != compressed_size) {
+					layer_ok = false;
+					break;
+				}
+				const int64_t expected = static_cast<int64_t>(p_mip_uncompressed_sizes[sub]);
+				footprint = is_gdeflate ? decompressor->decompress(compressed, expected)
+						: compressed;
+				if (footprint.size() != expected) {
+					layer_ok = false;
+					break;
+				}
+			}
+			// Unpad the 256-byte-pitch footprint to natural rows.
+			const int64_t before = layer_data.size();
+			layer_data.resize(before + static_cast<int64_t>(layout.source_size));
+			uint8_t *dst = layer_data.ptrw() + before;
+			const uint8_t *src = footprint.ptr();
+			for (uint64_t row = 0; row < layout.row_count; ++row) {
+				memcpy(dst + row * layout.source_row_bytes, src + row * layout.row_pitch,
+						static_cast<size_t>(layout.source_row_bytes));
+			}
+			mip_w = std::max<uint32_t>(1, mip_w / 2);
+			mip_h = std::max<uint32_t>(1, mip_h / 2);
+		}
+		if (!layer_ok) {
+			UtilityFunctions::push_error("DSResourceFormatLoader: Failed to decode layer ", layer, " for '", p_cache_key, "'.");
+			return Variant();
+		}
+		Ref<Image> image = Image::create_from_data(p_width, p_height, p_mip_count > 1,
+				static_cast<Image::Format>(img_fmt), layer_data);
+		if (image.is_null() || image->is_empty()) {
+			UtilityFunctions::push_error("DSResourceFormatLoader: Failed to build Image for layer ", layer, " of '", p_cache_key, "'.");
+			return Variant();
+		}
+		images.push_back(image);
+	}
+	Ref<Texture2DArray> array_texture;
+	array_texture.instantiate();
+	if (array_texture->create_from_images(images) != OK) {
+		UtilityFunctions::push_error("DSResourceFormatLoader: Failed to create Texture2DArray for '", p_cache_key, "'.");
+		return Variant();
+	}
+	DSTextureCache *cache = DSTextureCache::get_singleton();
+	if (cache != nullptr) {
+		const String alias = (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key)
+				? p_original_cache_key : String();
+		cache->store_texture(p_cache_key, array_texture, p_cache_mode, alias);
+	}
+	return array_texture;
+}
+
 Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_original_path, bool p_use_sub_threads, int32_t p_cache_mode) const {
 	if (p_cache_mode == ResourceFormatLoader::CACHE_MODE_REUSE) {
 		DSTextureCache *cache = DSTextureCache::get_singleton();
@@ -1171,6 +1428,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 					(entry_info.has("is_srgb") && (bool)entry_info["is_srgb"]) ||
 					DSTex::is_rd_format_srgb(pixel_format);
 			uint32_t mip_count = entry_info["mip_count"];
+			uint32_t depth_or_layers = entry_info.has("depth_or_layers") ? static_cast<uint32_t>(entry_info["depth_or_layers"]) : 1u;
 			bool is_v2 = entry_info.has("has_gpu_metadata") ? (bool)entry_info["has_gpu_metadata"] : false;
 			int entry_kind = entry_info.has("entry_kind") ? (int)entry_info["entry_kind"] : 0;
 			int compression_format = entry_info.has("compression_format") ? (int)entry_info["compression_format"] : 1;
@@ -1209,7 +1467,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			uint32_t logical_width = entry_info.has("logical_width") ? static_cast<uint32_t>(entry_info["logical_width"]) : 0;
 			uint32_t logical_height = entry_info.has("logical_height") ? static_cast<uint32_t>(entry_info["logical_height"]) : 0;
 
-			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height);
+			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers);
 		}
 		UtilityFunctions::push_error("DSResourceFormatLoader: Failed to get entry info from res://textures.dspkg for ", target_path);
 		return Variant();
@@ -1229,6 +1487,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 		bool is_srgb = (header.has("flags") && (static_cast<uint32_t>(header["flags"]) & 1U) != 0) || DSTex::is_rd_format_srgb(pixel_format);
 		bool as_image_texture = (header.has("flags") && (static_cast<uint32_t>(header["flags"]) & 2U) != 0) || (header.has("as_image_texture") && (bool)header["as_image_texture"]);
 		uint32_t mip_count = header["mip_count"];
+		uint32_t depth_or_layers = header.has("depth_or_layers") ? static_cast<uint32_t>(header["depth_or_layers"]) : 1u;
 		uint64_t original_size = header["original_size"];
 		uint64_t compressed_size = header["compressed_size"];
 		const int header_version = header.has("version") ? (int)header["version"] : 1;
@@ -1267,7 +1526,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 		uint32_t logical_width = header.has("logical_width") ? static_cast<uint32_t>(header["logical_width"]) : 0;
 		uint32_t logical_height = header.has("logical_height") ? static_cast<uint32_t>(header["logical_height"]) : 0;
 
-		uint64_t data_offset = dstex_header_size(header_version) + ((is_v2 ? sizeof(DSTexMipEntryV2) : sizeof(DSTexMipEntry)) * mip_count);
+		uint64_t data_offset = dstex_header_size(header_version) + ((is_v2 ? sizeof(DSTexMipEntryV2) : sizeof(DSTexMipEntry)) * static_cast<uint64_t>(mip_count) * depth_or_layers);
 		if (header_version == 3) {
 			PackedInt32Array chunk_counts = header.has("mip_chunk_counts") ? (PackedInt32Array)header["mip_chunk_counts"] : PackedInt32Array();
 			uint64_t total_chunk_entries = 0;
@@ -1282,7 +1541,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			data_offset = (data_offset + 511) & ~uint64_t(511);
 		}
 
-		return _load_texture_payload(p_path, data_offset, compressed_size, original_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height);
+		return _load_texture_payload(p_path, data_offset, compressed_size, original_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers);
 	}
 
 	if (ext == "dspkg") {

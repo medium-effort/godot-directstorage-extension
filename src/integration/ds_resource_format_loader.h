@@ -119,7 +119,35 @@ private:
 			int p_compression_format,
 			bool p_as_image_texture = false,
 			uint32_t p_logical_width = 0,
-			uint32_t p_logical_height = 0) const;
+			uint32_t p_logical_height = 0,
+			uint32_t p_array_layers = 1) const;
+
+	// Layered (2D_ARRAY) variant. Kept separate so the mature 2D path above
+	// stays byte-for-byte unchanged for standard textures.
+	Variant _load_layered_texture_payload(
+			const String &p_file_path,
+			uint64_t p_offset,
+			uint64_t p_compressed_size,
+			uint64_t p_original_size,
+			uint32_t p_width,
+			uint32_t p_height,
+			uint32_t p_pixel_format,
+			uint32_t p_array_layers,
+			uint32_t p_mip_count,
+			bool p_is_v2,
+			const PackedInt64Array &p_mip_offsets,
+			const PackedInt32Array &p_mip_sizes,
+			const PackedInt32Array &p_mip_uncompressed_sizes,
+			const PackedInt32Array &p_mip_row_pitches,
+			const PackedInt32Array &p_mip_chunk_counts,
+			const PackedInt64Array &p_chunk_offsets,
+			const PackedInt32Array &p_chunk_compressed_sizes,
+			const PackedInt32Array &p_chunk_uncompressed_sizes,
+			bool p_chunked,
+			const String &p_cache_key,
+			const String &p_original_cache_key,
+			int32_t p_cache_mode,
+			int p_compression_format) const;
 
 protected:
 	static void _bind_methods();

@@ -10,7 +10,7 @@
 
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
-#include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/classes/texture.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/rid.hpp>
 
@@ -45,13 +45,13 @@ protected:
 public:
 	// Arms p_texture so its RID is released when the texture dies. Call at most
 	// once per texture; re-arming replaces the RID that will be released.
-	static void attach(const Ref<Texture2D> &p_texture, const RID &p_rid);
+	static void attach(const Ref<Texture> &p_texture, const RID &p_rid);
 	// Transfers ownership away from the owner WITHOUT freeing the RID (used
 	// when DSTextureCache::store() accepts the texture). Idempotent; safe on
 	// textures that never had an owner.
-	static void disarm(const Ref<Texture2D> &p_texture);
+	static void disarm(const Ref<Texture> &p_texture);
 	// Whether p_texture currently has an armed owner (tests/diagnostics).
-	static bool has_owner(const Ref<Texture2D> &p_texture);
+	static bool has_owner(const Ref<Texture> &p_texture);
 	// Re-arms releases after a module init -> uninit -> init cycle. Called from
 	// module initialization; without it shutdown()'s latch would keep every
 	// later owner release a silent no-op for the rest of the process.
