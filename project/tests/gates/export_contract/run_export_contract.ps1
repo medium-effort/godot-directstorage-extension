@@ -1124,15 +1124,20 @@ Invoke-Case 'protected_plaintext_archive' {
         $protectedBytes = [System.IO.File]::ReadAllBytes((Join-Path $script:ProtectedStage 'textures.dspkg'))
         $plainBytes = [System.IO.File]::ReadAllBytes((Join-Path $script:PlainArchiveStage 'textures.dspkg'))
 
-        # Fixture proof: the source archive really is a plaintext v4 archive and
+        # Fixture proof: the source archive really is a plaintext archive and
         # the deployed one really is encrypted, or this case proves nothing.
+        # Accept v4 and v5: the layered fixture makes archives v5, but both
+        # layouts keep version/flags/fingerprint/key_id at the same offsets,
+        # so the byte-copy attack below is equally valid. Require the same
+        # version on both sides so the copied bytes describe the same header.
         $plainVersion = [BitConverter]::ToUInt16($plainBytes, 4)
         $plainFlags = [BitConverter]::ToUInt16($plainBytes, 6)
         $plainKeyId = [BitConverter]::ToUInt64($plainBytes, 52)
         $protectedVersion = [BitConverter]::ToUInt16($protectedBytes, 4)
         $protectedFlags = [BitConverter]::ToUInt16($protectedBytes, 6)
-        Add-Check 'protected_plaintext_archive.source_is_plaintext' (($plainVersion -eq 4) -and (($plainFlags -band 2) -eq 0) -and ($plainKeyId -eq 0)) ('version=' + $plainVersion + ' flags=' + $plainFlags + ' key_id=' + $plainKeyId)
-        Add-Check 'protected_plaintext_archive.target_is_encrypted' (($protectedVersion -eq 4) -and (($protectedFlags -band 2) -ne 0)) ('version=' + $protectedVersion + ' flags=' + $protectedFlags)
+        $supportedVersion = (($plainVersion -eq 4) -or ($plainVersion -eq 5))
+        Add-Check 'protected_plaintext_archive.source_is_plaintext' ($supportedVersion -and (($plainFlags -band 2) -eq 0) -and ($plainKeyId -eq 0)) ('version=' + $plainVersion + ' flags=' + $plainFlags + ' key_id=' + $plainKeyId)
+        Add-Check 'protected_plaintext_archive.target_is_encrypted' (($supportedVersion -and ($protectedVersion -eq $plainVersion) -and (($protectedFlags -band 2) -ne 0))) ('version=' + $protectedVersion + ' flags=' + $protectedFlags)
 
         # The attack: copy the eight id bytes out of the cleartext protected header.
         $protectedId = [BitConverter]::ToUInt64($protectedBytes, 20)
@@ -1192,7 +1197,8 @@ Invoke-Case 'protected_plaintext_archive_override' {
         $plainVersion = [BitConverter]::ToUInt16($plainBytes, 4)
         $plainFlags = [BitConverter]::ToUInt16($plainBytes, 6)
         $plainKeyId = [BitConverter]::ToUInt64($plainBytes, 52)
-        Add-Check 'protected_plaintext_archive_override.source_is_plaintext' (($plainVersion -eq 4) -and (($plainFlags -band 2) -eq 0) -and ($plainKeyId -eq 0)) ('version=' + $plainVersion + ' flags=' + $plainFlags + ' key_id=' + $plainKeyId)
+        # v4 and v5 share the header offsets used by the byte-copy attack.
+        Add-Check 'protected_plaintext_archive_override.source_is_plaintext' ((($plainVersion -eq 4) -or ($plainVersion -eq 5)) -and (($plainFlags -band 2) -eq 0) -and ($plainKeyId -eq 0)) ('version=' + $plainVersion + ' flags=' + $plainFlags + ' key_id=' + $plainKeyId)
         $protectedId = [BitConverter]::ToUInt64($protectedBytes, 20)
         [Array]::Copy([BitConverter]::GetBytes($protectedId), 0, $plainBytes, 20, 8)
         [System.IO.File]::WriteAllBytes((Join-Path $stage 'textures.dspkg'), $plainBytes)
@@ -1363,7 +1369,9 @@ Invoke-Case 'partial_salvage' {
         Assert-BootOk -Case 'partial_salvage' -StageDir $stage -Mode 'unprotected' -MinEntries 1
         $boot = $script:LastBoot
         if ($null -ne $boot) {
-            Add-Check 'partial_salvage.entries_one' ($boot.OkEntries -eq 1) ('entries=' + $boot.OkEntries)
+            # used.dstex is deliberately corrupted, so the walk salvages the
+            # two remaining fixtures (unused.dstex and layered.dstex).
+            Add-Check 'partial_salvage.entries_salvaged' ($boot.OkEntries -eq 2) ('entries=' + $boot.OkEntries)
             Add-Check 'partial_salvage.failed_payload_stays_in_pck' ($boot.ProbePayloadUsed -eq 'true') ('payload_used=' + $boot.ProbePayloadUsed)
             Add-Check 'partial_salvage.salvaged_payload_leaves_pck' ($boot.ProbePayloadUnused -eq 'false') ('payload_unused=' + $boot.ProbePayloadUnused)
         }
@@ -1431,7 +1439,9 @@ Invoke-Case 'subset_exclude' {
     Add-Check 'subset_exclude.bundle_declared' ($probe.Bundle -and (-not $probe.Protected)) ('bundle=' + $probe.Bundle)
     Add-Check 'subset_exclude.excluded_payload_absent' ($probe.PayloadUnused -eq $false) ('payload_unused=' + $probe.PayloadUnused)
     $open = Invoke-ArchiveProbe -ProjectDir $proj -ArchivePath $archive -ExpectedId $probe.ArchiveId
-    Add-Check 'subset_exclude.id_pairs_without_manifest' (($open.OpenErr -eq 0) -and ($open.Entries -eq 1)) ('open_err=' + $open.OpenErr + ' entries=' + $open.Entries + ' paths=' + ($open.EntryPaths -join ','))
+    # The exclude filter drops unused.dstex and zzz_trigger.dstex, leaving
+    # used.dstex plus the layered fixture in the archive.
+    Add-Check 'subset_exclude.id_pairs_without_manifest' (($open.OpenErr -eq 0) -and ($open.Entries -eq 2) -and ($open.EntryPaths -contains 'res://assets/used.dstex') -and ($open.EntryPaths -contains 'res://assets/layered.dstex')) ('open_err=' + $open.OpenErr + ' entries=' + $open.Entries + ' paths=' + ($open.EntryPaths -join ','))
     $scan = Invoke-Scan -PackPath $pck
     Add-Check 'subset_exclude.scan_ok' ($scan.Ok) ('verdict=' + $scan.Verdict)
 }
@@ -1451,7 +1461,8 @@ Invoke-Case 'subset_dedicated_server' {
     Add-Check 'subset_dedicated_server.bundle_declared' ($probe.Bundle -and (-not $probe.Protected)) ('bundle=' + $probe.Bundle)
     Add-Check 'subset_dedicated_server.removed_payload_absent' ($probe.PayloadUnused -eq $false) ('payload_unused=' + $probe.PayloadUnused)
     $open = Invoke-ArchiveProbe -ProjectDir $proj -ArchivePath $archive -ExpectedId $probe.ArchiveId
-    Add-Check 'subset_dedicated_server.id_pairs_without_manifest' (($open.OpenErr -eq 0) -and ($open.Entries -eq 1)) ('open_err=' + $open.OpenErr + ' entries=' + $open.Entries + ' paths=' + ($open.EntryPaths -join ','))
+    # Same two survivors as subset_exclude: used.dstex and the layered fixture.
+    Add-Check 'subset_dedicated_server.id_pairs_without_manifest' (($open.OpenErr -eq 0) -and ($open.Entries -eq 2) -and ($open.EntryPaths -contains 'res://assets/used.dstex') -and ($open.EntryPaths -contains 'res://assets/layered.dstex')) ('open_err=' + $open.OpenErr + ' entries=' + $open.Entries + ' paths=' + ($open.EntryPaths -join ','))
     $scan = Invoke-Scan -PackPath $pck
     Add-Check 'subset_dedicated_server.scan_ok' ($scan.Ok) ('verdict=' + $scan.Verdict)
 }
