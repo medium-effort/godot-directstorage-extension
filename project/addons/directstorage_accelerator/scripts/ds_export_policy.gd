@@ -49,6 +49,45 @@ static func resolve_bundle_effective(p_bundle_enabled: bool, p_skipped_payload_c
 	return p_bundle_enabled and p_skipped_payload_count > 0
 
 
+## Resolves the .dstex a resource path stands for, or "" when it is not a
+## DirectStorage payload. Godot stores the resolved artifact in `path` OR in
+## the first matching `path.<feature>` key (VRAM-compressed sidecars are often
+## variant-only), so every remap destination key must be considered; prefer an
+## existing .dstex, then fall back to any existing destination for importers
+## that do not write .dstex themselves.
+static func resolve_dstex_path(p_path: String) -> String:
+	if p_path.ends_with(".dstex"):
+		return p_path if FileAccess.file_exists(p_path) else ""
+	var import_path := p_path + ".import"
+	if not FileAccess.file_exists(import_path):
+		return ""
+	var config := ConfigFile.new()
+	if config.load(import_path) != OK:
+		return ""
+	var importer: String = config.get_value("remap", "importer", "")
+	var candidates: Array[String] = []
+	for k in config.get_section_keys("remap"):
+		var key := str(k)
+		if key != "path" and not key.begins_with("path."):
+			continue
+		var candidate := str(config.get_value("remap", k, "")).strip_edges()
+		if not candidate.is_empty() and not candidates.has(candidate):
+			candidates.append(candidate)
+	var remap_path := ""
+	for candidate in candidates:
+		if candidate.ends_with(".dstex") and FileAccess.file_exists(candidate):
+			remap_path = candidate
+			break
+	if remap_path.is_empty():
+		for candidate in candidates:
+			if FileAccess.file_exists(candidate):
+				remap_path = candidate
+				break
+	if importer != "directstorage_texture" and not remap_path.ends_with(".dstex"):
+		return ""
+	return remap_path
+
+
 ## What to do with one texture payload.
 ##
 ## `p_archive_available` is false when the DSPkg object is gone (creation failed,

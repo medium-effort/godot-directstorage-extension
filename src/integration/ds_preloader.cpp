@@ -36,6 +36,7 @@
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/variant/vector2i.hpp>
@@ -817,11 +818,28 @@ bool DSPreloader::fill_from_import_remap(const String &p_engine_path, Payload &r
 	if (import_cfg->load(p_engine_path + String(".import")) != OK) {
 		return false;
 	}
-	String remapped = import_cfg->get_value("remap", "path", String());
-	if (remapped.is_empty() || remapped.get_extension().to_lower() != "dstex") {
-		return false;
+	// Godot resolves an imported resource from the first matching `path` or
+	// `path.<feature>` key in [remap] (ResourceFormatImporter::_get_path_and_type).
+	// A VRAM-compressed sidecar is commonly variant-only, so looking up plain
+	// `path` alone makes prewarm silently skip it.
+	String remapped;
+	const PackedStringArray remap_keys = import_cfg->get_section_keys("remap");
+	for (int i = 0; i < remap_keys.size(); ++i) {
+		const String &key = remap_keys[i];
+		if (key != "path" && !key.begins_with("path.")) {
+			continue;
+		}
+		const String candidate = String(import_cfg->get_value("remap", key, String())).strip_edges();
+		if (candidate.is_empty() || candidate.get_extension().to_lower() != "dstex") {
+			continue;
+		}
+		if (!FileAccess::file_exists(candidate)) {
+			continue;
+		}
+		remapped = candidate;
+		break;
 	}
-	if (!FileAccess::file_exists(remapped)) {
+	if (remapped.is_empty()) {
 		return false;
 	}
 	return fill_from_dstex_file(p_engine_path, remapped, r_out);
