@@ -23,6 +23,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 - **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes.
 - **Async Texture Prewarming**: Provides `DSTextureCache` and `DSPreloader` for tagged, stutter-free background texture streaming and VRAM budget management.
 - **Texture Migration Tool**: Includes an editor dialog (**Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**) to batch-convert existing project textures to `.dstex`.
+- **LightmapGI Layered Streaming**: A `DirectStorage Texture2DArray` importer converts baked lightmap atlases into layered 2D_ARRAY `.dstex` assets that stream through DirectStorage. Re-bakes can restore the importer automatically, and existing `.ctexarray` sidecars can be migrated while keeping their slice grid and UID.
 
 
 ## Supported Platforms
@@ -49,7 +50,8 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 - [Runtime Streaming, Prewarm & Caching](docs/runtime-streaming-and-prewarm.md) - GPU/CPU fallback, volume I/O, `DSPreloader` streaming, `DSTextureCache` ownership, stall diagnostics, and Runtime API
 - [Diagnostics, Profiling & Benchmarking](docs/diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` capability/loader diagnostics, `DSRuntime` slice telemetry, and mode-switching
 - [Benchmarks & Performance Analysis](docs/benchmarks.md) - Full cold-boot, background-streaming, and footprint breakdown for `arena_v2` and `bistro`
-- [Addon Reference](project/addons/directstorage_accelerator/README.md) - `.dstex` import settings, `dsgd_extension/*` Project Settings, and export preset options
+- [Addon Reference](project/addons/directstorage_accelerator/README.md) - `.dstex` import settings, `dsgd_extension/*` Project Settings, export preset options, and the LightmapGI layered-texture workflow
+- [Layered Format Reference](docs/for_developers/format-versions.md#layered-texture-layout) - v3 `.dstex` and v5 `.dspkg` layered subresource layout for developers
 - [Exporting Your Project](docs/exporting-guide.md) - Standard export walkthrough, shipped files across Windows/Linux/macOS, and common export options
 - [Encryption Guide](docs/encryption-guide.md) - `.dspkg` archive encryption and PCK key delivery
 - [Verifying an Exported Build](docs/verifying-an-exported-build.md) - Checking exported archives, runtime DLLs, and license outputs

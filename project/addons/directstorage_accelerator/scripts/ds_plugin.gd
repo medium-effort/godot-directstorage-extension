@@ -146,6 +146,8 @@ func _enter_tree() -> void:
 
 	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
 		var fs := EditorInterface.get_resource_filesystem()
+		if fs.has_signal("resources_reimporting") and not fs.resources_reimporting.is_connected(_on_resources_reimporting):
+			fs.resources_reimporting.connect(_on_resources_reimporting)
 		if fs.has_signal("resources_reimported") and not fs.resources_reimported.is_connected(_on_resources_reimported):
 			fs.resources_reimported.connect(_on_resources_reimported)
 
@@ -205,6 +207,8 @@ func _exit_tree() -> void:
 
 	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
 		var fs := EditorInterface.get_resource_filesystem()
+		if fs.has_signal("resources_reimporting") and fs.resources_reimporting.is_connected(_on_resources_reimporting):
+			fs.resources_reimporting.disconnect(_on_resources_reimporting)
 		if fs.has_signal("resources_reimported") and fs.resources_reimported.is_connected(_on_resources_reimported):
 			fs.resources_reimported.disconnect(_on_resources_reimported)
 
@@ -735,17 +739,21 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_migration_menu()
 
 
-## LightmapGI's bake tool overwrites remap/importer with "2d_array_texture" on
-## every re-bake. When the user opts in, restore the DirectStorage 2D_ARRAY
-## importer on that atlas automatically; otherwise emit one actionable warning.
-func _on_resources_reimported(sources: PackedStringArray) -> void:
+## LightmapGI writes a 2d_array_texture sidecar and then calls
+## ResourceLoader::import() on the atlas. This signal fires AFTER the sidecar is
+## written but BEFORE EditorFileSystem reads it to pick the importer, so the
+## switch has to happen here. Doing it after the bake leaves Godot's cached
+## CompressedTexture2DArray type hint behind; on the next focus scan Godot
+## resolves our .dstex with that hint, its built-in layered loader claims the
+## file (our loader also advertises that type), and the DTEX magic fails the
+## GSTL check with "Bad header" and a heap-corruption crash.
+func _on_resources_reimporting(sources: PackedStringArray) -> void:
 	if not Engine.is_editor_hint():
 		return
-	var auto_convert := bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false))
-	_lmbake_paths_cache_valid = false
+	if not bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false)):
+		return
 	for source in sources:
-		var ext := source.get_extension().to_lower()
-		if ext != "exr" and ext != "png":
+		if source.get_extension().to_lower() != "exr":
 			continue
 		var import_path := source + ".import"
 		if not FileAccess.file_exists(import_path):
@@ -755,23 +763,73 @@ func _on_resources_reimported(sources: PackedStringArray) -> void:
 			continue
 		if str(cfg.get_value("remap", "importer", "")) != "2d_array_texture":
 			continue
-		if not _source_is_lightmap_dependency(source):
+		_convert_lightmap_import(source, cfg)
+
+
+## Warning-only path. The actual conversion happens in _on_resources_reimporting
+## so the bake's own import produces the layered artifact directly.
+func _on_resources_reimported(sources: PackedStringArray) -> void:
+	if not Engine.is_editor_hint():
+		return
+	if bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false)):
+		return
+	_lmbake_paths_cache_valid = false
+	for source in sources:
+		var ext := source.get_extension().to_lower()
+		if ext != "exr":
 			continue
-		if auto_convert:
-			_convert_lightmap_import(source, cfg)
-		elif not _lightmap_warning_emitted:
+		var import_path := source + ".import"
+		if not FileAccess.file_exists(import_path):
+			continue
+		var cfg := ConfigFile.new()
+		if cfg.load(import_path) != OK:
+			continue
+		if str(cfg.get_value("remap", "importer", "")) != "2d_array_texture":
+			continue
+		if _source_is_lightmap_dependency(source) and not _lightmap_warning_emitted:
 			_lightmap_warning_emitted = true
 			push_warning(LOG_PREFIX + "LightmapGI re-bake reset '%s' to .ctexarray (2d_array_texture). Enable %s or use the DirectStorage Migration Tool to convert it back." % [source, AUTO_CONVERT_LIGHTMAP_SETTING])
 
 
-func _convert_lightmap_import(source: String, cfg: ConfigFile) -> void:
-	if _lightmap_conversion_in_flight.has(source):
-		return
-	_lightmap_conversion_in_flight[source] = true
+## Turns the sidecar LightmapGI just wrote into the canonical remap our layered
+## importer would have written itself. Kept static and side-effect free so the
+## transformation can be unit tested without an editor or a filesystem.
+static func _layered_sidecar_for_bake(cfg: ConfigFile) -> void:
+	# LightmapGI writes a feature-qualified path.bptc that points at Godot's
+	# .ctexarray. ResourceFormatImporter prefers path.<feature> over the plain
+	# path, so leaving that key makes Godot resolve our layered sidecar back to
+	# the .ctexarray and load it through the built-in layered loader ("Bad
+	# header"). Derive the importer's canonical base path from that artifact,
+	# drop every path.<feature> key, and write the plain .dstex path instead.
+	var baked_path := ""
+	for key in cfg.get_section_keys("remap"):
+		if str(key).begins_with("path."):
+			if baked_path.is_empty():
+				baked_path = str(cfg.get_value("remap", key, ""))
+			cfg.erase_section_key("remap", key)
+	if baked_path.is_empty():
+		baked_path = str(cfg.get_value("remap", "path", ""))
+	var layered_path := baked_path
+	if layered_path.ends_with(".ctexarray"):
+		layered_path = layered_path.substr(0, layered_path.length() - ".ctexarray".length())
+		for variant in ["bptc", "etc2", "etc", "s3tc"]:
+			if layered_path.ends_with("." + variant):
+				layered_path = layered_path.substr(0, layered_path.length() - variant.length() - 1)
+				break
+		layered_path += ".dstex"
+
 	cfg.set_value("remap", "importer", LAYERED_IMPORTER_NAME)
 	cfg.set_value("remap", "type", "Texture2DArray")
 	# Force Godot to drop its cached import result for the old importer.
 	cfg.set_value("remap", "importer_version", 0)
+	if not layered_path.is_empty():
+		cfg.set_value("remap", "path", layered_path)
+		# Keep [deps] consistent so a filesystem scan does not treat the bake's
+		# .ctexarray as the live destination. The reimport rewrites it canonically.
+		cfg.set_value("deps", "dest_files", [layered_path])
+	# The s3tc_bptc metadata belongs to the .ctexarray we just replaced.
+	if cfg.has_section_key("remap", "metadata"):
+		cfg.erase_section_key("remap", "metadata")
 	# Godot writes VRAM Compressed as 2 / Uncompressed as 3; this importer
 	# uses 0 / 1. Remap without touching the bake's slice grid or resource UID.
 	if cfg.has_section_key("params", "compress/mode"):
@@ -780,16 +838,16 @@ func _convert_lightmap_import(source: String, cfg: ConfigFile) -> void:
 			cfg.set_value("params", "compress/mode", 0)
 		elif mode == 3:
 			cfg.set_value("params", "compress/mode", 1)
+
+
+func _convert_lightmap_import(source: String, cfg: ConfigFile) -> void:
+	if _lightmap_conversion_in_flight.has(source):
+		return
+	_lightmap_conversion_in_flight[source] = true
+	_layered_sidecar_for_bake(cfg)
 	var err := cfg.save(source + ".import")
 	if err != OK:
-		_lightmap_conversion_in_flight.erase(source)
 		push_error(LOG_PREFIX + "Failed to restore layered importer for '%s': %s" % [source, error_string(err)])
-		return
-	var fs := EditorInterface.get_resource_filesystem()
-	if fs != null:
-		fs.reimport_files(PackedStringArray([source]))
-	# Keep the guard set until reimport has fired: the resulting
-	# resources_reimported signal must not re-enter this conversion.
 	_lightmap_conversion_in_flight.erase(source)
 
 

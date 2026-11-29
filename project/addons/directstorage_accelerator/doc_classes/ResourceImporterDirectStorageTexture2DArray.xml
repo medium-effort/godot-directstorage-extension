@@ -4,7 +4,7 @@
 		Imports stacked image sheets as layered DirectStorage textures.
 	</brief_description>
 	<description>
-		A low-priority [EditorImportPlugin] that converts a stacked sprite sheet (typically a baked LightmapGI atlas) into a version 3 layered [code].dstex[/code] 2D_ARRAY container. It is selected explicitly from the Import dock, the DirectStorage Migration Tool, or automatic re-bake conversion; ordinary 2D assets keep their existing importer. Generated textures load as [Texture2DArray] on CPU paths and [Texture2DArrayRD] on D3D12 GPU paths.
+		A low-priority [EditorImportPlugin] that converts a stacked sprite sheet (typically a baked LightmapGI atlas) into a version 3 layered [code].dstex[/code] 2D_ARRAY container. It is selected explicitly from the Import dock, the DirectStorage Migration Tool, or automatic re-bake conversion; ordinary 2D assets keep their existing importer. Generated textures load as [Texture2DArray] on CPU paths and [Texture2DArrayRD] on D3D12 GPU paths. A single-layer atlas cannot use GPU decompression in Godot, so [member compression/gdeflate_level] is forced to 0 when the project setting [code]dsgd_extension/skip_compression_on_single_layer_lightmap[/code] is enabled.
 	</description>
 	<tutorials>
 	</tutorials>
