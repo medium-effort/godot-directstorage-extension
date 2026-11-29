@@ -89,6 +89,9 @@ const SCENE_PROGRESS_EPSILON: float = 0.005
 
 ## Tags under progress watch: tag (int) -> last emitted Vector2i(done, total).
 var _tracked_tags: Dictionary = {}
+## One-shot warning for LightmapGI nodes still backed by .ctexarray layers.
+var _non_dsgd_lightmap_warned: Dictionary = {}
+var _lightmap_node_added_connected: bool = false
 ## Tags already reported finished (prevents duplicate `prewarm_finished`).
 var _finished_tags: Dictionary = {}
 ## Active scene prewarms keyed by scene_tag (int).
@@ -454,6 +457,7 @@ func _enter_tree() -> void:
 ## Initializes [DSContext] and reports the selected backend when the autoload
 ## enters the scene tree.
 func _ready() -> void:
+	_connect_non_dsgd_lightmap_warning()
 	# If this is a secondary alias node while DSRuntime is active, skip duplicate init
 	if name != "DSRuntime":
 		var loop: MainLoop = Engine.get_main_loop()
@@ -671,7 +675,53 @@ func _fail_boot(reason: String, message: String, title: String, code: int = 1) -
 ## Re-applies the failure exit code after everything else has run. The engine
 ## reads the process code once at shutdown, so writing it here is the last word;
 ## see `_boot_failure_code` for why the first write does not survive.
+## Opt-in (default on) diagnostic for baked lightmaps that the engine imported
+## as .ctexarray / CompressedTexture2DArray instead of DirectStorage layered
+## assets, typically because a LightmapGI re-bake overwrote the importer.
+func _connect_non_dsgd_lightmap_warning() -> void:
+	if _lightmap_node_added_connected:
+		return
+	if not bool(ProjectSettings.get_setting("dsgd_extension/warn_on_non_dsgd_lightmaps", true)):
+		return
+	var tree: SceneTree = get_tree()
+	if tree == null or tree.node_added.is_connected(_on_node_added_warning_check):
+		return
+	tree.node_added.connect(_on_node_added_warning_check)
+	_lightmap_node_added_connected = true
+
+
+func _on_node_added_warning_check(node: Node) -> void:
+	# No static LightmapGI / LightmapGIData type annotations here: stripped
+	# release templates do not register those editor-side classes at parse time,
+	# which would break this autoload in exported builds.
+	if not node.is_class("LightmapGI"):
+		return
+	var data = node.get("light_data")
+	if data == null:
+		return
+	var key := str(data.get_path()) if not str(data.get_path()).is_empty() else str(node.get_path())
+	if _non_dsgd_lightmap_warned.has(key):
+		return
+	var layers: Array = []
+	var light_textures = data.get("lightmap_textures")
+	var shadow_textures = data.get("shadowmask_textures")
+	if light_textures is Array:
+		layers.append_array(light_textures)
+	if shadow_textures is Array:
+		layers.append_array(shadow_textures)
+	for layer in layers:
+		if layer != null and layer.is_class("CompressedTexture2DArray"):
+			_non_dsgd_lightmap_warned[key] = true
+			push_warning(LOG_PREFIX + "LightmapGI '%s' uses a .ctexarray lightmap (%s). It was baked with Godot's 2d_array_texture importer instead of DirectStorage; select the DirectStorage Texture2DArray importer in the Import dock or run the Migration Tool." % [str(node.get_path()), str(layer.get_path())])
+			return
+
+
 func _exit_tree() -> void:
+	if _lightmap_node_added_connected:
+		var tree: SceneTree = get_tree()
+		if tree != null and tree.node_added.is_connected(_on_node_added_warning_check):
+			tree.node_added.disconnect(_on_node_added_warning_check)
+		_lightmap_node_added_connected = false
 	if _boot_failure_code <= 0:
 		return
 	var loop: MainLoop = Engine.get_main_loop()

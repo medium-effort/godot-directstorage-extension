@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="ResourceImporterDirectStorageTexture2DArray" inherits="EditorImportPlugin" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Imports stacked image sheets as layered DirectStorage textures.
+	</brief_description>
+	<description>
+		A low-priority [EditorImportPlugin] that converts a stacked sprite sheet (typically a baked LightmapGI atlas) into a version 3 layered [code].dstex[/code] 2D_ARRAY container. It is selected explicitly from the Import dock, the DirectStorage Migration Tool, or automatic re-bake conversion; ordinary 2D assets keep their existing importer. Generated textures load as [Texture2DArray] on CPU paths and [Texture2DArrayRD] on D3D12 GPU paths.
+	</description>
+	<tutorials>
+	</tutorials>
+	<members>
+		<member name="slices/horizontal" type="int" setter="" getter="" default="1">
+			Number of source slices per row of the stacked atlas.
+		</member>
+		<member name="slices/vertical" type="int" setter="" getter="" default="1">
+			Number of source slice rows in the stacked atlas.
+		</member>
+		<member name="compress/mode" type="int" setter="" getter="" default="0">
+			VRAM Compressed (0) or VRAM Uncompressed (1).
+		</member>
+		<member name="compress/high_quality" type="bool" setter="" getter="" default="true">
+			Use BPTC/BC7 rather than S3TC when compressing LDR slices.
+		</member>
+		<member name="compress/hdr_compression" type="int" setter="" getter="" default="1">
+			HDR codec: 0 = RGBE9995, 1 = BC6H, 2 = leave float format.
+		</member>
+		<member name="compress/channel_pack" type="int" setter="" getter="" default="0">
+			sRGB Friendly (0) or Optimized (1) channel packing.
+		</member>
+		<member name="mipmaps/generate" type="bool" setter="" getter="" default="false">
+			Generate a mip chain per slice. Lightmaps normally leave this off.
+		</member>
+		<member name="compression/gdeflate_level" type="int" setter="" getter="" default="3">
+			GDeflate disk compression level; 0 stores raw footprints.
+		</member>
+		<member name="compression/chunk_size_kb" type="int" setter="" getter="" default="8192">
+			Split large mips into independently staged GDeflate chunks.
+		</member>
+		<member name="compatibility/as_image_texture" type="bool" setter="" getter="" default="false">
+			Force CPU ImageTexture loading even on D3D12.
+		</member>
+	</members>
+	<methods>
+	</methods>
+</class>

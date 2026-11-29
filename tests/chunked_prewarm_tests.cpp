@@ -21,8 +21,11 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/texture_layered.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -353,4 +356,80 @@ GDEX_TEST_T(chunked_prewarm, paced_cpu_prewarm_counts_chunks, TAG_INTEGRATION) {
 	const godot::Vector2i progress = ds->get_prewarm_progress(tag);
 	GDEX_EXPECT_EQ(static_cast<int64_t>(progress.x), (int64_t)0);
 	GDEX_EXPECT_EQ(static_cast<int64_t>(progress.y), expected_requests);
+}
+
+GDEX_TEST_T(layered_prewarm, cpu_prewarm_builds_texture2darray, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::Time *time = godot::Time::get_singleton();
+	godot::OS *os = godot::OS::get_singleton();
+	if (time == nullptr || os == nullptr) {
+		GDEX_SKIP("Time/OS singletons unavailable.");
+	}
+
+	const char *path = "user://gdextest_layered_prewarm.dstex";
+	track_cleanup(ctx, path);
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int i = 0; i < 2; ++i) {
+		godot::PackedByteArray data;
+		data.resize(64 * 64 * 4);
+		uint8_t *bytes = data.ptrw();
+		for (int64_t b = 0; b < data.size(); ++b) {
+			bytes[b] = static_cast<uint8_t>((b * 17 + i * 29) & 0xFF);
+		}
+		layers.push_back(data);
+	}
+	GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
+			godot::String(path), layers, 64, 64, godot::Image::FORMAT_RGBA8, 1, 0)),
+			static_cast<int64_t>(godot::OK));
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	godot::DSPreloader::shutdown();
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(path));
+	const uint64_t tag = godot::DSPreloader::prewarm_async(paths);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, cache, tag]() {
+		ds->cancel_prewarm(tag);
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t deadline = time->get_ticks_msec() + 5000;
+	godot::Ref<godot::Texture> texture;
+	while (time->get_ticks_msec() < deadline) {
+		if (ds->has_stream_pending()) {
+			ds->flush_stream_async();
+		}
+		ds->collect_completed_results();
+		cache->poll_completed(tag, 0, 4000);
+		texture = cache->get_cached_texture(godot::String(path), godot::DSTextureCache::CACHE_MODE_REUSE);
+		if (texture.is_valid()) {
+			break;
+		}
+		os->delay_msec(10);
+	}
+	if (texture.is_null()) {
+		const godot::Vector2i progress = ds->get_prewarm_progress(tag);
+		godot::UtilityFunctions::print("[layered_prewarm] done=", progress.x, " total=", progress.y,
+				" queued=", godot::DSPreloader::get_queued_cpu_prewarm_count(tag),
+				" unbuilt=", cache->get_unbuilt_prewarm_count(tag));
+	}
+	GDEX_ASSERT_TRUE(texture.is_valid());
+	godot::Ref<godot::TextureLayered> layered = texture;
+	GDEX_ASSERT_TRUE(layered.is_valid());
+	GDEX_EXPECT_EQ(layered->get_layers(), 2);
+	GDEX_EXPECT_EQ(layered->get_width(), 64);
+	GDEX_EXPECT_EQ(layered->get_height(), 64);
 }

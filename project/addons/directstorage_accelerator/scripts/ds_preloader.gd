@@ -50,7 +50,7 @@ const EXCLUDED_EXTENSIONS: PackedStringArray = ["exr", "hdr"]
 
 ## Resource extensions recursed into by [method collect_scene_textures] when
 ## walking [code]ResourceLoader.get_dependencies()[/code].
-const TRAVERSABLE_EXTENSIONS: PackedStringArray = ["tscn", "scn", "tres", "res", "material", "godot", "glb", "gltf"]
+const TRAVERSABLE_EXTENSIONS: PackedStringArray = ["tscn", "scn", "tres", "res", "material", "godot", "glb", "gltf", "lmbake"]
 
 ## Default main-thread budget per frame for the sync fallback loop, leaving
 ## headroom for 60 FPS loading-screen rendering.
@@ -233,6 +233,8 @@ static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedSt
 		if not ResourceLoader.exists(current):
 			continue
 		var deps: PackedStringArray = ResourceLoader.get_dependencies(current)
+		if current.get_extension().to_lower() == "lmbake":
+			_warn_legacy_lightmap_dependency(current, deps)
 		for dep in deps:
 			var dep_path: String = _resolve_dependency_path(dep)
 			if dep_path.is_empty() or visited.has(dep_path):
@@ -715,6 +717,30 @@ static func _fallback_budget_prewarm(paths: PackedStringArray, progress_bar: Ran
 
 
 ## True for engine authoring extensions the native preloader accepts.
+## One-shot warning state for .lmbake dependencies still imported as .ctexarray.
+static var _warned_legacy_lightmaps: Dictionary = {}
+
+
+static func _warn_legacy_lightmap_dependency(lmbake_path: String, dep_paths: PackedStringArray) -> void:
+	if _warned_legacy_lightmaps.has(lmbake_path):
+		return
+	for dep in dep_paths:
+		var dep_path: String = String(dep)
+		var ext := dep_path.get_extension().to_lower()
+		if ext != "exr" and ext != "png":
+			continue
+		var import_path := dep_path + ".import"
+		if not FileAccess.file_exists(import_path):
+			continue
+		var cfg := ConfigFile.new()
+		if cfg.load(import_path) != OK:
+			continue
+		if str(cfg.get_value("remap", "importer", "")) == "2d_array_texture":
+			_warned_legacy_lightmaps[lmbake_path] = true
+			push_warning("DSPreloader: LightmapGIData '%s' references '%s' imported as .ctexarray (2d_array_texture). Select the DirectStorage Texture2DArray importer or run the Migration Tool to make it streamable." % [lmbake_path, dep_path])
+			return
+
+
 static func _is_prewarmable_texture(path: String) -> bool:
 	var ext: String = path.get_extension().to_lower()
 	return ext in PREWARMABLE_EXTENSIONS
@@ -733,9 +759,16 @@ static func _is_traversable_resource(path: String) -> bool:
 ## through the synchronous loader later; they are simply not stream-prewarmed.
 static func _is_excluded_import(path: String) -> bool:
 	var ext: String = path.get_extension().to_lower()
-	if ext in EXCLUDED_EXTENSIONS:
-		return true
 	var import_path: String = path + ".import"
+	if ext in EXCLUDED_EXTENSIONS:
+		# Layered lightmap atlases are authored as HDR .exr but imported through
+		# the DirectStorage 2D-array importer, which converts them to a
+		# supported BC6H/RGBE9995 layered container. They are prewarmable.
+		if FileAccess.file_exists(import_path):
+			var layered_cfg := ConfigFile.new()
+			if layered_cfg.load(import_path) == OK and str(layered_cfg.get_value("remap", "importer", "")) == "directstorage_texture_2d_array":
+				return false
+		return true
 	if not FileAccess.file_exists(import_path):
 		return false
 	var cfg := ConfigFile.new()

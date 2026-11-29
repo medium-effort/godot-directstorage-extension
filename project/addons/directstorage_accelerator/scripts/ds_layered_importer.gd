@@ -1,0 +1,235 @@
+# SPDX-FileCopyrightText: 2026 MediumEffort
+# SPDX-License-Identifier: MPL-2.0
+
+@tool
+class_name ResourceImporterDirectStorageTexture2DArray
+extends EditorImportPlugin
+
+## Imports a stacked sprite sheet (a LightmapGI atlas in particular) as a
+## layered DirectStorage .dstex container (v3 2D_ARRAY). It is deliberately a
+## LOW priority importer so ordinary 2D assets keep Godot's texture importer or
+## the DirectStorage 2D importer; selecting it is always explicit (Import dock,
+## migration dialog, or LightmapGI re-bake auto-conversion).
+
+const LOG_PREFIX := "[DirectStorage Layered Importer] "
+const FORMAT_VERSION := 1
+const MAX_DIMENSION := 16384
+const COLOR_SPACE_LINEAR := 0
+const COLOR_SPACE_SRGB := 1
+const CHANNEL_PACK_SRGB_FRIENDLY := 0
+const CHANNEL_PACK_OPTIMIZED := 1
+
+
+func _get_importer_name() -> String:
+	return "directstorage_texture_2d_array"
+
+
+func _get_visible_name() -> String:
+	return "DirectStorage Texture2DArray"
+
+
+func _get_recognized_extensions() -> PackedStringArray:
+	return PackedStringArray(["exr", "png", "jpg", "jpeg", "webp", "tga", "dds"])
+
+
+func _get_save_extension() -> String:
+	return "dstex"
+
+
+func _get_resource_type() -> String:
+	return "Texture2DArray"
+
+
+func _get_format_version() -> int:
+	return FORMAT_VERSION
+
+
+func _get_priority() -> float:
+	return 0.5
+
+
+func _get_import_order() -> int:
+	return 0
+
+
+func _get_preset_count() -> int:
+	return 1
+
+
+func _get_preset_name(_preset_index: int) -> String:
+	return "Layered Atlas"
+
+
+## Mirrors Godot's 2d_array_texture option names so .import slices survive a
+## LightmapGI re-bake (the bake tool rewrites importer/type but leaves params).
+func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]:
+	return [
+		{
+			"name": "slices/horizontal",
+			"default_value": 1,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "1,256,1",
+		},
+		{
+			"name": "slices/vertical",
+			"default_value": 1,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "1,256,1",
+		},
+		{
+			"name": "compress/mode",
+			"default_value": 0,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": "VRAM Compressed,VRAM Uncompressed",
+		},
+		{
+			"name": "compress/high_quality",
+			"default_value": true,
+		},
+		{
+			"name": "compress/hdr_compression",
+			"default_value": 1,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": "Disabled,BC6H,RGBE9995",
+		},
+		{
+			"name": "compress/channel_pack",
+			"default_value": CHANNEL_PACK_SRGB_FRIENDLY,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": "sRGB Friendly,Optimized",
+		},
+		{
+			"name": "mipmaps/generate",
+			"default_value": false,
+		},
+		{
+			"name": "compression/gdeflate_level",
+			"default_value": 3,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "1,12,1",
+		},
+		{
+			"name": "compression/chunk_size_kb",
+			"default_value": 8192,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "0,65536,1024,or_greater",
+		},
+		{
+			"name": "compatibility/as_image_texture",
+			"default_value": false,
+		},
+	]
+
+
+func _get_option_visibility(_path: String, option_name: StringName, options: Dictionary) -> bool:
+	if option_name == &"compress/high_quality" or option_name == &"compress/channel_pack":
+		return int(options.get("compress/mode", 0)) == 0
+	return true
+
+
+func _import(source_file: String, save_path: String, options: Dictionary, _platform_variants: Array[String], gen_files: Array[String]) -> Error:
+	if not ClassDB.class_exists("DSTex"):
+		push_error(LOG_PREFIX + "DSTex class is unavailable; is the GDExtension built?")
+		return ERR_UNCONFIGURED
+
+	var global_path := ProjectSettings.globalize_path(source_file)
+	var source := Image.load_from_file(global_path)
+	if source == null or source.is_empty():
+		push_error(LOG_PREFIX + "Failed to load source image: " + source_file)
+		return ERR_CANT_OPEN
+
+	var slices_h: int = maxi(1, int(options.get("slices/horizontal", 1)))
+	var slices_v: int = maxi(1, int(options.get("slices/vertical", 1)))
+	var layer_count := slices_h * slices_v
+	if layer_count < 2:
+		push_error(LOG_PREFIX + "A layered atlas needs at least two slices: " + source_file)
+		return ERR_INVALID_PARAMETER
+	var slice_width := source.get_width() / slices_h
+	var slice_height := source.get_height() / slices_v
+	if slice_width < 1 or slice_height < 1 or slice_width > MAX_DIMENSION or slice_height > MAX_DIMENSION:
+		push_error(LOG_PREFIX + "Invalid slice dimensions for: " + source_file)
+		return ERR_INVALID_DATA
+	if layer_count > 2048:
+		push_error(LOG_PREFIX + "Slice count exceeds the layered container limit: " + source_file)
+		return ERR_INVALID_PARAMETER
+
+	var compression_mode: int = int(options.get("compress/mode", 0))
+	var high_quality: bool = bool(options.get("compress/high_quality", true))
+	var hdr_compression: int = int(options.get("compress/hdr_compression", 1))
+	var generate_mipmaps: bool = bool(options.get("mipmaps/generate", false))
+	var is_hdr := source.get_format() == Image.FORMAT_RGBF or source.get_format() == Image.FORMAT_RGBAF
+	var is_srgb := int(options.get("compress/color_space", COLOR_SPACE_SRGB)) == COLOR_SPACE_SRGB
+
+	var layer_data: Array[PackedByteArray] = []
+	var output_format := Image.FORMAT_RGBA8
+	var output_width := slice_width
+	var output_height := slice_height
+	var final_mip_count := 1
+	for layer in range(layer_count):
+		var col := layer % slices_h
+		var row := layer / slices_h
+		var region := Rect2i(col * slice_width, row * slice_height, slice_width, slice_height)
+		var slice := source.get_region(region)
+		if slice == null or slice.is_empty():
+			return ERR_INVALID_DATA
+
+		var fmt := slice.get_format()
+		if fmt == Image.FORMAT_L8 or fmt == Image.FORMAT_LA8 or fmt == Image.FORMAT_RGB8:
+			slice.convert(Image.FORMAT_RGBA8)
+			fmt = Image.FORMAT_RGBA8
+		if is_hdr and hdr_compression == 0:
+			slice.convert(Image.FORMAT_RGBE9995)
+			fmt = Image.FORMAT_RGBE9995
+
+		if generate_mipmaps:
+			slice.generate_mipmaps()
+		else:
+			slice.clear_mipmaps()
+
+		if compression_mode == 0:
+			var source_enum := Image.COMPRESS_SOURCE_SRGB if is_srgb else Image.COMPRESS_SOURCE_GENERIC
+			if is_hdr and hdr_compression == 1:
+				if slice.compress(Image.COMPRESS_BPTC, Image.COMPRESS_SOURCE_GENERIC) == OK:
+					fmt = slice.get_format()
+			elif high_quality:
+				if slice.compress(Image.COMPRESS_BPTC, source_enum) == OK:
+					fmt = slice.get_format()
+			if not slice.is_compressed() and slice.compress(Image.COMPRESS_S3TC, source_enum) == OK:
+				fmt = slice.get_format()
+
+		# Block codecs round dimensions to 4x4; all layers must share storage
+		# dimensions, so use the first slice's result as the contract.
+		if layer == 0:
+			output_format = fmt
+			output_width = slice.get_width()
+			output_height = slice.get_height()
+		elif slice.get_width() != output_width or slice.get_height() != output_height or slice.get_format() != output_format:
+			push_error(LOG_PREFIX + "Slices differ in format or dimensions: " + source_file)
+			return ERR_INVALID_DATA
+		layer_data.append(slice.get_data())
+		final_mip_count = (slice.get_mipmap_count() + 1) if slice.has_mipmaps() else 1
+
+	var layers: Array[PackedByteArray] = []
+	for data in layer_data:
+		layers.append(data)
+
+	var disk_compression: int = int(options.get("compression/disk_compression", 1))
+	var gdeflate_level: int = int(options.get("compression/gdeflate_level", 3))
+	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
+	var as_image_texture: bool = bool(options.get("compatibility/as_image_texture", false))
+
+	var dstex = ClassDB.instantiate("DSTex")
+	if dstex == null:
+		return ERR_CANT_CREATE
+	var out_path := save_path + "." + _get_save_extension()
+	var write_err: Error = dstex.call(
+		"write_layered_to_file", out_path, layers, output_width, output_height,
+		output_format, final_mip_count,
+		gdeflate_level if disk_compression == 1 else 0, is_srgb, as_image_texture,
+		chunk_size_kb)
+	if write_err != OK:
+		push_error(LOG_PREFIX + "Failed to write layered .dstex: " + out_path)
+		return write_err
+
+	gen_files.append(out_path)
+	return OK

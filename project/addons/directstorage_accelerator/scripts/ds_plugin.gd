@@ -32,6 +32,8 @@ const TOOLS_SUBMENU_RUNTIME_ID: int = 1
 const TOOLS_SUBMENU_MIGRATION_ID: int = 2
 const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd")
 const IMPORT_PROFILE_SETTING: String = "dsgd_extension/default_import_profile"
+const AUTO_CONVERT_LIGHTMAP_SETTING: String = "dsgd_extension/auto_convert_baked_lightmaps"
+const LAYERED_IMPORTER_NAME: String = "directstorage_texture_2d_array"
 const LEGACY_IMPORT_PROFILE_SETTING: String = "directstorage/import/default_profile"
 
 ## Export plugin options are stored in export_presets.cfg under their option
@@ -49,6 +51,7 @@ const LEGACY_EXPORT_OPTIONS := {
 const EXTENSION_ENTRY_SYMBOL: String = "directstorage_accelerator_init"
 
 var _importer: EditorImportPlugin = null
+var _layered_importer: EditorImportPlugin = null
 var _export_plugin: EditorExportPlugin = null
 var _checked_scenes: Dictionary = {}
 var _verify_dialog: Window = null
@@ -59,6 +62,8 @@ var _tools_submenu: PopupMenu = null
 ## `extensions_reloaded` can both fire for the same reload.
 var _native_reinit_queued: bool = false
 var _is_disabling: bool = false
+var _lightmap_conversion_in_flight: Dictionary = {}
+var _lightmap_warning_emitted: bool = false
 
 
 ## Registers the autoload, import plugin, export plugin, and DirectStorage
@@ -108,6 +113,14 @@ func _enter_tree() -> void:
 			_importer = importer_script.new()
 			add_import_plugin(_importer)
 
+	# Low-priority 2D_ARRAY importer. Loaded by res:// path (not UID) so a fresh
+	# checkout with no generated .uid sidecar still registers it.
+	if _layered_importer == null:
+		var layered_script = load("res://addons/directstorage_accelerator/scripts/ds_layered_importer.gd")
+		if layered_script:
+			_layered_importer = layered_script.new()
+			add_import_plugin(_layered_importer)
+
 	if _export_plugin == null:
 		var exporter_script = load("uid://37jisblsb2jo")
 		if exporter_script:
@@ -116,6 +129,15 @@ func _enter_tree() -> void:
 
 	if Engine.is_editor_hint() and EditorInterface.get_editor_main_screen() != null:
 		_add_tools_submenu()
+
+	if not ProjectSettings.has_setting(AUTO_CONVERT_LIGHTMAP_SETTING):
+		ProjectSettings.set_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false)
+		ProjectSettings.set_as_internal(AUTO_CONVERT_LIGHTMAP_SETTING, true)
+
+	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
+		var fs := EditorInterface.get_resource_filesystem()
+		if fs.has_signal("resources_reimported") and not fs.resources_reimported.is_connected(_on_resources_reimported):
+			fs.resources_reimported.connect(_on_resources_reimported)
 
 	if not scene_changed.is_connected(_on_scene_changed):
 		scene_changed.connect(_on_scene_changed)
@@ -147,6 +169,10 @@ func _exit_tree() -> void:
 		remove_import_plugin(_importer)
 		_importer = null
 
+	if _layered_importer != null:
+		remove_import_plugin(_layered_importer)
+		_layered_importer = null
+
 	if _export_plugin != null:
 		remove_export_plugin(_export_plugin)
 		_export_plugin = null
@@ -166,6 +192,11 @@ func _exit_tree() -> void:
 	if is_instance_valid(_migration_dialog):
 		_migration_dialog.queue_free()
 		_migration_dialog = null
+
+	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
+		var fs := EditorInterface.get_resource_filesystem()
+		if fs.has_signal("resources_reimported") and fs.resources_reimported.is_connected(_on_resources_reimported):
+			fs.resources_reimported.disconnect(_on_resources_reimported)
 
 	if scene_changed.is_connected(_on_scene_changed):
 		scene_changed.disconnect(_on_scene_changed)
@@ -692,3 +723,75 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_runtime_menu()
 		TOOLS_SUBMENU_MIGRATION_ID:
 			_on_migration_menu()
+
+
+## LightmapGI's bake tool overwrites remap/importer with "2d_array_texture" on
+## every re-bake. When the user opts in, restore the DirectStorage 2D_ARRAY
+## importer on that atlas automatically; otherwise emit one actionable warning.
+func _on_resources_reimported(sources: PackedStringArray) -> void:
+	if not Engine.is_editor_hint():
+		return
+	var auto_convert := bool(ProjectSettings.get_setting(AUTO_CONVERT_LIGHTMAP_SETTING, false))
+	for source in sources:
+		var ext := source.get_extension().to_lower()
+		if ext != "exr" and ext != "png":
+			continue
+		var import_path := source + ".import"
+		if not FileAccess.file_exists(import_path):
+			continue
+		var cfg := ConfigFile.new()
+		if cfg.load(import_path) != OK:
+			continue
+		if str(cfg.get_value("remap", "importer", "")) != "2d_array_texture":
+			continue
+		if not _source_is_lightmap_dependency(source):
+			continue
+		if auto_convert:
+			_convert_lightmap_import(source, cfg)
+		elif not _lightmap_warning_emitted:
+			_lightmap_warning_emitted = true
+			push_warning(LOG_PREFIX + "LightmapGI re-bake reset '%s' to .ctexarray (2d_array_texture). Enable %s or use the DirectStorage Migration Tool to convert it back." % [source, AUTO_CONVERT_LIGHTMAP_SETTING])
+
+
+func _convert_lightmap_import(source: String, cfg: ConfigFile) -> void:
+	if _lightmap_conversion_in_flight.has(source):
+		return
+	_lightmap_conversion_in_flight[source] = true
+	cfg.set_value("remap", "importer", LAYERED_IMPORTER_NAME)
+	cfg.set_value("remap", "type", "Texture2DArray")
+	# params/slices and remap/uid are deliberately untouched so the bake's
+	## slice grid and the resource UID survive the round trip.
+	var err := cfg.save(source + ".import")
+	_lightmap_conversion_in_flight.erase(source)
+	if err != OK:
+		push_error(LOG_PREFIX + "Failed to restore layered importer for '%s': %s" % [source, error_string(err)])
+		return
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null:
+		fs.reimport_files(PackedStringArray([source]))
+
+
+func _source_is_lightmap_dependency(source: String) -> bool:
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs == null:
+		return false
+	var paths: Array[String] = []
+	_collect_lmbake_paths(fs.get_filesystem(), 0, paths)
+	for lmbake in paths:
+		for dep in ResourceLoader.get_dependencies(lmbake):
+			var dep_path := str(dep)
+			if dep_path.ends_with(source) or dep_path == source:
+				return true
+	return false
+
+
+func _collect_lmbake_paths(dir: EditorFileSystemDirectory, depth: int, out: Array[String]) -> void:
+	if dir == null or depth > 16:
+		return
+	var base: String = dir.get_path()
+	for i in dir.get_file_count():
+		var name: String = dir.get_file(i)
+		if name.ends_with(".lmbake"):
+			out.append(base.path_join(name))
+	for i in dir.get_subdir_count():
+		_collect_lmbake_paths(dir.get_subdir(i), depth + 1, out)

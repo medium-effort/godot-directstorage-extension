@@ -17,6 +17,7 @@
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -260,15 +261,19 @@ static void ds_texture_cache_free_texture_rids(const std::vector<RID> &p_rids) {
 	ds_texture_cache_schedule_drain();
 }
 
-static RID ds_texture_cache_extract_rd_rid(const Ref<Texture2D> &p_texture) {
+static RID ds_texture_cache_extract_rd_rid(const Ref<Texture> &p_texture) {
 	if (p_texture.is_null()) {
 		return RID();
 	}
 	Ref<Texture2DRD> tex_rd(p_texture);
-	if (tex_rd.is_null()) {
-		return RID(); // ImageTexture: RS RID auto-frees on Ref drop.
+	if (tex_rd.is_valid()) {
+		return tex_rd->get_texture_rd_rid();
 	}
-	return tex_rd->get_texture_rd_rid();
+	Ref<Texture2DArrayRD> array_rd(p_texture);
+	if (array_rd.is_valid()) {
+		return array_rd->get_texture_rd_rid();
+	}
+	return RID(); // ImageTexture/Texture2DArray: RS RID auto-frees on Ref drop.
 }
 
 // Drops evicted textures that are still referenced by a remaining cache
@@ -277,9 +282,9 @@ static RID ds_texture_cache_extract_rd_rid(const Ref<Texture2D> &p_texture) {
 // texture, and erasing both twins at once would otherwise free one RID
 // twice). p_live holds every texture pointer still in the map; callers build
 // it under cache_mutex AFTER their erasures.
-static void ds_texture_cache_drop_live_refs(std::vector<Ref<Texture2D>> &p_evicted, const std::vector<const Texture2D *> &p_live) {
+static void ds_texture_cache_drop_live_refs(std::vector<Ref<Texture>> &p_evicted, const std::vector<const Texture *> &p_live) {
 	for (size_t i = 0; i < p_evicted.size();) {
-		const Texture2D *ptr = p_evicted[i].is_valid() ? p_evicted[i].ptr() : nullptr;
+		const Texture *ptr = p_evicted[i].is_valid() ? p_evicted[i].ptr() : nullptr;
 		bool still_cached = false;
 		if (ptr != nullptr) {
 			for (size_t j = 0; j < p_live.size(); ++j) {
@@ -305,7 +310,7 @@ static void ds_texture_cache_drop_live_refs(std::vector<Ref<Texture2D>> &p_evict
 // would kill a texture the visible scene still binds (per-frame
 // uniform_set_create/draw_list spam). Null/invalid entries hold no live
 // object and stay evictable, preserving today's behavior.
-static bool ds_texture_cache_is_externally_held(const Ref<Texture2D> &p_texture) {
+static bool ds_texture_cache_is_externally_held(const Ref<Texture> &p_texture) {
 	if (p_texture.is_null() || !p_texture.is_valid()) {
 		return false;
 	}
@@ -320,7 +325,7 @@ static bool ds_texture_cache_is_externally_held(const Ref<Texture2D> &p_texture)
 // victim is a sample of the holders that existed then, not a proof about the
 // release; a holder that appears after the sample keeps the RID alive with it.
 // MUST be called WITHOUT cache_mutex held.
-static void ds_texture_cache_release_evicted(std::vector<Ref<Texture2D>> &p_evicted) {
+static void ds_texture_cache_release_evicted(std::vector<Ref<Texture>> &p_evicted) {
 	if (p_evicted.empty()) {
 		return;
 	}
@@ -328,7 +333,11 @@ static void ds_texture_cache_release_evicted(std::vector<Ref<Texture2D>> &p_evic
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		if (s_evict_post_sample_probe != nullptr) {
 			// Test seam: a holder that appears after the evictability sample.
-			s_evict_post_sample_probe->push_back(p_evicted[i]);
+			// Kept at the 2D type so existing closure tests need no change.
+			Texture2D *as_2d = Object::cast_to<Texture2D>(p_evicted[i].ptr());
+			if (as_2d != nullptr) {
+				s_evict_post_sample_probe->push_back(Ref<Texture2D>(as_2d));
+			}
 		}
 #endif
 		RID rid = ds_texture_cache_extract_rd_rid(p_evicted[i]);
@@ -488,7 +497,7 @@ DSTextureCache::~DSTextureCache() {
 	DSPreloader::shutdown();
 }
 
-bool DSTextureCache::_is_entry_evictable_locked(const String &p_path, const Ref<Texture2D> &p_texture) const {
+bool DSTextureCache::_is_entry_evictable_locked(const String &p_path, const Ref<Texture> &p_texture) const {
 	if (in_flight_takeovers.has(p_path)) {
 		return false;
 	}
@@ -510,7 +519,7 @@ bool DSTextureCache::_is_entry_evictable_locked(const String &p_path, const Ref<
 // batch cannot evict its own textures before the scene consumes them. store()
 // re-enables those entries as victims once the batch exceeds prewarm_hard_cap(),
 // which bounds the protected overshoot.
-bool DSTextureCache::_evict_oldest(std::vector<Ref<Texture2D>> &r_evicted, bool p_skip_prewarm) {
+bool DSTextureCache::_evict_oldest(std::vector<Ref<Texture>> &r_evicted, bool p_skip_prewarm) {
 	if (lru_list.is_empty()) {
 		return false;
 	}
@@ -693,19 +702,19 @@ void DSTextureCache::flush_deferred_rid_releases(bool p_ds_drain_clean) {
 	}
 }
 
-Ref<Texture2D> DSTextureCache::get_cached(const String &p_path, int p_cache_mode) {
-	std::vector<Ref<Texture2D>> evicted;
-	Ref<Texture2D> result;
+Ref<Texture> DSTextureCache::get_cached_texture(const String &p_path, int p_cache_mode) {
+	std::vector<Ref<Texture>> evicted;
+	Ref<Texture> result;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
 		if (!enabled || _is_cache_mode_ignored(p_cache_mode) || _is_cache_mode_replace(p_cache_mode)) {
-			return Ref<Texture2D>();
+			return Ref<Texture>();
 		}
 
 		String canonical = _resolve_canonical_locked(p_path);
 		if (canonical.is_empty() || !cache_map.has(canonical)) {
-			return Ref<Texture2D>();
+			return Ref<Texture>();
 		}
 
 		CacheEntry &entry = cache_map[canonical];
@@ -728,7 +737,7 @@ Ref<Texture2D> DSTextureCache::get_cached(const String &p_path, int p_cache_mode
 		// guaranteed work with no effect (measured ~23.7 ms per 4,140 hits
 		// with 274 cached textures on the Bistro-like cache-hit path).
 		if (!evicted.empty()) {
-			std::vector<const Texture2D *> live_refs;
+			std::vector<const Texture *> live_refs;
 			live_refs.reserve(cache_map.size());
 			for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 				if (kv.value.texture.is_valid()) {
@@ -744,16 +753,29 @@ Ref<Texture2D> DSTextureCache::get_cached(const String &p_path, int p_cache_mode
 	return result;
 }
 
+Ref<Texture2D> DSTextureCache::get_cached(const String &p_path, int p_cache_mode) {
+	const Ref<Texture> base = get_cached_texture(p_path, p_cache_mode);
+	if (base.is_null()) {
+		return Ref<Texture2D>();
+	}
+	Texture2D *as_2d = Object::cast_to<Texture2D>(base.ptr());
+	return Ref<Texture2D>(as_2d);
+}
+
 bool DSTextureCache::store_bound(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path) {
 	return store(p_path, p_texture, p_cache_mode, p_alias_path);
 }
 
 bool DSTextureCache::store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm) {
-	Ref<Texture2D> resident;
+	return store_texture(p_path, p_texture, p_cache_mode, p_alias_path, p_prewarm);
+}
+
+bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm) {
+	Ref<Texture> resident;
 	bool make_resident = false;
 	// Refs of replaced/evicted textures: held until their owned RIDs are
 	// released below (Ref held until terminal), outside cache_mutex.
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -862,7 +884,7 @@ bool DSTextureCache::store(const String &p_path, const Ref<Texture2D> &p_texture
 			}
 		}
 
-		std::vector<const Texture2D *> live_refs;
+		std::vector<const Texture *> live_refs;
 		live_refs.reserve(cache_map.size());
 		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 			if (kv.value.texture.is_valid()) {
@@ -1002,7 +1024,7 @@ bool DSTextureCache::is_background_pacing() const {
 
 void DSTextureCache::evict(const String &p_path) {
 	// Idempotent: repeat evict finds no entry and frees nothing.
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -1011,7 +1033,7 @@ void DSTextureCache::evict(const String &p_path) {
 			return;
 		}
 
-		Ref<Texture2D> victim = cache_map[canonical].texture;
+		Ref<Texture> victim = cache_map[canonical].texture;
 		_remove_entry(canonical);
 		// The entry is removed whether or not an outside holder still draws it,
 		// so its RID must move to an owner either way. Skipping held textures
@@ -1021,7 +1043,7 @@ void DSTextureCache::evict(const String &p_path) {
 		// one when its last outside holder goes.
 		evicted.push_back(victim);
 
-		std::vector<const Texture2D *> live_refs;
+		std::vector<const Texture *> live_refs;
 		live_refs.reserve(cache_map.size());
 		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 			if (kv.value.texture.is_valid()) {
@@ -1034,7 +1056,7 @@ void DSTextureCache::evict(const String &p_path) {
 }
 
 void DSTextureCache::clear() {
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -1050,14 +1072,14 @@ void DSTextureCache::clear() {
 		lru_list.clear();
 		// Map is empty: no twin can remain; filter is a no-op kept for
 		// symmetry with the other owner-loss paths.
-		std::vector<const Texture2D *> live_refs;
+		std::vector<const Texture *> live_refs;
 		ds_texture_cache_drop_live_refs(evicted, live_refs);
 	}
 	ds_texture_cache_release_evicted(evicted);
 }
 
 int DSTextureCache::clear_unused() {
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	int evicted_count = 0;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
@@ -1081,7 +1103,7 @@ int DSTextureCache::clear_unused() {
 		}
 
 		// 3. Drop live refs to handle twin-key aliasing safely
-		std::vector<const Texture2D *> live_refs;
+		std::vector<const Texture *> live_refs;
 		live_refs.reserve(cache_map.size());
 		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 			if (kv.value.texture.is_valid()) {
@@ -1097,7 +1119,7 @@ int DSTextureCache::clear_unused() {
 }
 
 void DSTextureCache::set_enabled(bool p_enabled) {
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -1115,7 +1137,7 @@ void DSTextureCache::set_enabled(bool p_enabled) {
 			cache_map.clear();
 			alias_map.clear();
 			lru_list.clear();
-			std::vector<const Texture2D *> live_refs;
+			std::vector<const Texture *> live_refs;
 			ds_texture_cache_drop_live_refs(evicted, live_refs);
 		}
 	}
@@ -1133,7 +1155,7 @@ bool DSTextureCache::is_cache_mode_ignored(int p_cache_mode) const {
 }
 
 void DSTextureCache::set_max_entries(int p_max) {
-	std::vector<Ref<Texture2D>> evicted;
+	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
@@ -1156,7 +1178,7 @@ void DSTextureCache::set_max_entries(int p_max) {
 			}
 		}
 
-		std::vector<const Texture2D *> live_refs;
+		std::vector<const Texture *> live_refs;
 		live_refs.reserve(cache_map.size());
 		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 			if (kv.value.texture.is_valid()) {

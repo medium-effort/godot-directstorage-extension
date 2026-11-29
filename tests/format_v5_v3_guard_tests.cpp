@@ -13,6 +13,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 
 #include <algorithm>
 #include <array>
@@ -1740,6 +1741,40 @@ GDEX_TEST_T(win32_dspkg_mip, none_accepted, TAG_INTEGRATION) {
 	// request carries COMPRESSION_NONE. Only Zstd/GACL/chunked fail closed.
 	GDEX_EXPECT_TRUE(backend._debug_get_texture_mip_entries_for_testing(path, built.data_offset, entries));
 	GDEX_EXPECT_TRUE(!entries.is_empty());
+	remove_file(path);
+#else
+	GDEX_SKIP("Windows-only backend parser");
+#endif
+}
+
+GDEX_TEST_T(win32_dstex_mip, v3_layered_accepted, TAG_INTEGRATION) {
+#if defined(_WIN32) && (defined(DEBUG_ENABLED) || defined(DEV_ENABLED))
+	const godot::String path = scratch_path("be_v3_layered.dstex");
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int i = 0; i < 4; ++i) {
+		godot::PackedByteArray data;
+		data.resize(8 * 8 * 4 + 4 * 4 * 4);
+		uint8_t *bytes = data.ptrw();
+		for (int64_t b = 0; b < data.size(); ++b) {
+			bytes[b] = static_cast<uint8_t>(b + i);
+		}
+		layers.push_back(data);
+	}
+	GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
+			path, layers, 8, 8, godot::Image::FORMAT_RGBA8, 2)), static_cast<int64_t>(godot::OK));
+	godot::Win32Backend backend;
+	godot::Vector<godot::DSTexMipEntryV2> entries;
+	GDEX_EXPECT_TRUE(backend._debug_get_texture_mip_entries_for_testing(path, 0, entries));
+	GDEX_EXPECT_EQ(entries.size(), 8);
+	godot::DSCompressionFormat codec = godot::DSCompressionFormat::NONE;
+	GDEX_EXPECT_TRUE(backend._debug_get_texture_mip_entries_for_testing(path, 0, entries, &codec));
+	GDEX_EXPECT_EQ(static_cast<int>(codec), static_cast<int>(godot::DSCompressionFormat::GDEFLATE));
+	// A single-subresource index in layer 1 (subresource 6) is in range.
+	GDEX_EXPECT_TRUE(backend._debug_get_texture_mip_entries_for_testing(path, 0, entries, nullptr, 6));
+	// An index past the subresource table is rejected.
+	GDEX_EXPECT_FALSE(backend._debug_get_texture_mip_entries_for_testing(path, 0, entries, nullptr, 8));
 	remove_file(path);
 #else
 	GDEX_SKIP("Windows-only backend parser");

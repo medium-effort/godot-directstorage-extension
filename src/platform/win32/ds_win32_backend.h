@@ -595,8 +595,8 @@ public:
 	// the Win32 build. This inline body is parsed on every platform, so it needs
 	// the same guard as the declaration instead of inheriting the DEBUG_ENABLED
 	// block it sits in.
-	bool _debug_get_texture_mip_entries_for_testing(const String &p_path, uint64_t p_offset, Vector<DSTexMipEntryV2> &r_entries, DSCompressionFormat *r_container_format = nullptr) {
-		return get_texture_mip_entries(p_path, p_offset, r_entries, r_container_format);
+	bool _debug_get_texture_mip_entries_for_testing(const String &p_path, uint64_t p_offset, Vector<DSTexMipEntryV2> &r_entries, DSCompressionFormat *r_container_format = nullptr, int64_t p_single_mip_index = -1) {
+		return get_texture_mip_entries(p_path, p_offset, r_entries, r_container_format, p_single_mip_index);
 	}
 #endif
 	// Test-only seam: runs the standalone-.dstex chunk splitter without a live

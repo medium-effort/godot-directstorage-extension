@@ -738,14 +738,14 @@ Get-ChildItem -LiteralPath (Join-Path $addonTarget 'bin') -File -ErrorAction Sil
     Remove-Item -Force
 
 $fixtureJson = Get-Content -LiteralPath (Join-Path $MasterProject 'data\dstex_fixtures.json') -Raw | ConvertFrom-Json
-$fixtureMap = @{ used = 'used.dstex'; unused = 'unused.dstex'; trigger = 'zzz_trigger.dstex' }
+$fixtureMap = @{ used = 'used.dstex'; unused = 'unused.dstex'; trigger = 'zzz_trigger.dstex'; layered = 'layered.dstex' }
 # The fixture's assets/ directory is empty in the repository, so git does not track it and a fresh
 # clone has no such directory: create it before the decoded payloads are written into the copy.
 $assetsTarget = Join-Path $MasterProject 'assets'
 if (-not (Test-Path -LiteralPath $assetsTarget)) {
     New-Item -ItemType Directory -Path $assetsTarget -Force | Out-Null
 }
-foreach ($name in @('used', 'unused', 'trigger')) {
+foreach ($name in @('used', 'unused', 'trigger', 'layered')) {
     $bytes = [Convert]::FromBase64String([string]$fixtureJson.$name)
     [System.IO.File]::WriteAllBytes((Join-Path $MasterProject ('assets\' + $fixtureMap[$name])), $bytes)
 }
@@ -1017,6 +1017,52 @@ Invoke-Case 'embedded_pck_missing_archive_fail_closed' {
         if (Test-Path -LiteralPath $stageArchive) { Remove-Item -LiteralPath $stageArchive -Force }
         Add-Check 'embedded_pck_missing_archive_fail_closed.archive_removed' (-not (Test-Path -LiteralPath $stageArchive)) 'staged archive removed to simulate a missing dependency'
         Assert-BootFail -Case 'embedded_pck_missing_archive_fail_closed' -StageDir $stage -Reason 'missing_archive' -Timeout 30
+    }
+}
+
+# ---------------------------------------------------------------- layered texture success
+
+Invoke-Case 'layered_success' {
+    if (-not $ProtectedAvailable) {
+        Add-NotCovered 'layered_success' $TemplateReason
+    } else {
+        $proj = New-ProjectCopy 'layered_success'
+        Write-Preset -ProjectDir $proj -Name 'contract_plaintext' -Runnable $true -Template $TemplatePath -EncryptPck $false -Bundle $true -Pairing $true
+        Write-CredentialFile -ProjectDir $proj -KeyHex ''
+        $out = Join-Path $proj 'release'
+        $run = Export-Release -ProjectDir $proj -Preset 'contract_plaintext' -OutputDir $out
+        $log = Get-ExportText $run
+        Save-Log -Name 'layered_success' -Text $log
+        Add-Check 'layered_success.export_exit' (($run.ExitCode -eq 0) -and -not $run.TimedOut) ('exit=' + $run.ExitCode)
+        Add-Check 'layered_success.deployed' ($log -match 'Successfully deployed standalone textures archive') 'archive must be deployed'
+        $archives = @(Get-ArchiveList $out)
+        Add-Check 'layered_success.archive_present' ($archives.Count -eq 1) ('archives=' + $archives.Count)
+        $layeredSkipped = ([regex]::Matches($log, 'Skipped texture payload from PCK').Count)
+        Add-Check 'layered_success.payloads_skipped' ($layeredSkipped -ge 4) ('skipped=' + $layeredSkipped)
+
+        $stage = Copy-ReleaseStage -SourceDir $out -Name 'layered_success'
+        Assert-BootOk -Case 'layered_success' -StageDir $stage -Mode 'unprotected' -MinEntries 4 -UserArgs '--dspkg-layered-probe'
+        $boot = $script:LastBoot
+        if ($null -ne $boot) {
+            $layeredRegex = New-Object System.Text.RegularExpressions.Regex('(?m)^DSPKG_LAYERED_PROBE version=(\d+) depth=(\d+) texture_type=(\d+) caps=(\d+) subresources=(\d+) payload_layered=(\w+)\s*$')
+            $match = $layeredRegex.Match($boot.Combined)
+            Add-Check 'layered_success.layered_probe' $match.Success 'archive must expose layered entry metadata to the player'
+            if ($match.Success) {
+                $version = [int]$match.Groups[1].Value
+                $depth = [int]$match.Groups[2].Value
+                $type = [int]$match.Groups[3].Value
+                $caps = [int]$match.Groups[4].Value
+                $subs = [int]$match.Groups[5].Value
+                Add-Check 'layered_success.v5_archive' ($version -eq 5) ('version=' + $version)
+                Add-Check 'layered_success.depth_or_layers' ($depth -eq 4) ('depth=' + $depth)
+                Add-Check 'layered_success.texture_type' ($type -eq 1) ('type=' + $type)
+                Add-Check 'layered_success.layered_capability' (($caps -band 256) -ne 0) ('caps=' + $caps)
+                Add-Check 'layered_success.subresource_count' ($subs -eq 4) ('subresources=' + $subs)
+                Add-Check 'layered_success.payload_absent_from_pck' ($match.Groups[6].Value -eq 'false') ('payload_layered=' + $match.Groups[6].Value)
+            }
+        }
+        $scan = Invoke-Scan -PackPath (Join-Path $stage 'game.pck')
+        Add-Check 'layered_success.scan_ok' ($scan.Ok -and -not $scan.TimedOut) ('verdict=' + $scan.Verdict)
     }
 }
 

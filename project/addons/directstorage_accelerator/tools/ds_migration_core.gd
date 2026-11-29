@@ -21,9 +21,11 @@ extends RefCounted
 
 const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
 const TARGET_IMPORTER := "directstorage_texture"
+const LAYERED_IMPORTER := "directstorage_texture_2d_array"
+const LAYERED_TYPE := "Texture2DArray"
 const TARGET_VERSION := IMPORTER.FORMAT_VERSION
 const SCHEMA := 1
-const SUPPORTED_EXTS := ["png", "jpg", "jpeg", "webp", "tga", "dds"]
+const SUPPORTED_EXTS := ["png", "jpg", "jpeg", "webp", "tga", "dds", "exr"]
 const SKIP_DIRS := [".godot", ".git", ".migration_backup"]
 const ADDON_TREE := "addons/directstorage_accelerator"
 const DEFAULT_BACKUP_DIR := "res://addons/directstorage_accelerator/.migration_backup"
@@ -493,6 +495,29 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 		var uid := str(cp.get_value("remap", "uid", "")).strip_edges()
 		var old_dests := _dest_list(cp)
 
+		# Layered lightmap atlases use Godot's 2d_array_texture importer (or an
+		# already-converted layered sidecar). Keep every params key, including
+		# slices/horizontal and slices/vertical, and retarget only remap.
+		if importer == "2d_array_texture" or importer == LAYERED_IMPORTER:
+			var layered_params := {}
+			if cp.has_section("params"):
+				for k in cp.get_section_keys("params"):
+					layered_params[k] = str(cp.get_value("params", k, ""))
+			layered_params["__layered_target"] = "true"
+			plan.append({
+				"source": src_res,
+				"mode": "adopt",
+				"eligible": true,
+				"reason": "Layered lightmap atlas -> DirectStorage Texture2DArray",
+				"importer": importer,
+				"importer_version": iver,
+				"uid": uid,
+				"old_dests": old_dests,
+				"mapped_params": layered_params,
+				"target_importer": LAYERED_IMPORTER,
+			})
+			continue
+
 		if importer != TARGET_IMPORTER:
 			var params := {}
 			if cp.has_section("params"):
@@ -732,9 +757,13 @@ static func rewrite_import(raw: PackedByteArray, mode: String, mapped_params: Di
 	var params_written := false
 	var legacy_source := ""
 
+	var layered_target := str(mapped_params.get("__layered_target", "")) == "true"
+	var target_importer_name := LAYERED_IMPORTER if layered_target else TARGET_IMPORTER
+	var target_type := LAYERED_TYPE if layered_target else "Texture2D"
 	var target_params := DS_DEFAULTS.duplicate()
 	for k in mapped_params.keys():
-		target_params[k] = str(mapped_params[k])
+		if k != "__layered_target":
+			target_params[k] = str(mapped_params[k])
 
 	for i in lines.size():
 		var ln: String = lines[i]
@@ -752,9 +781,9 @@ static func rewrite_import(raw: PackedByteArray, mode: String, mapped_params: Di
 		if section == "remap":
 			var stripped := ln.lstrip(" \t")
 			if stripped.begins_with("importer=") and mode == "adopt":
-				out.append("importer=\"directstorage_texture\"")
+				out.append("importer=\"%s\"" % target_importer_name)
 			elif stripped.begins_with("type=") and mode == "adopt":
-				out.append("type=\"Texture2D\"")
+				out.append("type=\"%s\"" % target_type)
 			elif stripped.begins_with("importer_version=") and (mode == "adopt" or mode == "upgrade"):
 				# Setting version to 0 forces Godot's filesystem cache to invalidate and reimport
 				out.append("importer_version=0")
@@ -919,8 +948,9 @@ static func verify_migration(entries: Array) -> Array[Dictionary]:
 		var dests := _dest_list(cp)
 
 		var checks: Array[String] = []
-		if importer != TARGET_IMPORTER:
-			checks.append("importer=%s (expected %s)" % [importer, TARGET_IMPORTER])
+		var expected_importer := str(e.get("target_importer", TARGET_IMPORTER))
+		if importer != expected_importer:
+			checks.append("importer=%s (expected %s)" % [importer, expected_importer])
 		if iver != TARGET_VERSION:
 			checks.append("importer_version=%d (expected %d)" % [iver, TARGET_VERSION])
 		if not str(e.get("uid", "")).is_empty() and uid != str(e.get("uid", "")):

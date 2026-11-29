@@ -13,7 +13,7 @@ powershell -ExecutionPolicy Bypass -File project/tests/gates/export_contract/run
 ```
 
 Run it before exporting a release, not on every build: it takes about 2.5 minutes.
-Scratch is disposed of as the run proceeds: a measured full 24-case sweep peaks at
+Scratch is disposed of as the run proceeds: a measured full 25-case sweep peaks at
 about 230 MB (down from about 1.05 GB before case disposal existed) and leaves
 nothing behind after a pass. Nothing runs it automatically - there is no CI job for
 it - so a release is only checked if a person checks it.
@@ -80,6 +80,7 @@ Get-ChildItem out | Sort-Object LastWriteTime -Descending | Select-Object -Skip 
 | Protected success | `protected_success` (48-byte key entry, `status=ok mode=protected`, scan `ok`, magic absent from packed scripts) |
 | `encrypt_directory` on | `protected_encrypt_directory_on` (same grammar as off) |
 | Unprotected success | `unprotected_success` (no key entry, `mode=unprotected`) |
+| Layered 2D_ARRAY success | `layered_success` (v5 archive entry with depth 4, texture_type 1, layered capability and 4 subresources; layered payload absent from PCK; player boot with `entries=4`) |
 | Bundling off | `bundling_off` (`entries=0`, payloads stay in the PCK) |
 | Fail closed | `protected_empty_key`, `include_filter_misses_key`, `exclude_filter_removes_key` |
 | Stale archive | deleted by the failed export (`protected_empty_key`) |
@@ -104,7 +105,7 @@ known_limits=<sub-checks that cannot pass on any machine, with the reason>
 ```
 
 `cases=` and `covers=` state the surface actually exercised, and `checks=` is its size - a
-full run reports `cases=24/24` and 194 checks today, but read the line rather than trusting
+full run reports `cases=25/25` and 211 checks today, but read the line rather than trusting
 that number. `not_covered=` and `not_run=` are gaps: a prerequisite was missing, or the
 `-Only` filter did not match a declared case (a mistyped name matches none of them). The
 gate fails when either is non-empty - `RESULT FAIL coverage_incomplete`, and a run that

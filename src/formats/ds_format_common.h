@@ -54,10 +54,13 @@ constexpr uint64_t DSPKG_CAP_MESH = 1ULL << 4;
 constexpr uint64_t DSPKG_CAP_CRYPTO_V2 = 1ULL << 5;
 constexpr uint64_t DSPKG_CAP_MULTI_ARCHIVE = 1ULL << 6;
 constexpr uint64_t DSPKG_CAP_SHARED_PAYLOAD = 1ULL << 7;
+// A v5 TEXTURE entry carries DS_TLV_TAG_TEXTURE_LAYERED and stores
+// mip_count * depth_or_layers subresource records.
+constexpr uint64_t DSPKG_CAP_LAYERED_TEXTURE = 1ULL << 8;
 constexpr uint64_t DSPKG_CAP_KNOWN_MASK =
 		DSPKG_CAP_ZSTD | DSPKG_CAP_GACL | DSPKG_CAP_CHUNKED | DSPKG_CAP_CONTENT_HASH |
 		DSPKG_CAP_MESH | DSPKG_CAP_CRYPTO_V2 | DSPKG_CAP_MULTI_ARCHIVE |
-		DSPKG_CAP_SHARED_PAYLOAD;
+		DSPKG_CAP_SHARED_PAYLOAD | DSPKG_CAP_LAYERED_TEXTURE;
 
 // DSTex v3 capability word layout. Bits 0-7 and 8-15 carry the codec and GACL
 // transform directly; bit 16 is the chunked summary; bits 17-63 are reserved.
@@ -65,8 +68,13 @@ constexpr uint64_t DSTEX_CAP_COMPRESSION_MASK = 0xFFULL;
 constexpr uint64_t DSTEX_CAP_GACL_SHIFT = 8;
 constexpr uint64_t DSTEX_CAP_GACL_MASK = 0xFFULL << DSTEX_CAP_GACL_SHIFT;
 constexpr uint64_t DSTEX_CAP_CHUNKED = 1ULL << 16;
+// v3_ext.depth_or_layers > 1 describes a 2D_ARRAY subresource table whose
+// entries are ordered layer * mip_count + mip (D3D12 subresource order).
+// Bits 18+ stay reserved for future CUBEMAP/3D texture_type values.
+constexpr uint64_t DSTEX_CAP_LAYERED = 1ULL << 17;
 constexpr uint64_t DSTEX_CAP_KNOWN_MASK =
-		DSTEX_CAP_COMPRESSION_MASK | DSTEX_CAP_GACL_MASK | DSTEX_CAP_CHUNKED;
+		DSTEX_CAP_COMPRESSION_MASK | DSTEX_CAP_GACL_MASK | DSTEX_CAP_CHUNKED |
+		DSTEX_CAP_LAYERED;
 
 // TLV tags. Unknown tags are skipped; tag 0 is invalid.
 constexpr uint32_t DS_TLV_TAG_CRYPTO = 0x0001;
@@ -77,6 +85,10 @@ constexpr uint32_t DS_TLV_TAG_DELTA = 0x0004;
 // DSPkgTextureLogical (8 bytes). Absent = logical size equals storage size.
 // Written by the v5 archive writer; v4 archives never carry it.
 constexpr uint32_t DS_TLV_TAG_TEXTURE_LOGICAL = 0x0005;
+// Layered texture descriptor: texture_type (0 = 2D, 1 = 2D_ARRAY) and the
+// layer/depth count. Requires DSPKG_CAP_LAYERED_TEXTURE and a v5 TEXTURE
+// entry. Absent means a standard 2D texture.
+constexpr uint32_t DS_TLV_TAG_TEXTURE_LAYERED = 0x0006;
 constexpr uint32_t DS_TLV_TAG_EXPERIMENTAL_MIN = 0x8000;
 constexpr uint32_t DS_TLV_HEADER_SIZE = 8;
 constexpr uint32_t DS_TLV_MAX_PAYLOAD = 1024 * 1024;
@@ -105,6 +117,25 @@ struct DSPkgTextureLogical {
 #pragma pack(pop)
 
 static_assert(sizeof(DSPkgTextureLogical) == 8, "DSPkgTextureLogical must be 8 bytes");
+
+// v5 entry-TLV payload for DS_TLV_TAG_TEXTURE_LAYERED.
+#pragma pack(push, 1)
+struct DSPkgTextureLayered {
+	uint32_t texture_type;    // 0 = 2D (default), 1 = 2D_ARRAY
+	uint32_t depth_or_layers; // array layer count (>= 2 when present)
+};
+#pragma pack(pop)
+
+static_assert(sizeof(DSPkgTextureLayered) == 8, "DSPkgTextureLayered must be 8 bytes");
+
+// 0 = 2D (the default when the TLV is absent), 1 = 2D_ARRAY. Future values
+// (CUBEMAP, 3D) are rejected until a consumer exists for them.
+constexpr uint32_t DSTEX_TEXTURE_TYPE_2D = 0;
+constexpr uint32_t DSTEX_TEXTURE_TYPE_2D_ARRAY = 1;
+
+inline bool ds_texture_type_is_valid(uint32_t p_texture_type) {
+	return p_texture_type <= DSTEX_TEXTURE_TYPE_2D_ARRAY;
+}
 
 inline bool ds_compression_format_is_valid(uint8_t p_format) {
 	return p_format <= static_cast<uint8_t>(DSCompressionFormat::ZSTD);

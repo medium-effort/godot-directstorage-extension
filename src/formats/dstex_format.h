@@ -18,6 +18,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 
 #include <cstdint>
 
@@ -95,6 +96,11 @@ static_assert(sizeof(DSTexMipEntryV2) == 24, "DSTexMipEntryV2 must be 24 bytes")
 //   header claiming 2 GiB cannot force a huge transient allocation. The byte
 //   cap matches MAX_PREWARM_REQUEST_BYTES (512 MiB) in ds_preloader.cpp.
 static constexpr uint32_t DSTEX_MAX_MIP_COUNT = 16;
+// Layered containers: the v3 mip table holds mip_count * layers entries. The
+// subresource cap is 16 mips x 256 layers; the layer cap is lower because each
+// layer repeats a full chain and hostile headers must not force huge reads.
+static constexpr uint32_t DSTEX_MAX_ARRAY_LAYERS = 2048;
+static constexpr uint32_t DSTEX_MAX_SUBRESOURCES = 4096;
 static constexpr uint32_t DSTEX_MAX_DIMENSION = 16384;
 static constexpr uint64_t DSTEX_MAX_TOTAL_BYTES = 512ULL * 1024ULL * 1024ULL;
 static constexpr uint32_t DSTEX_MAX_CHUNKS_PER_MIP = 4096;
@@ -106,8 +112,11 @@ static constexpr uint32_t DSTEX_MAX_CHUNKS_PER_MIP = 4096;
 // 3840 bytes against px*32 = 2048). Without it the writer's own output is
 // refused by every reader. v2 files are additionally held to their exact
 // per-level footprint, which this heuristic cannot express.
-inline bool dstex_sizes_are_sane(uint32_t p_width, uint32_t p_height, uint64_t p_original, uint64_t p_compressed) {
+inline bool dstex_sizes_are_sane(uint32_t p_width, uint32_t p_height, uint64_t p_original, uint64_t p_compressed, uint32_t p_layers = 1) {
 	if (p_width == 0 || p_height == 0 || p_width > DSTEX_MAX_DIMENSION || p_height > DSTEX_MAX_DIMENSION) {
+		return false;
+	}
+	if (p_layers == 0 || p_layers > DSTEX_MAX_ARRAY_LAYERS) {
 		return false;
 	}
 	if (p_original == 0 || p_original > DSTEX_MAX_TOTAL_BYTES) {
@@ -124,7 +133,13 @@ inline bool dstex_sizes_are_sane(uint32_t p_width, uint32_t p_height, uint64_t p
 	// Rows over a full chain sum to at most 2 x height; each can waste up to 255
 	// bytes of pitch padding, so 512 x height is a safe bound for all of them.
 	const uint64_t padding_allowance = 512ULL * static_cast<uint64_t>(p_height);
-	if (p_original > natural_allowance + padding_allowance) {
+	const uint64_t allowance = natural_allowance + padding_allowance;
+	// A layered file repeats the whole chain per layer. Multiply in 64-bit and
+	// fail closed on overflow instead of wrapping into a small allowance.
+	if (p_layers > 1 && allowance > UINT64_MAX / static_cast<uint64_t>(p_layers)) {
+		return false;
+	}
+	if (p_original > allowance * static_cast<uint64_t>(p_layers)) {
 		return false;
 	}
 	return true;
@@ -149,6 +164,10 @@ public:
 	~DSTex();
 
 	Error write_to_file(const String &p_path, const PackedByteArray &p_raw_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_logical_width = 0, int p_logical_height = 0, int p_depth_or_layers = 0, int p_chunk_size_kb = 0);
+	/// Writes a v3 2D_ARRAY container. p_layer_data holds one byte array per
+	/// layer, each a packed mip chain in D3D12 footprint or natural order. All
+	/// layers must have the same dimensions, format and mip count.
+	Error write_layered_to_file(const String &p_path, const TypedArray<PackedByteArray> &p_layer_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_chunk_size_kb = 0);
 	Dictionary read_header(const String &p_path);
 	Dictionary read_from_file(const String &p_path);
 	/// Convenience alias for read_header; returns the same header metadata dictionary.
@@ -191,7 +210,7 @@ public:
 	// Shared v2/v3 mip-table structural check: per-mip footprint must match the
 	// declared layout and the table must add up to the header totals. Used by
 	// DSTex, DSPreloader and Win32Backend so all three reject the same files.
-	static bool mip_table_is_sane(const DSTexHeader &p_header, const DSTexMipEntryV2 *p_entries);
+	static bool mip_table_is_sane(const DSTexHeader &p_header, const DSTexMipEntryV2 *p_entries, uint32_t p_layers = 1);
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only injection: a non-negative byte offset silently drops writes past

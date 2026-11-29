@@ -79,6 +79,7 @@ DSTexMipLayout DSTex::get_mip_layout(uint32_t p_width, uint32_t p_height, int p_
 			row_bytes = static_cast<uint64_t>(p_width) * 3;
 			break;
 		case Image::FORMAT_RGBA8:
+		case Image::FORMAT_RGBE9995:
 			row_bytes = static_cast<uint64_t>(p_width) * 4;
 			break;
 		case Image::FORMAT_RF:
@@ -195,14 +196,28 @@ bool DSTex::get_chunk_texel_region(uint32_t p_mip_height, uint32_t p_storage_row
 //      more than px*32 for small or narrow textures, while the exact per-level
 //      comparison still rejects a table that does not describe the declared
 //      dimensions.
-bool DSTex::mip_table_is_sane(const DSTexHeader &p_header, const DSTexMipEntryV2 *p_entries) {
+bool DSTex::mip_table_is_sane(const DSTexHeader &p_header, const DSTexMipEntryV2 *p_entries, uint32_t p_layers) {
+	if (p_layers == 0 || p_layers > DSTEX_MAX_ARRAY_LAYERS ||
+			p_header.mip_count == 0 || p_header.mip_count > DSTEX_MAX_MIP_COUNT) {
+		return false;
+	}
+	const uint64_t subresources = static_cast<uint64_t>(p_header.mip_count) * p_layers;
+	if (subresources > DSTEX_MAX_SUBRESOURCES) {
+		return false;
+	}
 	const int img_fmt = DSTex::rd_format_to_godot_format(static_cast<int>(p_header.pixel_format));
 	const bool check_layout = img_fmt != Image::FORMAT_MAX;
 	uint32_t w = p_header.width;
 	uint32_t h = p_header.height;
 	uint64_t sum_compressed = 0;
 	uint64_t sum_uncompressed = 0;
-	for (uint32_t i = 0; i < p_header.mip_count; ++i) {
+	for (uint64_t i = 0; i < subresources; ++i) {
+		// D3D12 order: subresource = layer * mip_count + mip. Every layer restarts
+		// the mip chain at the base dimensions.
+		if (i > 0 && i % p_header.mip_count == 0) {
+			w = p_header.width;
+			h = p_header.height;
+		}
 		const DSTexMipEntryV2 &entry = p_entries[i];
 		if (entry.uncompressed_size == 0 || entry.uncompressed_size > DSTEX_MAX_TOTAL_BYTES) {
 			return false;
@@ -221,6 +236,31 @@ bool DSTex::mip_table_is_sane(const DSTexHeader &p_header, const DSTexMipEntryV2
 		h = h > 1 ? h / 2 : 1;
 	}
 	return sum_compressed == p_header.compressed_size && sum_uncompressed == p_header.original_size;
+}
+
+// A layered v3 container is the only layout whose extension carries a layer
+// count. Everything else (v1/v2, non-layered v3) is a standard 2D texture.
+static bool dstex_resolve_layers(const DSTexHeader &p_header, const DSTexHeaderV3Ext &p_ext, uint32_t &r_layers) {
+	r_layers = 1U;
+	if (p_header.version != DSTEX_VERSION_V3) {
+		if (p_ext.depth_or_layers > 1) {
+			UtilityFunctions::push_error("DSTex: Layer counts require a v3 layered container.");
+			return false;
+		}
+		return true;
+	}
+	const bool layered = (p_header.reserved & DSTEX_CAP_LAYERED) != 0;
+	if (layered) {
+		if (p_ext.depth_or_layers < 2 || p_ext.depth_or_layers > DSTEX_MAX_ARRAY_LAYERS) {
+			UtilityFunctions::push_error("DSTex: Invalid layered depth_or_layers.");
+			return false;
+		}
+		r_layers = p_ext.depth_or_layers;
+	} else if (p_ext.depth_or_layers > 1) {
+		UtilityFunctions::push_error("DSTex: Layer count requires DSTEX_CAP_LAYERED.");
+		return false;
+	}
+	return true;
 }
 
 // Payload spans must be ordered, non-overlapping, and start at or after the
@@ -261,16 +301,18 @@ static bool ds_v1_mip_payload_order_is_sane(const DSTexHeader &p_header, const D
 }
 
 // Reads the v3 chunk tables that follow the mip table, validates them, and
-// returns the flat chunk arrays. The caller must have positioned the file at
-// sizeof(DSTexHeader) + mip_count * sizeof(DSTexMipEntryV2).
+// returns the flat chunk arrays. p_subresource_count is mip_count * layers for
+// layered files. The caller must have positioned the file at
+// sizeof(DSTexHeaderV3) + p_subresource_count * sizeof(DSTexMipEntryV2).
 static bool ds_parse_v3_chunks(Ref<FileAccess> p_file, const DSTexHeader &p_header,
-		const DSTexMipEntryV2 *p_entries, PackedInt32Array &r_chunk_counts,
-		PackedInt64Array &r_offsets, PackedInt32Array &r_compressed,
-		PackedInt32Array &r_uncompressed, bool &r_chunked, String &r_error) {
+		uint32_t p_subresource_count, const DSTexMipEntryV2 *p_entries,
+		PackedInt32Array &r_chunk_counts, PackedInt64Array &r_offsets,
+		PackedInt32Array &r_compressed, PackedInt32Array &r_uncompressed,
+		bool &r_chunked, String &r_error) {
 	const uint64_t file_len = p_file->get_length();
 	r_chunked = false;
 	uint64_t previous_chunk_end = 0;
-	for (uint32_t mip = 0; mip < p_header.mip_count; ++mip) {
+	for (uint32_t mip = 0; mip < p_subresource_count; ++mip) {
 		const DSTexMipEntryV2 &mip_entry = p_entries[mip];
 		const uint32_t chunk_count = mip_entry.chunk_count;
 		if (chunk_count == 0 || chunk_count > DSTEX_MAX_CHUNKS_PER_MIP) {
@@ -354,7 +396,7 @@ static bool ds_parse_v3_chunks(Ref<FileAccess> p_file, const DSTexHeader &p_head
 	}
 	uint64_t previous_end = first_payload;
 	int64_t chunk_cursor = 0;
-	for (uint32_t mip = 0; mip < p_header.mip_count; ++mip) {
+	for (uint32_t mip = 0; mip < p_subresource_count; ++mip) {
 		const DSTexMipEntryV2 &mip_entry = p_entries[mip];
 		if (mip_entry.chunk_count == 1) {
 			if (mip_entry.offset < previous_end ||
@@ -970,6 +1012,7 @@ void DSTex::remap_channels(const Ref<Image> &p_image, int p_red, int p_green, in
 
 void DSTex::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("write_to_file", "path", "raw_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "logical_width", "logical_height", "depth_or_layers", "chunk_size_kb"), &DSTex::write_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0), DEFVAL(0), DEFVAL(0), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("write_layered_to_file", "path", "layer_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "chunk_size_kb"), &DSTex::write_layered_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0));
 	ClassDB::bind_method(D_METHOD("read_header", "path"), &DSTex::read_header);
 	ClassDB::bind_method(D_METHOD("read_from_file", "path"), &DSTex::read_from_file);
 	ClassDB::bind_method(D_METHOD("get_file_info", "path"), &DSTex::get_file_info);
@@ -998,6 +1041,7 @@ bool DSTex::is_format_supported(int p_image_format) {
 		case Image::FORMAT_RG8:
 		case Image::FORMAT_RGB8:
 		case Image::FORMAT_RGBA8:
+		case Image::FORMAT_RGBE9995:
 		case Image::FORMAT_RF:
 		case Image::FORMAT_RGF:
 		case Image::FORMAT_RGBF:
@@ -1040,6 +1084,9 @@ int DSTex::godot_format_to_rd_format(int p_image_format, bool p_is_srgb) {
 			break;
 		case Image::FORMAT_RGBA8:
 			rd_format = RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM;
+			break;
+		case Image::FORMAT_RGBE9995:
+			rd_format = RenderingDevice::DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32;
 			break;
 		case Image::FORMAT_RF:
 			rd_format = RenderingDevice::DATA_FORMAT_R32_SFLOAT;
@@ -1161,6 +1208,8 @@ int DSTex::rd_format_to_godot_format(int p_rd_format) {
 			return Image::FORMAT_BPTC_RGBF;
 		case RenderingDevice::DATA_FORMAT_BC6H_UFLOAT_BLOCK:
 			return Image::FORMAT_BPTC_RGBFU;
+		case RenderingDevice::DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32:
+			return Image::FORMAT_RGBE9995;
 		case RenderingDevice::DATA_FORMAT_R16_UNORM:
 			return Image::FORMAT_R16;
 		case RenderingDevice::DATA_FORMAT_R16G16_UNORM:
@@ -1301,6 +1350,16 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	if (p_raw_data.size() == 0 || p_width <= 0 || p_height <= 0 || p_mip_count <= 0 || p_mip_count > static_cast<int>(DSTEX_MAX_MIP_COUNT)) {
 		return ERR_INVALID_PARAMETER;
 	}
+	if (p_depth_or_layers < 0 || p_depth_or_layers > static_cast<int>(DSTEX_MAX_ARRAY_LAYERS)) {
+		UtilityFunctions::push_error("DSTex: Layer count exceeds the container limit of ", DSTEX_MAX_ARRAY_LAYERS, ".");
+		return ERR_INVALID_PARAMETER;
+	}
+	const uint32_t layers = p_depth_or_layers > 0 ? static_cast<uint32_t>(p_depth_or_layers) : 1U;
+	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * layers;
+	if (subresources > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_error("DSTex: Subresource count exceeds the container limit of ", DSTEX_MAX_SUBRESOURCES, ".");
+		return ERR_INVALID_PARAMETER;
+	}
 	if (p_width > static_cast<int>(DSTEX_MAX_DIMENSION) || p_height > static_cast<int>(DSTEX_MAX_DIMENSION)) {
 		UtilityFunctions::push_error("DSTex: Texture dimensions exceed the container limit of ", DSTEX_MAX_DIMENSION, " pixels.");
 		return ERR_INVALID_DATA;
@@ -1337,10 +1396,12 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		return ERR_INVALID_DATA;
 	}
 
+	const uint64_t total_footprint = footprint_size * layers;
+	const uint64_t total_natural = natural_size * layers;
 	const uint64_t input_size = static_cast<uint64_t>(p_raw_data.size());
-	const bool input_is_footprint_aligned = input_size == footprint_size;
-	if (!input_is_footprint_aligned && input_size != natural_size) {
-		UtilityFunctions::push_error("DSTex: Raw texture data does not match the declared mip layout.");
+	const bool input_is_footprint_aligned = input_size == total_footprint;
+	if (!input_is_footprint_aligned && input_size != total_natural) {
+		UtilityFunctions::push_error("DSTex: Raw texture data does not match the declared layered mip layout.");
 		return ERR_INVALID_DATA;
 	}
 
@@ -1376,10 +1437,11 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	if (p_compression_level > 0) {
 		Ref<GDeflateCompressor> compressor;
 		compressor.instantiate();
-		chunk_payloads.reserve(mip_count);
-		chunk_uncompressed_sizes.reserve(mip_count);
+		chunk_payloads.reserve(static_cast<size_t>(subresources));
+		chunk_uncompressed_sizes.reserve(static_cast<size_t>(subresources));
 		uint64_t source_offset = 0;
-		for (int mip = 0; mip < mip_count; ++mip) {
+		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
+		const int mip = static_cast<int>(subresource % static_cast<uint64_t>(mip_count));
 		const DSTexMipLayout &layout = layouts[mip];
 		const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
 		if (source_mip_size > input_size || source_offset > input_size - source_mip_size) {
@@ -1455,15 +1517,16 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	// field), so this decision forces the v3 header below. The payload is still split on
 	// the same row grid (a NONE chunk is just a raw row slice), so an uncompressed or
 	// incompressible texture keeps the request-size bound that chunking provides.
-	const bool store_uncompressed = (p_compression_level <= 0) || (total_compressed_size >= footprint_size);
+	const bool store_uncompressed = (p_compression_level <= 0) || (total_compressed_size >= total_footprint);
 	if (store_uncompressed) {
 		chunk_payloads.clear();
-		chunk_payloads.reserve(mip_count);
+		chunk_payloads.reserve(static_cast<size_t>(subresources));
 		chunk_uncompressed_sizes.clear();
-		chunk_uncompressed_sizes.reserve(mip_count);
+		chunk_uncompressed_sizes.reserve(static_cast<size_t>(subresources));
 		any_chunked = false;
 		uint64_t raw_offset = 0;
-		for (const DSTexMipLayout &layout : layouts) {
+		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
+			const DSTexMipLayout &layout = layouts[subresource % static_cast<uint64_t>(mip_count)];
 			const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
 			const PackedByteArray footprint = build_footprint(layout, raw_offset);
 			uint64_t rows_per_chunk = layout.row_count;
@@ -1503,7 +1566,7 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 			chunk_uncompressed_sizes.push_back(std::move(chunk_sizes));
 			raw_offset += source_mip_size;
 		}
-		total_compressed_size = footprint_size;
+		total_compressed_size = total_footprint;
 	}
 
 	if (total_compressed_size > DSTEX_MAX_TOTAL_BYTES) {
@@ -1518,7 +1581,7 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	header.height = static_cast<uint32_t>(p_height);
 	header.pixel_format = static_cast<uint32_t>(rd_format);
 	header.mip_count = static_cast<uint32_t>(mip_count);
-	header.original_size = footprint_size;
+	header.original_size = total_footprint;
 	header.compressed_size = total_compressed_size;
 
 	// NPOT logical size (Phase 3 item 2): 0 means "same as storage". A
@@ -1527,11 +1590,6 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	DSTexHeaderV3Ext v3_ext{};
 	bool needs_v3 = false;
 	if (p_logical_width < 0 || p_logical_height < 0 || p_depth_or_layers < 0) {
-		return ERR_INVALID_PARAMETER;
-	}
-	if (p_depth_or_layers > 1) {
-		// Readers fail closed on depth_or_layers > 1: never emit it.
-		UtilityFunctions::push_error("DSTex: 3D/array textures are not supported by the v3 writer.");
 		return ERR_INVALID_PARAMETER;
 	}
 	if ((p_logical_width > 0 && p_logical_width != p_width) ||
@@ -1544,7 +1602,7 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		}
 		v3_ext.logical_width = static_cast<uint32_t>(p_logical_width);
 		v3_ext.logical_height = static_cast<uint32_t>(p_logical_height);
-		v3_ext.depth_or_layers = static_cast<uint32_t>(p_depth_or_layers);
+		v3_ext.depth_or_layers = layers;
 		v3_ext.reserved0 = 0;
 		needs_v3 = true;
 	}
@@ -1558,7 +1616,8 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	header.version = needs_v3 ? 3 : 2;
 	header.reserved = needs_v3
 			? (static_cast<uint64_t>(store_uncompressed ? DSCompressionFormat::NONE : DSCompressionFormat::GDEFLATE) |
-					(any_chunked ? DSTEX_CAP_CHUNKED : 0))
+					(any_chunked ? DSTEX_CAP_CHUNKED : 0) |
+					(layers > 1 ? DSTEX_CAP_LAYERED : 0))
 			: 0;
 
 	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::WRITE);
@@ -1642,17 +1701,17 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 			chunk_table_bytes += entries_bytes;
 		}
 	}
-	uint64_t data_offset = header_size + (sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(mip_count)) + chunk_table_bytes;
+	uint64_t data_offset = header_size + (sizeof(DSTexMipEntryV2) * subresources) + chunk_table_bytes;
 	if (!align_up(data_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, data_offset)) {
 		remove_partial();
 		return ERR_INVALID_DATA;
 	}
 	std::vector<DSTexMipEntryV2> mip_entries;
 	std::vector<std::vector<DSChunkEntry>> chunk_entries;
-	mip_entries.reserve(mip_count);
-	chunk_entries.reserve(mip_count);
+	mip_entries.reserve(static_cast<size_t>(subresources));
+	chunk_entries.reserve(static_cast<size_t>(subresources));
 	uint64_t running_offset = data_offset;
-	for (int i = 0; i < mip_count; ++i) {
+	for (uint64_t i = 0; i < subresources; ++i) {
 		// Parser contract: a mip starts 512-aligned, its first chunk starts at
 		// the mip offset, and every later chunk is 8-aligned.
 		if (!align_up(running_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, running_offset)) {
@@ -1661,8 +1720,9 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		}
 		DSTexMipEntryV2 mip_entry{};
 		mip_entry.offset = running_offset;
-		mip_entry.uncompressed_size = static_cast<uint32_t>(layouts[i].footprint_size);
-		mip_entry.row_pitch = static_cast<uint32_t>(layouts[i].row_pitch);
+		const DSTexMipLayout &layout = layouts[i % static_cast<uint64_t>(mip_count)];
+		mip_entry.uncompressed_size = static_cast<uint32_t>(layout.footprint_size);
+		mip_entry.row_pitch = static_cast<uint32_t>(layout.row_pitch);
 		// v3 reuses the reserved word as chunk_count: 1 = inline payload.
 		mip_entry.chunk_count = needs_v3 ? static_cast<uint32_t>(chunk_payloads[i].size()) : 0;
 		uint64_t mip_compressed_total = 0;
@@ -1747,6 +1807,41 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 	file->close();
 
 	return OK;
+}
+
+Error DSTex::write_layered_to_file(const String &p_path, const TypedArray<PackedByteArray> &p_layer_data,
+		int p_width, int p_height, int p_format, int p_mip_count, int p_compression_level,
+		bool p_is_srgb, bool p_as_image_texture, int p_chunk_size_kb) {
+	const int layer_count = p_layer_data.size();
+	if (layer_count < 2 || layer_count > static_cast<int>(DSTEX_MAX_ARRAY_LAYERS)) {
+		UtilityFunctions::push_error("DSTex: A layered container needs 2..", DSTEX_MAX_ARRAY_LAYERS, " layers.");
+		return ERR_INVALID_PARAMETER;
+	}
+	int64_t layer_size = -1;
+	for (int i = 0; i < layer_count; ++i) {
+		const PackedByteArray &data = p_layer_data[i];
+		if (data.size() <= 0) {
+			UtilityFunctions::push_error("DSTex: Empty layer payload at index ", i, ".");
+			return ERR_INVALID_DATA;
+		}
+		if (layer_size < 0) {
+			layer_size = data.size();
+		} else if (data.size() != layer_size) {
+			UtilityFunctions::push_error("DSTex: Layer payloads differ in size at index ", i, ".");
+			return ERR_INVALID_DATA;
+		}
+	}
+	PackedByteArray packed;
+	packed.resize(layer_size * layer_count);
+	uint8_t *writer = packed.ptrw();
+	for (int i = 0; i < layer_count; ++i) {
+		const PackedByteArray &data = p_layer_data[i];
+		memcpy(writer + static_cast<int64_t>(i) * layer_size, data.ptr(), static_cast<size_t>(layer_size));
+	}
+	// write_to_file validates the packed chain, computes per-mip footprints and
+	// emits DSTEX_CAP_LAYERED when depth_or_layers > 1.
+	return write_to_file(p_path, packed, p_width, p_height, p_format, p_mip_count,
+			p_compression_level, p_is_srgb, p_as_image_texture, 0, 0, layer_count, p_chunk_size_kb);
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -1837,6 +1932,16 @@ Dictionary DSTex::read_header(const String &p_path) {
 		}
 	}
 
+	uint32_t layers = 1U;
+	if (!dstex_resolve_layers(header, v3_ext, layers)) {
+		return Dictionary();
+	}
+	const uint64_t subresources = static_cast<uint64_t>(header.mip_count) * layers;
+	if (subresources > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_error("DSTex: Subresource count exceeds the container limit.");
+		return Dictionary();
+	}
+
 	if (header.width == 0 || header.height == 0) {
 		UtilityFunctions::push_error("DSTex: Invalid texture dimensions.");
 		return Dictionary();
@@ -1845,15 +1950,15 @@ Dictionary DSTex::read_header(const String &p_path) {
 		UtilityFunctions::push_error("DSTex: Invalid mip count (must be 1..16).");
 		return Dictionary();
 	}
-	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size)) {
+	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size, layers)) {
 		UtilityFunctions::push_error("DSTex: Header sizes exceed sane texture bounds (FMT-01).");
 		return Dictionary();
 	}
 	{
 		uint64_t entry_size = (header.version == 1) ? sizeof(DSTexMipEntry) : sizeof(DSTexMipEntryV2);
 		uint64_t file_len = file->get_length();
-		uint64_t mip_table_size = static_cast<uint64_t>(header.mip_count) * entry_size;
-		if (entry_size != 0 && mip_table_size / entry_size != static_cast<uint64_t>(header.mip_count)) {
+		uint64_t mip_table_size = subresources * entry_size;
+		if (entry_size != 0 && mip_table_size / entry_size != subresources) {
 			UtilityFunctions::push_error("DSTex: Mip table size overflow.");
 			return Dictionary();
 		}
@@ -1877,7 +1982,9 @@ Dictionary DSTex::read_header(const String &p_path) {
 	result["reserved"] = header.reserved;
 	result["logical_width"] = (header.version == 3 && v3_ext.logical_width > 0) ? v3_ext.logical_width : header.width;
 	result["logical_height"] = (header.version == 3 && v3_ext.logical_height > 0) ? v3_ext.logical_height : header.height;
-	result["depth_or_layers"] = (header.version == 3 && v3_ext.depth_or_layers > 0) ? v3_ext.depth_or_layers : 1u;
+	result["depth_or_layers"] = layers;
+	result["texture_type"] = layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	result["subresource_count"] = static_cast<int64_t>(subresources);
 	result["is_srgb"] = (header.flags & DSTEX_FLAG_SRGB) != 0 || is_rd_format_srgb(static_cast<int>(header.pixel_format));
 	result["as_image_texture"] = (header.flags & DSTEX_FLAG_AS_IMAGE_TEXTURE) != 0;
 
@@ -1890,10 +1997,10 @@ Dictionary DSTex::read_header(const String &p_path) {
 	PackedInt32Array chunk_compressed_sizes;
 	PackedInt32Array chunk_uncompressed_sizes;
 	bool chunked = false;
-	mip_offsets.resize(header.mip_count);
-	mip_sizes.resize(header.mip_count);
-	mip_uncompressed_sizes.resize(header.mip_count);
-	mip_row_pitches.resize(header.mip_count);
+	mip_offsets.resize(static_cast<int64_t>(subresources));
+	mip_sizes.resize(static_cast<int64_t>(subresources));
+	mip_uncompressed_sizes.resize(static_cast<int64_t>(subresources));
+	mip_row_pitches.resize(static_cast<int64_t>(subresources));
 	if (header.version == 1) {
 		uint64_t file_len = file->get_length();
 		DSTexMipEntry v1_entries[DSTEX_MAX_MIP_COUNT];
@@ -1923,8 +2030,8 @@ Dictionary DSTex::read_header(const String &p_path) {
 		}
 	} else if (header.version == 2 || header.version == 3) {
 		uint64_t file_len = file->get_length();
-		DSTexMipEntryV2 entries[DSTEX_MAX_MIP_COUNT];
-		for (uint32_t i = 0; i < header.mip_count; ++i) {
+		DSTexMipEntryV2 entries[DSTEX_MAX_SUBRESOURCES];
+		for (uint32_t i = 0; i < subresources; ++i) {
 			DSTexMipEntryV2 mip_entry;
 			PackedByteArray mip_bytes = file->get_buffer(sizeof(DSTexMipEntryV2));
 			if (mip_bytes.size() != sizeof(DSTexMipEntryV2)) {
@@ -1972,7 +2079,7 @@ Dictionary DSTex::read_header(const String &p_path) {
 			mip_uncompressed_sizes[i] = static_cast<int32_t>(mip_entry.uncompressed_size);
 			mip_row_pitches[i] = static_cast<int32_t>(mip_entry.row_pitch);
 		}
-		if (!DSTex::mip_table_is_sane(header, entries)) {
+		if (!DSTex::mip_table_is_sane(header, entries, layers)) {
 			UtilityFunctions::push_error("DSTex: Mip table does not match the header totals or the declared mip layout.");
 			file->close();
 			return Dictionary();
@@ -1987,7 +2094,7 @@ Dictionary DSTex::read_header(const String &p_path) {
 		}
 		if (header.version == 3) {
 			String chunk_error;
-			if (!ds_parse_v3_chunks(file, header, entries, mip_chunk_counts, chunk_offsets,
+			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries,mip_chunk_counts, chunk_offsets,
 						chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, chunk_error)) {
 				UtilityFunctions::push_error(chunk_error);
 				file->close();
@@ -2133,6 +2240,16 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 		}
 	}
 
+	uint32_t layers = 1U;
+	if (!dstex_resolve_layers(header, v3_ext, layers)) {
+		return Dictionary();
+	}
+	const uint64_t subresources = static_cast<uint64_t>(header.mip_count) * layers;
+	if (subresources > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_error("DSTex: Subresource count exceeds the container limit.");
+		return Dictionary();
+	}
+
 	if (header.width == 0 || header.height == 0) {
 		UtilityFunctions::push_error("DSTex: Invalid texture dimensions.");
 		return Dictionary();
@@ -2141,15 +2258,15 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 		UtilityFunctions::push_error("DSTex: Invalid mip count (must be 1..16).");
 		return Dictionary();
 	}
-	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size)) {
+	if (!dstex_sizes_are_sane(header.width, header.height, header.original_size, header.compressed_size, layers)) {
 		UtilityFunctions::push_error("DSTex: Header sizes exceed sane texture bounds (FMT-01).");
 		return Dictionary();
 	}
 	{
 		uint64_t entry_size = (header.version == 1) ? sizeof(DSTexMipEntry) : sizeof(DSTexMipEntryV2);
 		uint64_t file_len = file->get_length();
-		uint64_t mip_table_size = static_cast<uint64_t>(header.mip_count) * entry_size;
-		if (entry_size != 0 && mip_table_size / entry_size != static_cast<uint64_t>(header.mip_count)) {
+		uint64_t mip_table_size = subresources * entry_size;
+		if (entry_size != 0 && mip_table_size / entry_size != subresources) {
 			UtilityFunctions::push_error("DSTex: Mip table size overflow.");
 			return Dictionary();
 		}
@@ -2174,7 +2291,9 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 	header_dict["reserved"] = header.reserved;
 	header_dict["logical_width"] = (header.version == 3 && v3_ext.logical_width > 0) ? v3_ext.logical_width : header.width;
 	header_dict["logical_height"] = (header.version == 3 && v3_ext.logical_height > 0) ? v3_ext.logical_height : header.height;
-	header_dict["depth_or_layers"] = (header.version == 3 && v3_ext.depth_or_layers > 0) ? v3_ext.depth_or_layers : 1u;
+	header_dict["depth_or_layers"] = layers;
+	header_dict["texture_type"] = layers > 1 ? DSTEX_TEXTURE_TYPE_2D_ARRAY : DSTEX_TEXTURE_TYPE_2D;
+	header_dict["subresource_count"] = static_cast<int64_t>(subresources);
 	header_dict["capabilities"] = header.version == 3 ? header.reserved : 0;
 	header_dict["compression_format"] = header.version == 3 ?
 			static_cast<int>(get_compression_format(header.reserved)) :
@@ -2190,10 +2309,10 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 	PackedInt32Array mip_sizes;
 	PackedInt32Array mip_uncompressed_sizes;
 	PackedInt32Array mip_row_pitches;
-	mip_offsets.resize(header.mip_count);
-	mip_sizes.resize(header.mip_count);
-	mip_uncompressed_sizes.resize(header.mip_count);
-	mip_row_pitches.resize(header.mip_count);
+	mip_offsets.resize(static_cast<int64_t>(subresources));
+	mip_sizes.resize(static_cast<int64_t>(subresources));
+	mip_uncompressed_sizes.resize(static_cast<int64_t>(subresources));
+	mip_row_pitches.resize(static_cast<int64_t>(subresources));
 
 	if (header.version == 1) {
 		DSTexMipEntry v1_entries[DSTEX_MAX_MIP_COUNT];
@@ -2216,8 +2335,8 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			return Dictionary();
 		}
 	} else if (header.version == 2 || header.version == 3) {
-		DSTexMipEntryV2 entries[DSTEX_MAX_MIP_COUNT];
-		for (uint32_t i = 0; i < header.mip_count; ++i) {
+		DSTexMipEntryV2 entries[DSTEX_MAX_SUBRESOURCES];
+		for (uint32_t i = 0; i < subresources; ++i) {
 			DSTexMipEntryV2 mip_entry;
 			PackedByteArray mip_bytes = file->get_buffer(sizeof(DSTexMipEntryV2));
 			if (mip_bytes.size() != sizeof(DSTexMipEntryV2)) {
@@ -2259,7 +2378,7 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			mip_uncompressed_sizes[i] = static_cast<int32_t>(mip_entry.uncompressed_size);
 			mip_row_pitches[i] = static_cast<int32_t>(mip_entry.row_pitch);
 		}
-		if (!DSTex::mip_table_is_sane(header, entries)) {
+		if (!DSTex::mip_table_is_sane(header, entries, layers)) {
 			UtilityFunctions::push_error("DSTex: Mip table does not match the header totals or the declared mip layout.");
 			file->close();
 			return Dictionary();
@@ -2279,7 +2398,7 @@ Dictionary DSTex::read_from_file(const String &p_path) {
 			PackedInt32Array chunk_uncompressed;
 			bool chunked = false;
 			String chunk_error;
-			if (!ds_parse_v3_chunks(file, header, entries, chunk_counts, chunk_offsets,
+			if (!ds_parse_v3_chunks(file, header, static_cast<uint32_t>(subresources), entries,chunk_counts, chunk_offsets,
 						chunk_compressed, chunk_uncompressed, chunked, chunk_error)) {
 				UtilityFunctions::push_error(chunk_error);
 				file->close();

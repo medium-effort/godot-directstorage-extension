@@ -133,14 +133,20 @@ Ref<DSPkg> open_archive_with_pairing(const String &p_archive_path,
 Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 		uint32_t p_height,
 		uint32_t p_pixel_format,
-		uint32_t p_mip_count) {
+		uint32_t p_mip_count,
+		uint32_t p_array_layers) {
 	Ref<RDTextureFormat> rd_fmt;
 	rd_fmt.instantiate();
 	rd_fmt->set_width(static_cast<int32_t>(p_width));
 	rd_fmt->set_height(static_cast<int32_t>(p_height));
 	rd_fmt->set_format(static_cast<RenderingDevice::DataFormat>(p_pixel_format));
 	rd_fmt->set_mipmaps(static_cast<int32_t>(p_mip_count > 0 ? p_mip_count : 1));
-	rd_fmt->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+	if (p_array_layers > 1) {
+		rd_fmt->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D_ARRAY);
+		rd_fmt->set_array_layers(p_array_layers);
+	} else {
+		rd_fmt->set_texture_type(RenderingDevice::TEXTURE_TYPE_2D);
+	}
 	rd_fmt->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice::TEXTURE_USAGE_CAN_UPDATE_BIT | RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
 	// Shareable-list validation (rendering_device.cpp:1552): a non-empty
 	// list MUST contain the base format itself. Add base first, then the
@@ -158,11 +164,17 @@ Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 bool enumerate_gpu_upload_units(const GpuUploadPlanInput &p_input, std::vector<GpuUploadUnit> &r_units) {
 	r_units.clear();
 	const int64_t mips = static_cast<int64_t>(p_input.mip_count);
-	if (mips <= 0 || !p_input.mip_chunk_counts || !p_input.mip_row_pitches || !p_input.mip_uncompressed_sizes ||
+	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+	if (mips <= 0 || layers <= 0 || mips > DSTEX_MAX_MIP_COUNT ||
+			layers > DSTEX_MAX_ARRAY_LAYERS || mips * layers > DSTEX_MAX_SUBRESOURCES ||
+			!p_input.mip_chunk_counts || !p_input.mip_row_pitches || !p_input.mip_uncompressed_sizes ||
 			!p_input.chunk_offsets || !p_input.chunk_compressed_sizes || !p_input.chunk_uncompressed_sizes) {
 		return false;
 	}
-	if (p_input.mip_chunk_counts->size() < mips || p_input.mip_row_pitches->size() < mips || p_input.mip_uncompressed_sizes->size() < mips) {
+	const int64_t subresources = mips * layers;
+	if (p_input.mip_chunk_counts->size() < subresources ||
+			p_input.mip_row_pitches->size() < subresources ||
+			p_input.mip_uncompressed_sizes->size() < subresources) {
 		return false;
 	}
 	const int64_t table_size = p_input.chunk_offsets->size();
@@ -172,17 +184,22 @@ bool enumerate_gpu_upload_units(const GpuUploadPlanInput &p_input, std::vector<G
 	}
 	const int img_fmt = DSTex::rd_format_to_godot_format(static_cast<int>(p_input.pixel_format));
 	int64_t cursor = 0;
+	for (int64_t layer = 0; layer < layers; ++layer) {
 	for (int64_t mip = 0; mip < mips; ++mip) {
-		const int32_t count = (*p_input.mip_chunk_counts)[mip];
+		// D3D12 subresource order; the mip (never the subresource index)
+		// drives the mip dimensions.
+		const int64_t subresource = layer * mips + mip;
+		const int32_t count = (*p_input.mip_chunk_counts)[subresource];
 		// Single-chunk mips have no chunk-table entries.
 		if (count <= 1) {
 			GpuUploadUnit unit;
 			unit.mip = static_cast<uint32_t>(mip);
+			unit.subresource = static_cast<uint32_t>(subresource);
 			unit.chunk_index = -1;
 			r_units.push_back(unit);
 			continue;
 		}
-		const int32_t pitch = (*p_input.mip_row_pitches)[mip];
+		const int32_t pitch = (*p_input.mip_row_pitches)[subresource];
 		if (pitch <= 0 || cursor + count > table_size) {
 			r_units.clear();
 			return false;
@@ -214,6 +231,7 @@ bool enumerate_gpu_upload_units(const GpuUploadPlanInput &p_input, std::vector<G
 			}
 			GpuUploadUnit unit;
 			unit.mip = static_cast<uint32_t>(mip);
+			unit.subresource = static_cast<uint32_t>(subresource);
 			unit.chunk_index = chunk_index;
 			unit.region_top = region_top;
 			unit.region_bottom = region_bottom;
@@ -221,11 +239,12 @@ bool enumerate_gpu_upload_units(const GpuUploadPlanInput &p_input, std::vector<G
 			row += rows;
 		}
 		if (static_cast<uint64_t>(row) * static_cast<uint64_t>(pitch) !=
-				static_cast<uint64_t>((*p_input.mip_uncompressed_sizes)[mip])) {
+				static_cast<uint64_t>((*p_input.mip_uncompressed_sizes)[subresource])) {
 			r_units.clear();
 			return false;
 		}
 		cursor += count;
+	}
 	}
 	if (cursor != table_size) {
 		r_units.clear();
@@ -286,10 +305,11 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 	};
 
 	if (p_input.chunked) {
-		const int64_t mips = static_cast<int64_t>(p_input.mip_count);
+		const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+		const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
 		if (!p_input.mip_offsets || !p_input.mip_sizes || !p_input.mip_uncompressed_sizes ||
-				p_input.mip_offsets->size() < mips || p_input.mip_sizes->size() < mips ||
-				p_input.mip_uncompressed_sizes->size() < mips) {
+				p_input.mip_offsets->size() < subresources || p_input.mip_sizes->size() < subresources ||
+				p_input.mip_uncompressed_sizes->size() < subresources) {
 			return false;
 		}
 		std::vector<GpuUploadUnit> units;
@@ -302,10 +322,10 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 				// subresource: keep it on MULTIPLE_SUBRESOURCES_RANGE (no
 				// texture row region) so <4x4 BCn tail mips do not submit
 				// non-4-aligned D3D12_BOX extents to TEXTURE_REGION.
-				const int64_t mip_idx = static_cast<int64_t>(unit.mip);
-				const int64_t mip_offset = (*p_input.mip_offsets)[mip_idx];
-				const int32_t mip_size = (*p_input.mip_sizes)[mip_idx];
-				const int32_t mip_uncomp = (*p_input.mip_uncompressed_sizes)[mip_idx];
+				const int64_t sub_idx = static_cast<int64_t>(unit.subresource);
+				const int64_t mip_offset = (*p_input.mip_offsets)[sub_idx];
+				const int32_t mip_size = (*p_input.mip_sizes)[sub_idx];
+				const int32_t mip_uncomp = (*p_input.mip_uncompressed_sizes)[sub_idx];
 				if (mip_offset < 0 || mip_size <= 0 || mip_uncomp <= 0) {
 					r_uploads.clear();
 					return false;
@@ -313,7 +333,7 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 				make_upload(static_cast<uint64_t>(mip_offset),
 						static_cast<uint32_t>(mip_size),
 						static_cast<uint32_t>(mip_uncomp),
-						unit.mip, 1);
+						unit.subresource, 1);
 				continue;
 			}
 			const int64_t chunk_offset = (*p_input.chunk_offsets)[unit.chunk_index];
@@ -324,20 +344,21 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 			Ref<DSRequest> req = make_upload(static_cast<uint64_t>(chunk_offset),
 					static_cast<uint32_t>((*p_input.chunk_compressed_sizes)[unit.chunk_index]),
 					static_cast<uint32_t>((*p_input.chunk_uncompressed_sizes)[unit.chunk_index]),
-					unit.mip, 1);
+					unit.subresource, 1);
 			req->set_texture_region(unit.region_top, unit.region_bottom);
 		}
 		return !r_uploads.is_empty();
 	}
 
-	const int64_t mips = static_cast<int64_t>(p_input.mip_count);
+	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+	const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
 	const uint64_t start_offset = (p_input.mip_offsets && p_input.mip_offsets->size() > 0)
 			? static_cast<uint64_t>((*p_input.mip_offsets)[0])
 			: p_input.data_offset;
 	uint64_t total_span = p_input.compressed_size;
 	if (p_input.mip_offsets && p_input.mip_sizes &&
-			p_input.mip_offsets->size() >= mips && p_input.mip_sizes->size() >= mips) {
-		const int64_t last_idx = mips - 1;
+			p_input.mip_offsets->size() >= subresources && p_input.mip_sizes->size() >= subresources) {
+		const int64_t last_idx = subresources - 1;
 		const uint64_t end_offset = static_cast<uint64_t>((*p_input.mip_offsets)[last_idx]) +
 				static_cast<uint64_t>((*p_input.mip_sizes)[last_idx]);
 		if (end_offset < start_offset) {
@@ -346,9 +367,9 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		total_span = end_offset - start_offset;
 	}
 	uint64_t total_uncomp = p_input.original_size;
-	if (p_input.mip_uncompressed_sizes && p_input.mip_uncompressed_sizes->size() >= mips) {
+	if (p_input.mip_uncompressed_sizes && p_input.mip_uncompressed_sizes->size() >= subresources) {
 		total_uncomp = 0;
-		for (int64_t i = 0; i < mips; ++i) {
+		for (int64_t i = 0; i < subresources; ++i) {
 			total_uncomp += static_cast<uint64_t>((*p_input.mip_uncompressed_sizes)[i]);
 		}
 	}
@@ -357,7 +378,7 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		return false;
 	}
 	make_upload(start_offset, static_cast<uint32_t>(total_span),
-			static_cast<uint32_t>(total_uncomp), 0, p_input.mip_count);
+			static_cast<uint32_t>(total_uncomp), 0, static_cast<uint32_t>(subresources));
 	return !r_uploads.is_empty();
 }
 
