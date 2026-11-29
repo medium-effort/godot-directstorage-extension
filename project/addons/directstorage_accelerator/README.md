@@ -8,6 +8,7 @@ This document covers the **Installation Quick Start**, **DSTexture Import Settin
 
 - [Installation & Quick Start](#installation--quick-start)
 - [DSTexture Import Settings](#dstexture-import-settings)
+- [LightmapGI and Layered Textures](#lightmapgi-and-layered-textures)
 - [Project Settings](#project-settings)
   - [Notes on Queue Capacity and Timeouts](#notes-on-queue-capacity-and-timeouts)
   - [Integrated GPUs and Auto-Tune (What UMA Means)](#integrated-gpus-and-auto-tune-what-uma-means)
@@ -107,6 +108,19 @@ Three presets are provided in the Import dock:
 
 > **Automatic Scene Compatibility Check**: When you open a scene in the Godot editor, the plugin scans `Light3D.light_projector` and `Decal` nodes and prints a yellow Output warning naming any textures bound to `Texture2DRD` that should be re-imported with `compatibility/as_image_texture`.
 
+## LightmapGI and Layered Textures
+
+A second importer, **DirectStorage Texture2DArray** (`directstorage_texture_2d_array`), converts a stacked image sheet, typically a baked LightmapGI atlas, into a layered v3 `.dstex` 2D_ARRAY. It is low priority so ordinary 2D assets keep Godot's texture importer or the 2D DirectStorage importer. Select it in the Import dock, or use the DirectStorage Migration Tool to retarget existing `.ctexarray` sidecars while preserving their slice grid and resource UID.
+
+- Layered payloads load as `Texture2DArrayRD` on D3D12 with GPU decompression, and as `Texture2DArray` on CPU paths. Export bundles them into `textures.dspkg` like other DirectStorage textures.
+- Importer options mirror Godot's `2d_array_texture` names so a re-bake leaves the stored params intact. Godot's `compress/mode` values `2` (VRAM Compressed) and `3` (VRAM Uncompressed) are accepted alongside this importer's `0` and `1`. HDR lightmaps keep a linear color space, and one-slice atlases are supported.
+
+**Re-baking a lightmap** overwrites the sidecar back to Godot's `2d_array_texture` importer. When `dsgd_extension/auto_convert_baked_lightmaps` is enabled, the plugin restores the DirectStorage importer before Godot imports the re-baked atlas, so the bake itself writes the layered `.dstex` with no second reimport; otherwise it prints one editor warning per session directing you to enable the setting or run the Migration Tool. A `dsgd_extension/warn_on_non_dsgd_lightmaps` warning also fires at runtime when a `LightmapGI` node is still backed by a `.ctexarray` layer.
+
+**Slice count** is chosen by Godot during the bake, not set by this addon. Enabling `LightmapGI.directional` multiplies the final count by four, which is sufficient to make a single-page scene a multi-layer array. `LightmapGI.max_texture_size` caps one layer and forces overflow into more layers, and mesh granularity affects the atlas packer.
+
+**One-slice limitation:** Godot's `TextureLayeredRD` rejects a 2D_ARRAY with only one layer, so one-slice atlases use the CPU path even on D3D12. They still save disk space but load more slowly than multi-slice atlases or the built-in importer. The opt-in `dsgd_extension/skip_compression_on_single_layer_lightmap` setting stores their disk payload uncompressed, which measured about 3.4 times faster to load at the cost of roughly 4.8 times more disk for that atlas. It is off by default. See the repository's benchmark report for the measured numbers.
+
 ## Project Settings
 
 The addon exposes configurable project settings under the `dsgd_extension/` namespace in Godot's Project Settings (`Project -> Project Settings... -> General -> Dsgd Extension`):
@@ -190,6 +204,18 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 - **`dsgd_extension/skip_archive_import_check`** (`bool`, default: `false`)
 
   Skips per-entry `.import` / TOC `as_image_texture` exclusion checks during `DSPreloader.collect_scene_textures()` archive scans. Read at runtime, not registered in the Project Settings UI by default.
+
+- **`dsgd_extension/auto_convert_baked_lightmaps`** (`bool`, default: `false`)
+
+  When a LightmapGI re-bake overwrites the atlas importer with Godot's `2d_array_texture`, restore the DirectStorage Texture2DArray importer before Godot imports the re-baked atlas. The bake then writes the layered `.dstex` itself without a second reimport, and the slice grid and resource UID are preserved. Off by default.
+
+- **`dsgd_extension/warn_on_non_dsgd_lightmaps`** (`bool`, default: `true`)
+
+  Emit a one-shot warning when a `LightmapGI` node is backed by a `.ctexarray` / `CompressedTexture2DArray` layer, in both the editor and exported builds. Informational only; use the Migration Tool or select the DirectStorage Texture2DArray importer to fix it.
+
+- **`dsgd_extension/skip_compression_on_single_layer_lightmap`** (`bool`, default: `false`)
+
+  Store single-layer layered atlases without disk compression. A one-slice 2D_ARRAY cannot use GPU decompression in Godot, so its CPU load is dominated by disk decompression. Skipping it measured about 3.4 times faster load at the cost of roughly 4.8 times more disk for that atlas. Codec-neutral: the setting means no disk compression regardless of which codec would otherwise be used. Off by default; enable it for projects with many one-slice lightmaps where first-frame latency matters more than download size.
 
 ### Notes on Queue Capacity and Timeouts
 
