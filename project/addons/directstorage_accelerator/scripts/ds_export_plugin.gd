@@ -666,19 +666,9 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 ## Resolves the .dstex file a resource path stands for, or an empty string when
 ## the path is not a DirectStorage texture payload.
 func _resolve_dstex_path(path: String) -> String:
-	if path.ends_with(".dstex"):
-		return path if FileAccess.file_exists(path) else ""
-	var import_path := path + ".import"
-	if not FileAccess.file_exists(import_path):
-		return ""
-	var config := ConfigFile.new()
-	if config.load(import_path) != OK:
-		return ""
-	var importer: String = config.get_value("remap", "importer", "")
-	var remap_path: String = config.get_value("remap", "path", "")
-	if importer != "directstorage_texture" and not remap_path.ends_with(".dstex"):
-		return ""
-	return remap_path if FileAccess.file_exists(remap_path) else ""
+	# Pure resolution lives in the policy script so it is headless-testable
+	# without instantiating EditorExportPlugin.
+	return _policy.resolve_dstex_path(path)
 
 ## Finalizes the archive, renames textures.dspkg.tmp to textures.dspkg, and
 ## proves a protected archive opens with the key this export generated.

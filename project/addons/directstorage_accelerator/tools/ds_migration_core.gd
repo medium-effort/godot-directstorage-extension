@@ -186,10 +186,18 @@ static func _dest_list(cp: ConfigFile) -> Array[String]:
 	var out: Array[String] = []
 	if cp == null:
 		return out
-	if cp.has_section_key("remap", "path"):
-		var p := str(cp.get_value("remap", "path", "")).strip_edges()
-		if not p.is_empty() and not out.has(p):
-			out.append(p)
+	# Godot stores the resolved artifact in `path` OR in the first matching
+	# `path.<feature>` key (ResourceFormatImporter::_get_path_and_type). A
+	# VRAM-compressed sidecar is commonly variant-only, with no plain `path`, so
+	# enumerate every remap destination key instead of assuming one key exists.
+	if cp.has_section("remap"):
+		for k in cp.get_section_keys("remap"):
+			var key := str(k)
+			if key != "path" and not key.begins_with("path."):
+				continue
+			var p := str(cp.get_value("remap", k, "")).strip_edges()
+			if not p.is_empty() and not out.has(p):
+				out.append(p)
 	if cp.has_section("deps"):
 		var v = cp.get_value("deps", "dest_files", [])
 		if v is Array:
@@ -742,15 +750,25 @@ static func rewrite_import(raw: PackedByteArray, mode: String, mapped_params: Di
 			continue
 
 		if section == "remap":
-			if ln.lstrip(" \t").begins_with("importer=") and mode == "adopt":
+			var stripped := ln.lstrip(" \t")
+			if stripped.begins_with("importer=") and mode == "adopt":
 				out.append("importer=\"directstorage_texture\"")
-			elif ln.lstrip(" \t").begins_with("type=") and mode == "adopt":
+			elif stripped.begins_with("type=") and mode == "adopt":
 				out.append("type=\"Texture2D\"")
-			elif ln.lstrip(" \t").begins_with("importer_version=") and (mode == "adopt" or mode == "upgrade"):
+			elif stripped.begins_with("importer_version=") and (mode == "adopt" or mode == "upgrade"):
 				# Setting version to 0 forces Godot's filesystem cache to invalidate and reimport
 				out.append("importer_version=0")
+			elif mode == "adopt" and _is_remap_path_key(stripped):
+				# Dropping the old artifact mapping is mandatory: rewriting only
+				# importer/type/version leaves Godot resolving the source to the
+				# superseded .ctex (or .bptc.ctexarray) because _get_path_and_type
+				# takes the first matching path/path.<feature> key. With no
+				# artifact key the forced reimport regenerates a fresh .dstex path.
+				continue
 			else:
 				out.append(ln)
+		elif section == "deps" and mode == "adopt" and _is_dest_key(s):
+			continue # Superseded artifact list; reimport rewrites it
 		elif section == "params" and mode == "upgrade" and s.begins_with("compression/source="):
 			legacy_source = s.split("=")[1].strip_edges().trim_prefix("\"").trim_suffix("\"")
 			continue # Translated into the v5 triple below
@@ -820,6 +838,21 @@ static func _params_has_key(lines: Array[String], key: String) -> bool:
 		if cur == "params" and t.begins_with(key + "="):
 			return true
 	return false
+
+
+## True for a stripped .import assignment line naming a remap artifact: `path` or
+## `path.<feature>` (for example `path.s3tc="...ctex"`).
+static func _is_remap_path_key(stripped: String) -> bool:
+	var eq := stripped.find("=")
+	var key := stripped.substr(0, eq).strip_edges() if eq >= 0 else stripped
+	return key == "path" or key.begins_with("path.")
+
+
+## True for the [deps] keys that enumerate imported artifacts.
+static func _is_dest_key(stripped: String) -> bool:
+	var eq := stripped.find("=")
+	var key := stripped.substr(0, eq).strip_edges() if eq >= 0 else stripped
+	return key == "files" or key == "dest_files"
 
 
 ## Applies migration to selected entries: rewrites .import files.

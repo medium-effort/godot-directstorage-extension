@@ -106,6 +106,32 @@ func test_async_prewarm_archive_import_and_cancel() -> void:
 	assert_true(ctx.is_prewarm_complete(999999999))
 
 
+func test_prewarm_variant_only_import_remap() -> void:
+	# A VRAM-compressed .import has `path.s3tc` and no plain `path`. The runtime
+	# resolver must still find the .dstex or the texture silently skips prewarm.
+	var ctx := Engine.get_singleton("DSContext")
+	var cache := Engine.get_singleton("DSTextureCache")
+	assert_not_null(ctx)
+	assert_not_null(cache)
+	assert_true(ctx.initialize_ds())
+
+	var payload := PackedByteArray()
+	payload.resize(TEX_W * TEX_H * 4)
+	payload.fill(120)
+	var png := PROBE_DIR + "variant_remap.png"
+	var dstex := PROBE_DIR + "variant_remap.dstex"
+	_write_dstex(dstex, payload)
+	var imp := FileAccess.open(png + ".import", FileAccess.WRITE)
+	assert_not_null(imp)
+	imp.store_string("[remap]\n\nimporter=\"directstorage_texture\"\npath.s3tc=\"" + dstex + "\"\n")
+	imp.close()
+
+	var tag := PreloaderScript.prewarm_async(PackedStringArray([png]))
+	assert_gt(tag, 0)
+	assert_true(await _pump_until(ctx, cache, tag))
+	assert_not_null(cache.get_cached(png, 1))
+
+
 func test_archive_discovery_uses_toc_as_image_texture_flag() -> void:
 	var payload := PackedByteArray()
 	payload.resize(TEX_W * TEX_H * 4)

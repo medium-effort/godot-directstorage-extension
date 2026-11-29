@@ -124,6 +124,42 @@ func test_full_migration_lifecycle() -> void:
 	assert_eq(str(restored_cp.get_value("remap", "uid", "")), TEST_UID)
 
 
+func test_variant_only_remap_rewrite() -> void:
+	# Real Godot VRAM-compressed sidecars carry only `path.s3tc`, never a plain
+	# `path`. Both the destination reader and the rewrite must handle that.
+	var variant := "res://.godot/imported/gut_variant_only.s3tc.ctex"
+	var src := TEST_DIR + "/variant_only.png"
+	var sidecar := (
+		"[remap]\n\n"
+		+ "importer=\"texture\"\n"
+		+ "importer_version=5\n"
+		+ "type=\"CompressedTexture2D\"\n"
+		+ "uid=\"uid://gut_variant_only\"\n"
+		+ "path.s3tc=\"%s\"\n\n" % variant
+		+ "[deps]\n\n"
+		+ "source_file=\"%s\"\n" % src
+		+ "files=[\"%s\"]\n" % variant
+		+ "dest_files=[\"%s\"]\n\n" % variant
+		+ "[params]\n\n"
+		+ "compress/mode=2\n"
+	)
+	_write_bytes(src, PackedByteArray([0, 0, 0, 0]))
+	_write_text(src + ".import", sidecar)
+
+	var cp := CORE._load_import(src + ".import")
+	assert_not_null(cp)
+	assert_true(CORE._dest_list(cp).has(variant))
+
+	var rewritten := CORE.rewrite_import(sidecar.to_utf8_buffer(), "adopt", {}).get_string_from_utf8()
+	assert_false(rewritten.contains("path.s3tc="))
+	assert_false(rewritten.contains("dest_files="))
+	assert_false(rewritten.contains("files=["))
+	assert_true(rewritten.contains("importer=\"directstorage_texture\""))
+	assert_true(rewritten.contains("type=\"Texture2D\""))
+	assert_true(rewritten.contains("importer_version=0"))
+	assert_true(rewritten.contains("uid=\"uid://gut_variant_only\""))
+
+
 func test_importer_contract_parity() -> void:
 	var importer_script := load(IMPORTER_SCRIPT_PATH) as Script
 	assert_not_null(importer_script)
