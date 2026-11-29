@@ -31,6 +31,13 @@ public:
 	// Scans p_path in 4 MiB chunks using a single reusable buffer (no per-chunk
 	// PackedByteArray allocations). Returns {"ok": bool, "found": bool, "size": int}.
 	static Dictionary file_contains_bytes(const String &p_path, const PackedByteArray &p_needle);
+
+	// Scans only [p_offset, p_offset + p_length) of p_path, so an embedded pack
+	// inside an executable can be checked without matching bytes in the template
+	// prefix or the trailer. The range is validated with overflow-safe arithmetic;
+	// an invalid range returns {"ok": false, "found": false, "size": 0}. A valid
+	// range returns "size" = p_length.
+	static Dictionary file_range_contains_bytes(const String &p_path, const PackedByteArray &p_needle, int64_t p_offset, int64_t p_length);
 };
 
 } // namespace godot

@@ -30,7 +30,7 @@ grow_vertical = 2
 
 [node name="IntroLabel" type="Label" parent="Layout" unique_id=595455991]
 layout_mode = 2
-text = "Pick the .pck that shipped next to the game executable. The scan only reads this file: it does not write, repair or mount anything."
+text = "Pick the .pck, or the executable that carries an embedded pack. The scan only reads this file: it does not write, repair or mount anything."
 autowrap_mode = 3
 
 [node name="PathRow" type="HBoxContainer" parent="Layout" unique_id=1295910849]
@@ -47,7 +47,7 @@ autowrap_mode = 3
 [node name="PickButton" type="Button" parent="Layout/PathRow" unique_id=124486653]
 unique_name_in_owner = true
 layout_mode = 2
-text = "Choose .pck..."
+text = "Choose pack or exe..."
 
 [node name="ActionRow" type="HBoxContainer" parent="Layout" unique_id=2092606681]
 layout_mode = 2
@@ -98,4 +98,4 @@ title = "Open a File"
 size = Vector2i(900, 600)
 file_mode = 0
 access = 2
-filters = PackedStringArray("*.pck ; Godot pack")
+filters = PackedStringArray("*.pck ; Godot pack", "*.exe ; Executable with embedded pack", "* ; All files")

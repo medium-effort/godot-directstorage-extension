@@ -101,3 +101,67 @@ GDEX_TEST_T(pack_scanner, file_contains_bytes_handles_missing_clean_and_chunk_bo
 	GDEX_EXPECT_TRUE(static_cast<bool>(boundary_res.get("found", false)));
 	GDEX_EXPECT_EQ(static_cast<int64_t>(boundary_res.get("size", int64_t(-1))), buf.size());
 }
+
+GDEX_TEST_T(pack_scanner, file_range_contains_bytes_restricts_scan_to_slice, TAG_UNIT) {
+	const uint8_t needle_raw[16] = {
+		0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x07, 0x18,
+		0x29, 0x3A, 0x4B, 0x5C, 0x6D, 0x7E, 0x8F, 0x90,
+	};
+	const godot::PackedByteArray needle = make_bytes(needle_raw, 16);
+
+	const godot::String path = "user://gdextest_pack_scanner_range.bin";
+	ctx.add_teardown([path]() {
+		godot::DirAccess::remove_absolute(path);
+	});
+
+	// Layout: [prefix with needle][slice][suffix with needle]. The slice
+	// needle straddles the first 4 MiB chunk boundary relative to the slice
+	// start, which is where a naive whole-file scan would also find it.
+	constexpr int64_t kChunk = 4 * 1024 * 1024;
+	constexpr int64_t kSliceLength = kChunk + 64;
+	constexpr int64_t kSliceStart = 16;
+	constexpr int64_t kTotal = kSliceStart + kSliceLength + 16;
+	godot::PackedByteArray buf;
+	buf.resize(kTotal);
+	std::memset(buf.ptrw(), 0x55, static_cast<size_t>(buf.size()));
+	std::memcpy(buf.ptrw(), needle_raw, sizeof(needle_raw));
+	std::memcpy(buf.ptrw() + (kSliceStart + kChunk - 8), needle_raw, sizeof(needle_raw));
+	std::memcpy(buf.ptrw() + (kTotal - 16), needle_raw, sizeof(needle_raw));
+
+	{
+		godot::Ref<godot::FileAccess> f = godot::FileAccess::open(path, godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(f.is_valid());
+		f->store_buffer(buf);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(f->get_error()), static_cast<int64_t>(godot::OK));
+	}
+
+	const godot::Dictionary inside = godot::DSPackScanner::file_range_contains_bytes(path, needle, kSliceStart, kSliceLength);
+	GDEX_EXPECT_TRUE(static_cast<bool>(inside.get("ok", false)));
+	GDEX_EXPECT_TRUE(static_cast<bool>(inside.get("found", false)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(inside.get("size", int64_t(-1))), kSliceLength);
+
+	// Excludes the prefix needle, the slice-boundary needle and the suffix needle.
+	const godot::Dictionary outside = godot::DSPackScanner::file_range_contains_bytes(path, needle, kSliceStart, kChunk - 32);
+	GDEX_EXPECT_TRUE(static_cast<bool>(outside.get("ok", false)));
+	GDEX_EXPECT_FALSE(static_cast<bool>(outside.get("found", true)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(outside.get("size", int64_t(-1))), kChunk - 32);
+
+	const godot::Dictionary prefix = godot::DSPackScanner::file_range_contains_bytes(path, needle, 0, 16);
+	GDEX_EXPECT_TRUE(static_cast<bool>(prefix.get("ok", false)));
+	GDEX_EXPECT_TRUE(static_cast<bool>(prefix.get("found", false)));
+
+	const godot::Dictionary suffix = godot::DSPackScanner::file_range_contains_bytes(path, needle, kTotal - 16, 16);
+	GDEX_EXPECT_TRUE(static_cast<bool>(suffix.get("ok", false)));
+	GDEX_EXPECT_TRUE(static_cast<bool>(suffix.get("found", false)));
+
+	const godot::Dictionary negative_offset = godot::DSPackScanner::file_range_contains_bytes(path, needle, -1, 10);
+	GDEX_EXPECT_FALSE(static_cast<bool>(negative_offset.get("ok", true)));
+	const godot::Dictionary negative_length = godot::DSPackScanner::file_range_contains_bytes(path, needle, 0, -1);
+	GDEX_EXPECT_FALSE(static_cast<bool>(negative_length.get("ok", true)));
+	const godot::Dictionary past_eof = godot::DSPackScanner::file_range_contains_bytes(path, needle, kTotal - 5, 10);
+	GDEX_EXPECT_FALSE(static_cast<bool>(past_eof.get("ok", true)));
+	const godot::Dictionary overflow = godot::DSPackScanner::file_range_contains_bytes(path, needle, kSliceStart, INT64_MAX);
+	GDEX_EXPECT_FALSE(static_cast<bool>(overflow.get("ok", true)));
+	const godot::Dictionary missing = godot::DSPackScanner::file_range_contains_bytes("user://gdextest_nonexistent_range.bin", needle, 0, 16);
+	GDEX_EXPECT_FALSE(static_cast<bool>(missing.get("ok", true)));
+}

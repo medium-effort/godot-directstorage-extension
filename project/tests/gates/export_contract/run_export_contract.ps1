@@ -398,6 +398,7 @@ function Write-Preset {
         [string]$EncryptExclude = '',
         [bool]$EncryptPck = $true,
         [bool]$EncryptDirectory = $false,
+        [bool]$EmbedPck = $false,
         [bool]$Bundle = $true,
         [bool]$Pairing = $true,
         [string]$Customized = '{}',
@@ -430,7 +431,7 @@ function Write-Preset {
     $lines.Add('[preset.0.options]')
     $lines.Add('custom_template/debug=""')
     $lines.Add('custom_template/release="' + $Template + '"')
-    $lines.Add('binary_format/embed_pck=false')
+    $lines.Add('binary_format/embed_pck=' + $EmbedPck.ToString().ToLowerInvariant())
     $lines.Add('binary_format/architecture="x86_64"')
     $lines.Add('application/modify_resources=false')
     $lines.Add('dsgd_extension/bundle_textures_dspkg=' + $Bundle.ToString().ToLowerInvariant())
@@ -454,11 +455,12 @@ function Write-CredentialFile {
 
 # ---------------------------------------------------------------- export
 
-# One copy of the keyed template for the whole run. Write-Preset pins
-# binary_format/embed_pck=false, so every exported game.exe is a byte-identical copy of
+# One copy of the keyed template for the whole run. Write-Preset defaults
+# binary_format/embed_pck=false, so ordinary exports are byte-identical copies of
 # the template and each case's executable can be a hardlink instead of a private 51.6 MB
-# copy. The shared file is copied from the template, never from an export, and cases are
-# never hardlinked straight to the template, so no case can modify the user's template.
+# copy. Embedded-PCK cases write a larger executable and skip dedupe via the size guard
+# in Export-Release. The shared file is copied from the template, never from an export,
+# and cases are never hardlinked straight to the template, so no case can modify it.
 function Get-SharedReleaseExe {
     param([string]$TemplatePath)
     if (-not (Test-Path -LiteralPath $script:SharedDir)) { New-Item -ItemType Directory -Path $script:SharedDir -Force | Out-Null }
@@ -897,6 +899,124 @@ Invoke-Case 'unprotected_success' {
         }
         $scan = Invoke-Scan -PackPath (Join-Path $stage 'game.pck')
         Add-Check 'unprotected_success.scan_ok' ($scan.Ok -and -not $scan.TimedOut) ('verdict=' + $scan.Verdict)
+    }
+}
+
+# ---------------------------------------------------------------- embedded PCK (merged exe)
+
+Invoke-Case 'embedded_pck_plaintext' {
+    if (-not $ProtectedAvailable) {
+        Add-NotCovered 'embedded_pck_plaintext' $TemplateReason
+    } else {
+        $proj = New-ProjectCopy 'embedded_pck_plaintext'
+        Write-Preset -ProjectDir $proj -Name 'contract_embedded_plain' -Runnable $true -Template $TemplatePath -EmbedPck $true -EncryptPck $false -Bundle $true -Pairing $true
+        Write-CredentialFile -ProjectDir $proj -KeyHex ''
+        $out = Join-Path $proj 'release'
+        $run = Export-Release -ProjectDir $proj -Preset 'contract_embedded_plain' -OutputDir $out
+        $log = Get-ExportText $run
+        Save-Log -Name 'embedded_pck_plaintext' -Text $log
+        Add-Check 'embedded_pck_plaintext.export_exit' (($run.ExitCode -eq 0) -and -not $run.TimedOut) ('exit=' + $run.ExitCode)
+        Add-Check 'embedded_pck_plaintext.deployed' ($log -match 'Successfully deployed standalone textures archive') 'archive must be deployed'
+        Add-Check 'embedded_pck_plaintext.executable_present' (Test-Path -LiteralPath (Join-Path $out 'game.exe')) 'merged game.exe must exist'
+        Add-Check 'embedded_pck_plaintext.no_sibling_pck' (@(Get-ChildItem -LiteralPath $out -Filter '*.pck' -File -ErrorAction SilentlyContinue).Count -eq 0) 'no separate .pck beside the merged exe'
+        $archives = @(Get-ArchiveList $out)
+        Add-Check 'embedded_pck_plaintext.archive_beside_exe' (($archives.Count -eq 1) -and ($archives[0].Name -eq 'textures.dspkg')) ('archives=' + $archives.Count)
+
+        $stage = Copy-ReleaseStage -SourceDir $out -Name 'embedded_pck_plaintext'
+        Assert-BootOk -Case 'embedded_pck_plaintext' -StageDir $stage -Mode 'unprotected' -MinEntries 3
+        $boot = $script:LastBoot
+        if ($null -ne $boot) {
+            Add-Check 'embedded_pck_plaintext.key_id_none' ($boot.OkKeyId -eq 'none') ('key_id=' + $boot.OkKeyId)
+            Add-Check 'embedded_pck_plaintext.payload_absent_from_pck' ($boot.ProbePayloadUsed -eq 'false') ('payload_used=' + $boot.ProbePayloadUsed)
+        }
+        $scan = Invoke-Scan -PackPath (Join-Path $stage 'game.exe')
+        Add-Check 'embedded_pck_plaintext.scan_ok' ($scan.Ok -and -not $scan.TimedOut) ('verdict=' + $scan.Verdict)
+    }
+}
+
+Invoke-Case 'embedded_pck_protected' {
+    if (-not $ProtectedAvailable) {
+        Add-NotCovered 'embedded_pck_protected' $TemplateReason
+    } else {
+        $proj = New-ProjectCopy 'embedded_pck_protected'
+        Write-Preset -ProjectDir $proj -Name 'contract_embedded_protected' -Runnable $true -Template $TemplatePath -EmbedPck $true -EncryptInclude '.dspkg/*' -EncryptPck $true -EncryptDirectory $false -Bundle $true -Pairing $true
+        Write-CredentialFile -ProjectDir $proj -KeyHex $TemplateKey
+        $out = Join-Path $proj 'release'
+        $run = Export-Release -ProjectDir $proj -Preset 'contract_embedded_protected' -OutputDir $out
+        $log = Get-ExportText $run
+        Save-Log -Name 'embedded_pck_protected' -Text $log
+        Add-Check 'embedded_pck_protected.export_exit' (($run.ExitCode -eq 0) -and -not $run.TimedOut) ('exit=' + $run.ExitCode)
+        Add-Check 'embedded_pck_protected.deployed' ($log -match 'Successfully deployed standalone textures archive') 'archive must be deployed'
+        Add-Check 'embedded_pck_protected.executable_present' (Test-Path -LiteralPath (Join-Path $out 'game.exe')) 'merged game.exe must exist'
+        Add-Check 'embedded_pck_protected.no_sibling_pck' (@(Get-ChildItem -LiteralPath $out -Filter '*.pck' -File -ErrorAction SilentlyContinue).Count -eq 0) 'no separate .pck beside the merged exe'
+        Add-Check 'embedded_pck_protected.archive_beside_exe' (@(Get-ArchiveList $out).Count -eq 1) 'archive must ship beside the merged exe'
+
+        $stage = Copy-ReleaseStage -SourceDir $out -Name 'embedded_pck_protected'
+        Assert-BootOk -Case 'embedded_pck_protected' -StageDir $stage -Mode 'protected' -MinEntries 3 -UserArgs '--dspkg-validate=protected'
+        $boot = $script:LastBoot
+        if ($null -ne $boot) {
+            Add-Check 'embedded_pck_protected.key_id_16_hex' ($boot.OkKeyId -match '^[0-9a-f]{16}$') ('key_id=' + $boot.OkKeyId)
+            Add-Check 'embedded_pck_protected.key_entry_48_bytes' ($boot.ProbeKeySize -eq 48) ('toc_key=' + $boot.ProbeKeySize)
+        }
+        $scan = Invoke-Scan -PackPath (Join-Path $stage 'game.exe')
+        Add-Check 'embedded_pck_protected.scan_ok' ($scan.Ok -and -not $scan.TimedOut) ('verdict=' + $scan.Verdict)
+        $verify = $verifyRegex.Match($log)
+        $verifyLine = (($log -split "`n" | Where-Object { $_ -match 'PACK_VERIFY' }) -join ' | ')
+        Add-Check 'embedded_pck_protected.pack_verify_ok' ($verify.Success -and ($verify.Groups[1].Value -eq 'ok') -and ($verify.Groups[2].Value -eq 'none')) ('line=' + $verifyLine)
+        Add-Check 'embedded_pck_protected.pack_verify_entries_match_scan' ($verify.Success -and $scan.Ok -and ([int]$verify.Groups[4].Value -eq $scan.Entries)) ('export_entries=' + $(if ($verify.Success) { $verify.Groups[4].Value } else { 'n/a' }) + ' gate_entries=' + $scan.Entries)
+        Add-Check 'embedded_pck_protected.pack_verify_names_executable' ($verify.Success -and ($verify.Groups[7].Value.Trim() -match 'game\.(exe|tmp)$')) ('file=' + $(if ($verify.Success) { $verify.Groups[7].Value.Trim() } else { 'n/a' }))
+        Add-Check 'embedded_pck_protected.no_unverified_warning' (-not ($log -match 'PACK_VERIFY status=unverified')) 'a healthy embedded export must not be reported unverified'
+    }
+}
+
+Invoke-Case 'embedded_pck_protected_encrypt_dir_on' {
+    if (-not $ProtectedAvailable) {
+        Add-NotCovered 'embedded_pck_protected_encrypt_dir_on' $TemplateReason
+    } else {
+        $proj = New-ProjectCopy 'embedded_pck_protected_encrypt_dir_on'
+        Write-Preset -ProjectDir $proj -Name 'contract_embedded_edir' -Runnable $true -Template $TemplatePath -EmbedPck $true -EncryptInclude '.dspkg/*' -EncryptPck $true -EncryptDirectory $true -Bundle $true -Pairing $true
+        Write-CredentialFile -ProjectDir $proj -KeyHex $TemplateKey
+        $out = Join-Path $proj 'release'
+        $run = Export-Release -ProjectDir $proj -Preset 'contract_embedded_edir' -OutputDir $out
+        $log = Get-ExportText $run
+        Save-Log -Name 'embedded_pck_protected_encrypt_dir_on' -Text $log
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.export_exit' (($run.ExitCode -eq 0) -and -not $run.TimedOut) ('exit=' + $run.ExitCode)
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.deployed' ($log -match 'Successfully deployed standalone textures archive') 'archive must be deployed'
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.executable_present' (Test-Path -LiteralPath (Join-Path $out 'game.exe')) 'merged game.exe must exist'
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.no_sibling_pck' (@(Get-ChildItem -LiteralPath $out -Filter '*.pck' -File -ErrorAction SilentlyContinue).Count -eq 0) 'no separate .pck beside the merged exe'
+
+        $stage = Copy-ReleaseStage -SourceDir $out -Name 'embedded_pck_protected_encrypt_dir_on'
+        Assert-BootOk -Case 'embedded_pck_protected_encrypt_dir_on' -StageDir $stage -Mode 'protected' -MinEntries 3 -UserArgs '--dspkg-validate=protected'
+        $boot = $script:LastBoot
+        if ($null -ne $boot) {
+            Add-Check 'embedded_pck_protected_encrypt_dir_on.key_id_16_hex' ($boot.OkKeyId -match '^[0-9a-f]{16}$') ('key_id=' + $boot.OkKeyId)
+        }
+        $scan = Invoke-Scan -PackPath (Join-Path $stage 'game.exe')
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.scan_ok' ($scan.Ok -and -not $scan.TimedOut) ('verdict=' + $scan.Verdict)
+        $verify = $verifyRegex.Match($log)
+        $verifyLine = (($log -split "`n" | Where-Object { $_ -match 'PACK_VERIFY' }) -join ' | ')
+        Add-Check 'embedded_pck_protected_encrypt_dir_on.dir_encrypted' ($verify.Success -and ($verify.Groups[1].Value -eq 'ok') -and ($verify.Groups[3].Value -eq 'true')) ('line=' + $verifyLine)
+    }
+}
+
+Invoke-Case 'embedded_pck_missing_archive_fail_closed' {
+    if (-not $ProtectedAvailable) {
+        Add-NotCovered 'embedded_pck_missing_archive_fail_closed' $TemplateReason
+    } else {
+        $proj = New-ProjectCopy 'embedded_pck_missing_archive_fail_closed'
+        Write-Preset -ProjectDir $proj -Name 'contract_embedded_missing' -Runnable $true -Template $TemplatePath -EmbedPck $true -EncryptInclude '.dspkg/*' -EncryptPck $true -Bundle $true -Pairing $true
+        Write-CredentialFile -ProjectDir $proj -KeyHex $TemplateKey
+        $out = Join-Path $proj 'release'
+        $run = Export-Release -ProjectDir $proj -Preset 'contract_embedded_missing' -OutputDir $out
+        $log = Get-ExportText $run
+        Save-Log -Name 'embedded_pck_missing_archive_fail_closed' -Text $log
+        Add-Check 'embedded_pck_missing_archive_fail_closed.export_exit' (($run.ExitCode -eq 0) -and -not $run.TimedOut) ('exit=' + $run.ExitCode)
+        Add-Check 'embedded_pck_missing_archive_fail_closed.archive_beside_exe' (@(Get-ArchiveList $out).Count -eq 1) 'archive must be deployed before it is removed'
+        $stage = Copy-ReleaseStage -SourceDir $out -Name 'embedded_pck_missing_archive_fail_closed'
+        $stageArchive = Join-Path $stage 'textures.dspkg'
+        if (Test-Path -LiteralPath $stageArchive) { Remove-Item -LiteralPath $stageArchive -Force }
+        Add-Check 'embedded_pck_missing_archive_fail_closed.archive_removed' (-not (Test-Path -LiteralPath $stageArchive)) 'staged archive removed to simulate a missing dependency'
+        Assert-BootFail -Case 'embedded_pck_missing_archive_fail_closed' -StageDir $stage -Reason 'missing_archive' -Timeout 30
     }
 }
 

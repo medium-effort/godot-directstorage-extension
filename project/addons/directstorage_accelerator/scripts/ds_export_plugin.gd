@@ -1234,6 +1234,11 @@ func _resolve_pack_path() -> String:
 	var extension := _target_export_path.get_extension().to_lower()
 	if extension == "zip":
 		return ""
+	# The embedded pack is inside the executable. At _export_end the engine may
+	# still be using a temporary executable name (for example game.tmp); that is
+	# the file the scan core must read at this point, not a sibling .pck.
+	if _preset_embeds_pck():
+		return _target_export_path
 	if extension == "pck":
 		return _target_export_path
 	return _target_export_path.get_basename() + ".pck"
@@ -1266,8 +1271,17 @@ func _verify_pack_protection() -> bool:
 	var pack_path: String = _resolve_pack_path()
 	var result: Dictionary
 	if _preset_embeds_pck():
-		pack_path = _target_export_path
-		result = verify.call("unverified", "embedded_pck")
+		# A .tmp executable is the live artifact while _export_end runs. If the
+		# engine already renamed it, fall back to the final .exe. Only platforms
+		# where neither can be resolved stay unverified.
+		if not pack_path.is_empty() and not FileAccess.file_exists(pack_path):
+			var final_path := pack_path.get_basename() + ".exe"
+			if FileAccess.file_exists(final_path):
+				pack_path = final_path
+		if pack_path.is_empty() or not FileAccess.file_exists(pack_path):
+			result = verify.call("unverified", "embedded_pck")
+		else:
+			result = verify.call("verify_pack", pack_path)
 	elif pack_path.is_empty():
 		pack_path = _target_export_path
 		result = verify.call("skipped", "zip_export")
