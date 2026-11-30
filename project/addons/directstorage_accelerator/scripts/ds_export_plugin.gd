@@ -234,7 +234,10 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 				"hint_string": "Keep Source,Recompress to GDeflate,Recompress to Zstd,Uncompressed",
 				"usage": PROPERTY_USAGE_DEFAULT
 			},
-			"default_value": 0,
+			# DirectStorage 1.3 has no Zstd GPU path, so Windows keeps the source
+			# codec. Other platforms use Zstd by default: the software fallback
+			# and the CPU loader both decode it, and repack is fast enough.
+			"default_value": 2 if not _is_windows_platform(platform) else 0,
 		},
 		{
 			"option": {
