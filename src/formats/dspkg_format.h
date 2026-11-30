@@ -254,6 +254,9 @@ private:
 	// enable only when those generated files can be regenerated.
 	bool consume_sources_enabled = false;
 	bool repack_uncompressed = false;
+	// -1 keeps the source codec; 0 repacks to NONE; 2 repacks to Zstd.
+	int repack_target = -1;
+	int repack_level = 3;
 	std::vector<DSPkgStagedEntry> staging_entries;
 	bool is_building = false;
 	bool m_encryption_enabled = false;
@@ -314,6 +317,8 @@ public:
 	bool is_consume_sources_enabled() const;
 	void set_repack_uncompressed(bool p_enabled);
 	bool is_repack_uncompressed() const;
+	Error set_repack_compression_format(int p_format, int p_level = 3);
+	int get_repack_compression_format() const;
 	Error add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata = Dictionary());
 	Error set_encryption_key(const String &p_key_hex);
 	Error set_encryption_key_bytes(const PackedByteArray &p_key_bytes);

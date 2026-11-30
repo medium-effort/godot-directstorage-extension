@@ -151,5 +151,15 @@
 			<param index="0" name="enabled" type="bool" />
 			<description>Enables or disables export-time decompression of GDeflate-compressed [code].dstex[/code] payloads into uncompressed v5 [code]NONE[/code] entries during [method finalize]. Must be called while building an archive.</description>
 		</method>
+		<method name="set_repack_compression_format">
+			<return type="int" />
+			<param index="0" name="format" type="int" />
+			<param index="1" name="level" type="int" default="3" />
+			<description>Sets the export-time repack codec: 0 = NONE, 1 = keep the GDeflate source, 2 = Zstd. Zstd entries are emitted as v5 with the Zstd capability bit; an entry whose frames do not shrink falls back to NONE. Chunked sources are not supported by Zstd repack yet. Requires an editor/debug build for encoding. Returns [constant ERR_UNCONFIGURED] when not building, [constant ERR_INVALID_PARAMETER] for an unsupported format, and [constant ERR_UNAVAILABLE] when no Zstd encoder is compiled in.</description>
+		</method>
+		<method name="get_repack_compression_format" qualifiers="const">
+			<return type="int" />
+			<description>Returns the configured repack codec, or 1 when the source codec is kept.</description>
+		</method>
 	</methods>
 </class>

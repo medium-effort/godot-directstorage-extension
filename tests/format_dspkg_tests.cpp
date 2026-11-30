@@ -3145,3 +3145,54 @@ GDEX_TEST_T(dspkg, consume_sources_enabled_deletes_shared_source, TAG_INTEGRATIO
 	}
 }
 
+
+// An explicitly uncompressed import must stay NONE even when the archive is
+// built with a Zstd repack target. Export recompression must not override the
+// importer's choice.
+GDEX_TEST_T(dspkg, zstd_repack_keeps_explicit_none_source, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	const char *dstex_path = "user://gdextest_zstd_keeps_none.dstex";
+	const char *pkg_path = "user://gdextest_zstd_keeps_none.dspkg";
+	const char *entry_path = "res://gdextest_zstd_keeps_none.png";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	godot::PackedByteArray raw;
+	raw.resize(256 * 256 * 4);
+	for (int64_t i = 0; i < raw.size(); ++i) {
+		raw[i] = static_cast<uint8_t>((i * 29 + 7) % 251);
+	}
+	godot::Ref<godot::DSTex> tex_writer;
+	tex_writer.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+						   godot::String(dstex_path), raw, 256, 256, godot::Image::FORMAT_RGBA8, 1, 0)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary src_hdr = tex_writer->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_EQ((int)src_hdr["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x55667788ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+						   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String(entry_path), godot::String(dstex_path), src_hdr)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x55667788ULL)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary info = reader->get_entry_info(godot::String(entry_path));
+	GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
+#endif
+}
