@@ -268,9 +268,17 @@ The exporter supports **Windows, Linux, and macOS** desktop presets, adding **ei
 
   Aligns texture payloads to 1 MiB chunks for SteamPipe differential patching efficiency.
 
-- **`dsgd_extension/store_uncompressed_textures`** (`bool`, default: `false` on Windows / `true` on Linux, macOS)
+- **`dsgd_extension/export_texture_compression`** (`int` enum, default: `0`)
 
-  Repacks GDeflate `.dstex` payloads uncompressed (`NONE`) into `textures.dspkg` (v5) or into the PCK when bundling is disabled, avoiding CPU GDeflate decompression overhead on non-DirectStorage platforms.
+  Per-export texture codec. Values: `0` Keep Source, `1` Recompress to GDeflate, `2` Recompress to Zstd, `3` Uncompressed. Keep Source leaves whatever the importer wrote untouched. The compressed targets repack eligible payloads into `textures.dspkg` (v5) or into the PCK when bundling is disabled; an explicitly uncompressed import is never recompressed. Zstd decoding is supported by the software fallback and the CPU resource loader; Windows DirectStorage 1.3 rejects Zstd, so Windows exports should keep source or recompress to GDeflate until a 1.4 runtime path exists.
+
+- **`dsgd_extension/texture_recompress_level`** (`int`, default: `3`, range `1..19`)
+
+  Export-time encoding level for whichever recompress target is selected. GDeflate only supports levels up to 12; values above 12 are clamped to 12 with a warning.
+
+- **`dsgd_extension/store_uncompressed_textures`** (legacy `bool`, hidden in the UI)
+
+  Kept only so old presets still migrate. `true` maps to `Uncompressed`, `false` maps to `Keep Source`. New presets should use `export_texture_compression`.
 
 - **`dsgd_extension/include_dsgd_license_file`** (`bool`, default: `true`)
 

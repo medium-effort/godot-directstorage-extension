@@ -54,6 +54,8 @@ const OPTION_VERIFY_PACK: StringName = &"dsgd_extension/verify_pack_on_export"
 const OPTION_ENFORCE_ARCHIVE_PAIRING: StringName = &"dsgd_extension/enforce_archive_pairing"
 const OPTION_STEAMPIPE_1MB_ALIGNMENT: StringName = &"dsgd_extension/steampipe_1mb_alignment"
 const OPTION_STORE_UNCOMPRESSED_TEXTURES: StringName = &"dsgd_extension/store_uncompressed_textures"
+const OPTION_EXPORT_TEXTURE_COMPRESSION: StringName = &"dsgd_extension/export_texture_compression"
+const OPTION_TEXTURE_RECOMPRESS_LEVEL: StringName = &"dsgd_extension/texture_recompress_level"
 const OPTION_INCLUDE_DSGD_LICENSE_FILE: StringName = &"dsgd_extension/include_dsgd_license_file"
 const OPTION_INCLUDE_DIRECTSTORAGE_LICENSE_FILE: StringName = &"dsgd_extension/include_directstorage_license_file"
 const OPTION_MERGE_LICENSE_FILES: StringName = &"dsgd_extension/merge_license_files"
@@ -142,6 +144,8 @@ var _pack_failure_detail: String = ""
 var _enforce_pairing_enabled: bool = true
 var _steampipe_1mb_alignment_enabled: bool = false
 var _store_uncompressed_textures: bool = false
+var _export_texture_compression: int = 0
+var _texture_recompress_level: int = 3
 var _include_dsgd_license_file: bool = true
 var _include_directstorage_license_file: bool = true
 var _merge_license_files: bool = true
@@ -218,9 +222,29 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 				"type": TYPE_BOOL,
 				"hint": PROPERTY_HINT_NONE,
 				"hint_string": "",
+				"usage": PROPERTY_USAGE_NONE
+			},
+			"default_value": false,
+		},
+		{
+			"option": {
+				"name": OPTION_EXPORT_TEXTURE_COMPRESSION,
+				"type": TYPE_INT,
+				"hint": PROPERTY_HINT_ENUM,
+				"hint_string": "Keep Source,Recompress to GDeflate,Recompress to Zstd,Uncompressed",
 				"usage": PROPERTY_USAGE_DEFAULT
 			},
-			"default_value": not _is_windows_platform(platform),
+			"default_value": 0,
+		},
+		{
+			"option": {
+				"name": OPTION_TEXTURE_RECOMPRESS_LEVEL,
+				"type": TYPE_INT,
+				"hint": PROPERTY_HINT_RANGE,
+				"hint_string": "1,19,1",
+				"usage": PROPERTY_USAGE_DEFAULT
+			},
+			"default_value": 3,
 		},
 		{
 			"option": {
@@ -315,10 +339,19 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 	_verify_pack_enabled = _option_bool(OPTION_VERIFY_PACK, true)
 	_enforce_pairing_enabled = bool(get_option(OPTION_ENFORCE_ARCHIVE_PAIRING))
 	_steampipe_1mb_alignment_enabled = bool(get_option(OPTION_STEAMPIPE_1MB_ALIGNMENT))
-	_store_uncompressed_textures = _option_bool(
-		OPTION_STORE_UNCOMPRESSED_TEXTURES,
-		not _is_windows_export
-	)
+	# Presets created before the enum option existed are migrated from the old
+	# boolean: true means Uncompressed, false means Keep Source.
+	var compression_value: Variant = get_option(OPTION_EXPORT_TEXTURE_COMPRESSION)
+	if compression_value == null:
+		_store_uncompressed_textures = _option_bool(
+			OPTION_STORE_UNCOMPRESSED_TEXTURES,
+			not _is_windows_export
+		)
+		_export_texture_compression = 3 if _store_uncompressed_textures else 0
+	else:
+		_export_texture_compression = clampi(int(compression_value), 0, 3)
+		_store_uncompressed_textures = _export_texture_compression == 3
+	_texture_recompress_level = _option_int(OPTION_TEXTURE_RECOMPRESS_LEVEL, 3)
 	# A preset created before an option existed has no key and returns nil;
 	# treat that as the default instead of silently disabling an output.
 	_include_dsgd_license_file = _option_bool(OPTION_INCLUDE_DSGD_LICENSE_FILE, true)
@@ -404,12 +437,29 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 		return
 
 	_apply_steampipe_alignment()
-	if _dspkg.has_method("set_repack_uncompressed"):
-		_dspkg.set_repack_uncompressed(_store_uncompressed_textures)
-		if _store_uncompressed_textures:
-			print(LOG_PREFIX + "Export-time uncompressed texture repack is ENABLED.")
-	elif _store_uncompressed_textures:
-		push_warning(LOG_PREFIX + "Active DSPkg binary does not support 'set_repack_uncompressed'; archive will keep source compression.")
+	# 0 = Keep Source, 1 = Recompress to GDeflate, 2 = Recompress to Zstd,
+	# 3 = Uncompressed. The DSPkg codec codes are NONE=0, GDEFLATE=1, ZSTD=2.
+	if _export_texture_compression > 0:
+		var target_format: int = 0
+		match _export_texture_compression:
+			1:
+				target_format = 1
+			2:
+				target_format = 2
+			3:
+				target_format = 0
+		var target_level: int = _compression_level_for(target_format)
+		var applied: bool = false
+		if _dspkg.has_method("set_repack_compression_format"):
+			var repack_err: int = int(_dspkg.call("set_repack_compression_format", target_format, target_level))
+			applied = repack_err == OK
+			if not applied:
+				push_warning(LOG_PREFIX + "DSPkg rejected the requested texture codec (" + error_string(repack_err) + "); archive will keep source compression.")
+		elif target_format == 0 and _dspkg.has_method("set_repack_uncompressed"):
+			_dspkg.set_repack_uncompressed(true)
+			applied = true
+		if applied:
+			print(LOG_PREFIX + "Export-time texture repack target: ", _export_texture_compression)
 	if _dspkg.has_method("set_payload_dedup_enabled"):
 		_dspkg.set_payload_dedup_enabled(true)
 
@@ -616,10 +666,28 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 
 	var action: String = _policy.resolve_file_action(_outcome, _archive_failed, _dspkg != null)
 	if action == _policy.ACTION_PACK:
-		if _store_uncompressed_textures and ClassDB.class_exists("DSTex"):
+		if _export_texture_compression > 0 and ClassDB.class_exists("DSTex"):
+			var target_format: int = 0
+			match _export_texture_compression:
+				1:
+					target_format = 1
+				2:
+					target_format = 2
+				3:
+					target_format = 0
+			var target_level: int = _compression_level_for(target_format)
 			var tex_repacker := ClassDB.instantiate("DSTex")
-			if tex_repacker != null and tex_repacker.has_method("repack_uncompressed_to_buffer"):
-				var repacked: PackedByteArray = tex_repacker.call("repack_uncompressed_to_buffer", dstex_path)
+			if tex_repacker != null:
+				var source_format: int = int(tex_repacker.read_header(dstex_path).get("compression_format", 1))
+				# An explicitly uncompressed import stays uncompressed, matching
+				# the archive path's behavior.
+				if target_format != 0 and source_format == 0:
+					return
+				var repacked: PackedByteArray = PackedByteArray()
+				if tex_repacker.has_method("repack_with_compression_to_buffer"):
+					repacked = tex_repacker.call("repack_with_compression_to_buffer", dstex_path, target_format, target_level)
+				elif target_format == 0 and tex_repacker.has_method("repack_uncompressed_to_buffer"):
+					repacked = tex_repacker.call("repack_uncompressed_to_buffer", dstex_path)
 				if not repacked.is_empty():
 					# The engine writes `<path>.import` after the plugin
 					# callbacks, so skip() drops it, and remap=false drops the
@@ -627,9 +695,9 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 					# payload with nothing pointing at it. Keep the mapping.
 					add_file(dstex_path, repacked, dstex_path != path)
 					skip()
-					print(LOG_PREFIX + "Repacked uncompressed .dstex into PCK: ", dstex_path)
+					print(LOG_PREFIX + "Repacked .dstex into PCK (format ", target_format, "): ", dstex_path)
 					return
-				push_warning(LOG_PREFIX + "Failed to repack '" + dstex_path + "' uncompressed; keeping original .dstex in PCK.")
+				push_warning(LOG_PREFIX + "Failed to repack '" + dstex_path + "' into the PCK; keeping original .dstex.")
 		# Intended CPU fallback: let Godot export .dstex directly into the PCK.
 		return
 	if action == _policy.ACTION_SKIP:
@@ -1008,6 +1076,23 @@ func _option_bool(option: StringName, default_value: bool) -> bool:
 	if value == null:
 		return default_value
 	return bool(value)
+
+
+func _option_int(option: StringName, default_value: int) -> int:
+	var value: Variant = get_option(option)
+	if value == null:
+		return default_value
+	return int(value)
+
+
+## One shared level setting serves both recompress targets. GDeflate tops out
+## at 12, so clamp and warn instead of silently changing the preset value.
+func _compression_level_for(p_format: int) -> int:
+	var level: int = clampi(_texture_recompress_level, 1, 19)
+	if p_format == 1 and level > 12:
+		push_warning(LOG_PREFIX + "Texture compression level ", level, " exceeds GDeflate's maximum of 12; using 12.")
+		return 12
+	return level
 
 
 ## Wipes the per-export key buffer. Safe to call more than once: the native key
