@@ -794,7 +794,10 @@ zstd_sources = (
 # fails with undefined HUF_decompress4X1/4X2_usingDTable_internal_fast_asm_loop
 # (Linux ld and macOS ld64 both hit this; MSVC sets ZSTD_ASM_SUPPORTED=0 and
 # must keep the GAS file out). Mirrors Godot's own core/SCsub zstd handling.
-if env["arch"] == "x86_64" and "msvc" not in env["TOOLS"]:
+# godot-cpp defaults macOS to arch="universal" (godotcpp.py), which builds
+# x86_64 and arm64 slices; the .S preprocesses to an empty object for arm64.
+_zstd_asm_archs = ("x86_64", "universal")
+if env["arch"] in _zstd_asm_archs and "msvc" not in env["TOOLS"]:
     zstd_sources += ["thirdparty/zstd/decompress/huf_decompress_amd64.S"]
 if env["target"] != "template_release":
     env.Append(CPPDEFINES=["DSGD_ENABLE_ZSTD_COMPRESSOR"])
@@ -1087,8 +1090,9 @@ if env["tests"]:
         # into the test library too. Both discovery paths (gdextest_SOURCES from
         # the CLI and .gdextest.toml's own glob) only pick up *.c, so without
         # this the test DLL has the same undefined asm symbols as the extension
-        # on Linux/macOS. Gated off for MSVC (no GAS assembler) and ARM64.
-        if (_gdex_env.get("arch", "") == "x86_64"
+        # on Linux/macOS. Gated off for MSVC (no GAS assembler) and ARM64;
+        # macOS "universal" includes the x86_64 slice that needs these symbols.
+        if (_gdex_env.get("arch", "") in _zstd_asm_archs
                 and "msvc" not in _gdex_env.get("TOOLS", [])):
             _zstd_asm = "thirdparty/zstd/decompress/huf_decompress_amd64.S"
             if not any(
