@@ -491,103 +491,30 @@ jobs:
             --log scons-build.log \
             ${{ steps.build.outcome == 'failure' && '--build-failed' || '' }}
 
-  d3d12-warp-smoke:
-    name: D3D12 WARP smoke (windows-11-arm)
-    # The hosted ARM64 runner has no physical GPU, so this is an initialization
-    # and API check only. It must never make timing or bandwidth assertions.
-    runs-on: windows-11-arm
-    timeout-minutes: 25
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Configure Python and SCons
-        shell: bash
-        run: |
-          python -m pip install --upgrade pip setuptools wheel scons
-
-      - name: Fetch DirectStorage SDK (Windows ARM64)
-        shell: pwsh
-        run: |
-          ./tools/fetch_directstorage.ps1 -Version 1.3.0 -Decision Accept
-
-      - name: Cache Godot binary
-        uses: actions/cache@v4
-        with:
-          path: godot.zip
-          key: godot-4.7.2-windows-11-arm
-
-      - name: Download Godot 4.7.2 (ARM64 console)
-        shell: bash
-        run: |
-          set -euo pipefail
-          FILE="Godot_v4.7.2-stable_windows_arm64.exe.zip"
-          BIN="Godot_v4.7.2-stable_windows_arm64_console.exe"
-          if [ ! -f godot.zip ]; then
-            curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/${FILE}"
-          fi
-          unzip -o godot.zip
-          test -f "$BIN"
-
-      - name: Restore SCons cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ github.workspace }}/.scons-cache
-          key: scons-warp-${{ github.ref_name }}-${{ hashFiles('godot-cpp/**', 'SConstruct', 'src/**', 'tests/**') }}
-          restore-keys: |
-            scons-warp-${{ github.ref_name }}-
-            scons-warp-
-
-      - name: Build extension and tests (ARM64)
-        shell: bash
-        run: |
-          set -o pipefail
-          NPROC=$(nproc 2>/dev/null || echo 4)
-          scons -j "$NPROC" target=editor tests=true 2>&1 | tee warp-scons-build.log
-        env:
-          SCONS_CACHE: ${{ github.workspace }}/.scons-cache
-
-      - name: Generate gdextest fixture
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $godot = Join-Path $env:GITHUB_WORKSPACE "Godot_v4.7.2-stable_windows_arm64_console.exe"
-          ./tools/ensure_project_imported.ps1 -GodotPath $godot
-          $testDll = Get-ChildItem -LiteralPath bin -Filter "libdsgd_tests.windows.*.arm64.dll" -File -ErrorAction SilentlyContinue |
-              Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (-not $testDll) {
-              Write-Host "ERROR: no ARM64 test library in bin/; the build did not produce it." -ForegroundColor Red
-              exit 1
-          }
-          if ($testDll.Name -notmatch '^libdsgd_tests\.(windows\.[A-Za-z0-9_.]+\.arm64)\.dll$') {
-              Write-Host "ERROR: cannot derive library key from $($testDll.Name)." -ForegroundColor Red
-              exit 1
-          }
-          $libraryKey = $Matches[1]
-          python extern/gdextest/tools/generate_fixture.py --project-root build/gdextest/project --library $testDll.FullName --godot-version 4.7 --library-key $libraryKey --project-name dsgd-tests --scan-timeout-ms 30000
-
       - name: Run windowed D3D12 WARP smoke
+        # Headless gdextest uses a dummy rasterizer, so GPU cases skip there.
+        # This reuses the ARM64 build and fixture from this job and opens a real
+        # D3D12 window under WARP. It checks initialization and API contracts
+        # only; no timing or bandwidth assertions belong here.
+        if: matrix.os == 'windows-11-arm'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $godot = Join-Path $env:GITHUB_WORKSPACE "Godot_v4.7.2-stable_windows_arm64_console.exe"
-          ./.vscode/run_d3d12_windowed.ps1 -GodotExe $godot -Filter "gpu_*" -QuitAfterFrames 30 -TimeoutSec 300 -Verbose
+          ./.vscode/run_d3d12_windowed.ps1 -GodotExe $env:GODOT -Filter "gpu_*" -QuitAfterFrames 30 -TimeoutSec 300 -Verbose
 
       - name: Verify WARP smoke proof
+        if: matrix.os == 'windows-11-arm'
         shell: pwsh
         run: |
           ./.github/scripts/verify_warp_smoke.ps1 -LogPath .vscode/d3d12_stdout.log -ResultsPath build/gdextest/project/d3d12_windowed.json
 
       - name: Upload WARP smoke artifacts
         uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && matrix.os == 'windows-11-arm'
         with:
           name: warp-smoke-windows-11-arm
           path: |
             build/gdextest/project/d3d12_windowed.json
             .vscode/d3d12_stdout.log
             .vscode/d3d12_stderr.log
-            warp-scons-build.log
           if-no-files-found: ignore
