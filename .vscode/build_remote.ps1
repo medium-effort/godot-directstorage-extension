@@ -22,7 +22,8 @@ param(
     [switch]$DeployFromWorktree,
     [switch]$AuditOnly,
     [string[]]$AuditPath = @(),
-    [switch]$Json
+    [switch]$Json,
+    [switch]$SkipPostBuildSync
 )
 
 $ScriptStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -2304,9 +2305,15 @@ finally {
 # 5b. GDScript Syntax Verification
 if (-not $SkipVerify) {
     Write-Status "[verify] Validating addon GDScript syntax..." -ForegroundColor Cyan
-    $checkScript = Join-Path $PSScriptRoot "check_scripts.ps1"
-    if (Test-Path -LiteralPath $checkScript) {
-        & powershell -ExecutionPolicy Bypass -File $checkScript
+    $checkScriptPy = Join-Path $PSScriptRoot "..\tools\check_scripts.py"
+    $checkScriptPs1 = Join-Path $PSScriptRoot "check_scripts.ps1"
+    if (Test-Path -LiteralPath $checkScriptPy) {
+        & python $checkScriptPy
+        if ($LASTEXITCODE -ne 0) {
+            Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
+        }
+    } elseif (Test-Path -LiteralPath $checkScriptPs1) {
+        & powershell -ExecutionPolicy Bypass -File $checkScriptPs1
         if ($LASTEXITCODE -ne 0) {
             Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
         }
@@ -2354,6 +2361,7 @@ $SyncEnabledByConfig = $ShouldSync
 # In a linked worktree the explicit switch is the only thing that decides: no
 # switch, no sync, whatever .env says. In the primary, .env keeps deciding.
 if ($IsLinkedWorktree) { $ShouldSync = [bool]$DeployFromWorktree }
+if ($SkipPostBuildSync) { $ShouldSync = $false }
 $SyncSkippedInWorktree = $IsLinkedWorktree -and -not $ShouldSync
 $copiedCount = 0
 
@@ -2440,9 +2448,10 @@ if (Test-Path -LiteralPath $freshnessScript) {
     }
 }
 
-$syncMsg = if ($SyncSkippedInWorktree) { " (sync skipped: worktree build)" } `
+$syncMsg = if ($SkipPostBuildSync) { " (post-build sync deferred to full_build)" } `
+    elseif ($SyncSkippedInWorktree) { " (sync skipped: worktree build)" } `
     elseif ($ShouldSync -and $copiedCount -gt 0) { " (Synced $copiedCount file(s))" } `
     else { "" }
-Show-BuildSuccess -Message "All build and sync steps completed successfully!$syncMsg"
+Show-BuildSuccess -Message "All build steps completed successfully!$syncMsg"
 
 

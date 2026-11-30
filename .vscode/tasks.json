@@ -165,13 +165,10 @@
         {
             "label": "Full Build (Templates + Tests + Run)",
             "type": "shell",
-            "command": "powershell",
+            "command": "python",
             "args": [
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "${workspaceFolder}/.vscode/full_build.ps1",
-                "-Verbose"
+                "${workspaceFolder}/tools/full_build.py",
+                "--verbose"
             ],
             "group": "build",
             "presentation": {
@@ -368,12 +365,9 @@
         {
             "label": "Check GDScript Syntax",
             "type": "shell",
-            "command": "powershell",
+            "command": "python",
             "args": [
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "${workspaceFolder}/.vscode/check_scripts.ps1"
+                "${workspaceFolder}/tools/check_scripts.py"
             ],
             "group": "test",
             "presentation": {

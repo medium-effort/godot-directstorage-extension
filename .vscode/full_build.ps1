@@ -8,6 +8,7 @@ param(
     [string]$Filter = "",
     [switch]$SkipVerify,
     [switch]$SkipGut,
+    [switch]$SkipSync,
     [switch]$Local,
     [switch]$Remote
 )
@@ -69,6 +70,7 @@ $buildArgs = @(
 )
 if ($Verbose) { $buildArgs += "-Verbose" }
 if ($SkipVerify) { $buildArgs += "-SkipVerify" }
+$buildArgs += "-SkipPostBuildSync"
 if ($Local) { $buildArgs += "-Local" }
 if ($Remote) { $buildArgs += "-Remote" }
 
@@ -129,6 +131,23 @@ if (-not $SkipGut) {
     $testSwDuration = $testSw.Elapsed + $gutSw.Elapsed
 } else {
     $testSwDuration = $testSw.Elapsed
+}
+
+# --- Stage 4: Post-build Sync (only after all tests pass) ---
+if (-not $SkipSync) {
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    $syncScript = Join-Path $repoRoot "tools\sync_artifacts.py"
+    if (Test-Path -LiteralPath $syncScript) {
+        $syncSw = [System.Diagnostics.Stopwatch]::StartNew()
+        & python $syncScript --targets all
+        $syncExit = $LASTEXITCODE
+        $syncSw.Stop()
+        if ($syncExit -ne 0) {
+            $MasterStopwatch.Stop()
+            Show-FullBuildBanner -Success $false -StageFailed "Post-build Sync" -BuildDuration $buildSw.Elapsed -TestDuration $testSwDuration -TotalDuration $MasterStopwatch.Elapsed
+            exit $syncExit
+        }
+    }
 }
 
 $MasterStopwatch.Stop()

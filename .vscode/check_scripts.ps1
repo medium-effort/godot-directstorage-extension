@@ -76,27 +76,8 @@ function Resolve-GodotExecutable {
         }
     }
 
-    # Check .agents/PATH_ALLOWLIST.md
-    $allowlistFile = Join-Path $Root ".agents\PATH_ALLOWLIST.md"
-    if (Test-Path -LiteralPath $allowlistFile) {
-        $lines = Get-Content -LiteralPath $allowlistFile -ErrorAction SilentlyContinue
-        foreach ($line in $lines) {
-            $trimmed = $line.Trim()
-            if (-not $trimmed -or $trimmed.StartsWith("#") -or $trimmed.StartsWith("<")) { continue }
-            if (Test-Path -LiteralPath $trimmed) {
-                if ((Get-Item -LiteralPath $trimmed) -is [System.IO.DirectoryInfo]) {
-                    $consoleExe = Get-ChildItem -Path $trimmed -Filter "*console*.exe" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-                    if ($consoleExe) {
-                        return $consoleExe.FullName
-                    }
-                } elseif ($trimmed -match 'console' -and $trimmed.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
-                    return (Resolve-Path -LiteralPath $trimmed).Path
-                }
-            }
-        }
-    }
-
     # Fallback to PATH
+
     foreach ($cmd in @("godot_console", "godot4_console", "godot")) {
         $found = Get-Command $cmd -ErrorAction SilentlyContinue
         if ($found -and $found.Source) {
@@ -181,7 +162,7 @@ foreach ($file in $scriptFiles) {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $rawOutput = & $resolvedGodot --path $absProjectDir --headless --check-only --script $relFromProj 2>&1
+        $rawOutput = & $resolvedGodot --path $absProjectDir --headless --editor --check-only --script $relFromProj 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $previousEap
