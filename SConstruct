@@ -1,5 +1,6 @@
 #!/usr/bin/env python
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -550,7 +551,8 @@ if env["platform"] == "windows":
     # instead of a later LNK1104. Introspection invocations (compiledb, -n,
     # --clean, --help, --question) never link and are exempt, which also keeps the
     # hardening gate's `scons compiledb` runnable without the SDK.
-    _directstorage_lib = "thirdparty/directstorage/lib/x64/dstorage.lib"
+    _ds_arch = "arm64" if env["arch"] == "arm64" else "x64"
+    _directstorage_lib = f"thirdparty/directstorage/lib/{_ds_arch}/dstorage.lib"
     if not _non_build and not os.path.isfile(_directstorage_lib):
         print("[SCons] ERROR: DirectStorage import library is missing:")
         print(f"[SCons]   {_directstorage_lib}")
@@ -558,7 +560,7 @@ if env["platform"] == "windows":
         print("[SCons]   powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1")
         print("[SCons] or run the VS Code task 'Fetch DirectStorage Runtime'.")
         Exit(1)
-    env.Append(LIBPATH=["thirdparty/directstorage/lib/x64"])
+    env.Append(LIBPATH=[f"thirdparty/directstorage/lib/{_ds_arch}"])
     env.Append(LIBS=["dstorage.lib", "d3d12.lib", "dxgi.lib", "version.lib", "bcrypt.lib"])
     if "msvc" in env["TOOLS"]:
         env.Append(LINKFLAGS=["/DELAYLOAD:dstorage.dll", "delayimp.lib", "/ignore:4099"])
@@ -682,7 +684,7 @@ def _report_build_signature():
     cache_dir = os.environ.get("SCONS_CACHE", "").strip()
     fields = _build_signature_fields()
     signature = hashlib.sha1(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
-    _sig_variant = f"{fields['platform']}-{fields['target']}" + (
+    _sig_variant = f"{fields['platform']}-{fields['target']}-{fields['arch']}" + (
         "-dev" if fields["dev_build"] in ("True", "true", "1", "yes") else ""
     )
     _sig_filename = "build-signature.json" if os.environ.get("CI") else f"build-signature-{_sig_variant}.json"
@@ -765,9 +767,16 @@ project_sources = (
 )
 thirdparty_sources = (
     Glob("thirdparty/gdeflate/*.cpp") +
-    Glob("thirdparty/libdeflate/lib/*.c") +
-    Glob("thirdparty/libdeflate/lib/x86/*.c")
+    Glob("thirdparty/libdeflate/lib/*.c")
 )
+# libdeflate keeps its architecture-specific sources in separate directories.
+# Only one family may enter a given build; on Windows ARM64 the arm/cpu_features.c
+# body is inert because ARM_CPU_FEATURES_ENABLED requires __linux__, but the x86
+# sources must never be compiled for an ARM64 target.
+if env["arch"] == "arm64":
+    thirdparty_sources += Glob("thirdparty/libdeflate/lib/arm/*.c")
+else:
+    thirdparty_sources += Glob("thirdparty/libdeflate/lib/x86/*.c")
 
 monocypher_sources = Glob("thirdparty/monocypher/monocypher.c")
 if env["platform"] == "windows":
@@ -817,7 +826,8 @@ output_dir = "project/addons/directstorage_accelerator/bin/"
 # Value-neutral names: the current values ("dsgd", "_64", ".debug") live
 # only on the right-hand side so a future rename touches values, not identifiers.
 #   ADDON_BINARY_STEM = product stem ("dsgd")
-#   ADDON_BINARY_ARCH_SUFFIX = target arch identifier ("_64" for x86_64)
+#   ADDON_BINARY_ARCH_SUFFIX = target arch identifier ("_64" for x86_64,
+#                              "_arm64" for Windows ARM64)
 #   ADDON_BINARY_DEBUG_SUFFIX = debug/editor tag (".debug"; release has none)
 #   ADDON_BINARY_NAME = full binary stem: product + arch ("dsgd_64")
 # Flat root DLL deployment. Every platform uses the same clean 2-binary model
@@ -827,7 +837,12 @@ output_dir = "project/addons/directstorage_accelerator/bin/"
 #   template_debug / editor -> dsgd_64.debug.dll / libdsgd_64.debug.so /
 #                              libdsgd_64.debug.dylib
 ADDON_BINARY_STEM = "dsgd"
-ADDON_BINARY_ARCH_SUFFIX = "_64"
+# Native Windows ARM64 gets its own binary stem so an x64 editor can never load
+# an ARM64 DLL (and vice versa). Non-Windows builds keep the historical _64 stem.
+if env["platform"] == "windows" and env["arch"] == "arm64":
+    ADDON_BINARY_ARCH_SUFFIX = "_arm64"
+else:
+    ADDON_BINARY_ARCH_SUFFIX = "_64"
 ADDON_BINARY_DEBUG_SUFFIX = ".debug"
 ADDON_BINARY_NAME = ADDON_BINARY_STEM + ADDON_BINARY_ARCH_SUFFIX
 if env["target"] == "template_release":
@@ -858,10 +873,14 @@ def _assert_dll_naming_consistent():
     # Every platform in the manifest is validated, not just Windows: the stem
     # and debug tag are shared, only the prefix/extension differ.
     _posix = "lib" + ADDON_BINARY_NAME
+    _arm64_binary = ADDON_BINARY_STEM + "_arm64"
     expected = {
         "windows.editor.x86_64": ADDON_BINARY_NAME + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
         "windows.debug.x86_64": ADDON_BINARY_NAME + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
         "windows.release.x86_64": ADDON_BINARY_NAME + ".dll",
+        "windows.editor.arm64": _arm64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
+        "windows.debug.arm64": _arm64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
+        "windows.release.arm64": _arm64_binary + ".dll",
         "linux.editor.x86_64": _posix + ADDON_BINARY_DEBUG_SUFFIX + ".so",
         "linux.debug.x86_64": _posix + ADDON_BINARY_DEBUG_SUFFIX + ".so",
         "linux.release.x86_64": _posix + ".so",
@@ -905,19 +924,20 @@ env.NoCache(library)
 
 targets = [library]
 
-# Copy DirectStorage runtime redistributable DLLs into output directory on Windows.
-# The DLLs are fetched with the SDK (they are not committed), and they are only
-# needed at runtime, never to link. When they are absent the build still succeeds
-# and the directstorage test suites skip until the fetch task is run.
+# Copy DirectStorage runtime redistributable DLLs into the architecture-specific
+# addon subdirectory on Windows (bin/x64 or bin/arm64). The DLLs are fetched with
+# the SDK (they are not committed), and they are only needed at runtime, never to
+# link. When they are absent the build still succeeds and the directstorage test
+# suites skip until the fetch task is run.
 if env["platform"] == "windows":
     ds_dlls = [
         path for path in (
-            "thirdparty/directstorage/bin/x64/dstorage.dll",
-            "thirdparty/directstorage/bin/x64/dstoragecore.dll",
+            f"thirdparty/directstorage/bin/{_ds_arch}/dstorage.dll",
+            f"thirdparty/directstorage/bin/{_ds_arch}/dstoragecore.dll",
         ) if os.path.isfile(path)
     ]
     if ds_dlls:
-        installed_dlls = env.Install(output_dir, ds_dlls)
+        installed_dlls = env.Install(output_dir + _ds_arch, ds_dlls)
         env.NoCache(installed_dlls)
         targets.append(installed_dlls)
     else:
@@ -988,32 +1008,70 @@ if env["tests"]:
             if avx2_objects:
                 _gdex_env.Append(LIBS=avx2_objects)
         _gdex_exports = {"env": _gdex_env, "gdextest": {}}
+        # Resolve the full test source list for BOTH discovery paths. The CLI
+        # (`gdextest.py test`) sets gdextest_SOURCES; a local -IncludeTests build
+        # has no such variable and extern/gdextest/SConscript resolves
+        # .gdextest.toml itself. Use the same config helper for the fallback so
+        # this list matches what the SConscript would have discovered.
+        _raw_sources = os.environ.get("gdextest_SOURCES", "")
+        if _raw_sources:
+            _suite_sources = [p for p in _raw_sources.split(os.pathsep) if p]
+        else:
+            _gdex_config_path = os.path.join("extern", "gdextest", "tools", "gdextest_config.py")
+            _gdex_config_spec = importlib.util.spec_from_file_location(
+                "gdextest_config_sconstruct", _gdex_config_path)
+            _gdex_config_module = importlib.util.module_from_spec(_gdex_config_spec)
+            sys.modules[_gdex_config_spec.name] = _gdex_config_module
+            _gdex_config_spec.loader.exec_module(_gdex_config_module)
+            _gdex_config = _gdex_config_module.load_config(
+                os.path.abspath("."),
+                os.path.abspath(os.path.join("extern", "gdextest")))
+            _suite_sources = [str(p) for p in _gdex_config_module.resolve_sources(_gdex_config)]
+        # Mirror the main build's architecture-specific libdeflate source set.
+        # .gdextest.toml pins lib/x86/*.c; on Windows ARM64 swap it for the ARM
+        # file so the test library compiles the same closure as the extension,
+        # regardless of which discovery path supplied the list.
+        if _gdex_env.get("arch", "") == "arm64":
+            _kept_sources = []
+            _dropped_x86 = False
+            for _source in _suite_sources:
+                if "thirdparty/libdeflate/lib/x86/" in str(_source).replace("\\", "/"):
+                    _dropped_x86 = True
+                    continue
+                _kept_sources.append(_source)
+            _arm_cpu_source = "thirdparty/libdeflate/lib/arm/cpu_features.c"
+            if _dropped_x86 and not any(
+                str(_source).replace("\\", "/").endswith(_arm_cpu_source)
+                for _source in _kept_sources
+            ):
+                _kept_sources.append(_arm_cpu_source)
+            _suite_sources = _kept_sources
         if _gdex_env.get("platform", "") != "windows":
             # gdextest has no per-platform sources: .gdextest.toml lists both
             # backends, so a macOS/Linux test lib would compile Win32Backend
             # stubs that the main lib (see project_sources above) excludes.
             # Filter them here so the test build's source closure mirrors the
             # main build. Windows keeps win32 for the D3D12 suites.
-            _raw_sources = os.environ.get("gdextest_SOURCES", "")
-            if _raw_sources:
-                _all = _raw_sources.split(os.pathsep)
-                _filtered = [p for p in _all if "src/platform/win32/" not in p.replace("\\", "/")]
-                if len(_filtered) != len(_all):
-                    _gdex_exports["gdextest"] = {"suites": _filtered}
+            _filtered_sources = [
+                p for p in _suite_sources
+                if "src/platform/win32/" not in str(p).replace("\\", "/")
+            ]
+            if len(_filtered_sources) != len(_suite_sources):
+                _suite_sources = _filtered_sources
+        if _suite_sources:
+            _gdex_exports["gdextest"] = {"suites": _suite_sources}
         _before_gdex_defaults = len(SCons.Script.DEFAULT_TARGETS)
         gdextest_lib = _gdex_env.SConscript(
             "extern/gdextest/SConscript",
             variant_dir="build/gdextest", duplicate=0,
-            # Do NOT pass "suites" here: the SConscript treats a non-empty
-            # "suites" list as the complete source set and skips .gdextest.toml
-            # discovery. When "suites" is omitted the SConscript falls back to
-            # gdextest_SOURCES (set by `gdextest.py test` from the TOML), which
-            # includes the extension implementation files (src/core, src/formats,
-            # src/integration, src/platform/fallback, etc.) alongside the test
-            # files. Without those sources the test dylib links but crashes at
-            # runtime on macOS because dyld cannot resolve the extension symbols.
-            # (Exception: non-Windows filtering above passes the TOML list minus
-            # src/platform/win32, which is equivalent to full discovery.)
+            # Pass the resolved list as the complete source set. The SConscript
+            # treats non-empty "suites" as final and skips its own
+            # gdextest_SOURCES / .gdextest.toml discovery. That is what makes the
+            # ARM64 libdeflate swap reach a local -IncludeTests build, and the
+            # list already includes the extension implementation sources
+            # (src/core, src/formats, src/integration, src/platform/fallback,
+            # etc.) that the CLI path gets from gdextest_SOURCES, so linking
+            # stays intact on every platform.
             exports=_gdex_exports,
         )
         # extern/gdextest/SConscript calls str(include) on godot-cpp Dir nodes

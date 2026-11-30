@@ -2,6 +2,7 @@
 # every build process' output.
 
 param(
+    [ValidateSet('x86_64', 'arm64')][string]$Arch = "x86_64",
     [string]$Target = "template_debug",
     [switch]$IncludePdb,
     [switch]$IncludeTests,
@@ -25,6 +26,9 @@ param(
 )
 
 $ScriptStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+
+# SCons uses x86_64/arm64; the DirectStorage SDK directories use x64/arm64.
+$DsSdkArch = if ($Arch -eq 'arm64') { 'arm64' } else { 'x64' }
 
 # Opt-in compiler-warning summary. The enable expression lives here, in one place,
 # because the shared display helper (Write-SconsWarningSummary) is called from both
@@ -971,7 +975,7 @@ if (-not $AuditOnly) {
     if (-not (Test-Path -LiteralPath $HardeningScript -PathType Leaf)) {
         Show-BuildFailure -Step "Hardening" -Message ("Hardening-flag gate missing: " + $HardeningScript + " - C translation units could compile uninstrumented.") -Code 1
     }
-    $HardeningOutput = @(& $HardeningScript -Root $WorkspaceRoot -KeepDb 2>&1)
+    $HardeningOutput = @(& $HardeningScript -Root $WorkspaceRoot -Arch $Arch -KeepDb 2>&1)
     $HardeningExit = $LASTEXITCODE
     $HardeningOk = ($HardeningExit -eq 0) -and (@($HardeningOutput | Where-Object { $_.ToString() -like '*compile with /guard:cf and /Qspectre*' }).Count -gt 0)
     foreach ($HardeningLine in $HardeningOutput) {
@@ -1006,7 +1010,7 @@ if (-not $AuditOnly) {
 # bootstrap that the worktrunk pre-start hook runs - not another fetch, which would
 # download the package per worktree and ask for the license a second time.
 if (-not $AuditOnly) {
-    $DirectStorageLib = Join-Path $WorkspaceRoot "thirdparty\directstorage\lib\x64\dstorage.lib"
+    $DirectStorageLib = Join-Path $WorkspaceRoot "thirdparty\directstorage\lib\$DsSdkArch\dstorage.lib"
     if (-not (Test-Path -LiteralPath $DirectStorageLib -PathType Leaf)) {
         $DirectStorageHint = "It is EULA-bound and is not committed to this repository. Fetch the pinned SDK first:`n  powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_directstorage.ps1`n(or run the VS Code task 'Fetch DirectStorage Runtime'). This build script never downloads or accepts the license for you."
         # A linked worktree's .git is a file ("gitdir: <primary>/.git/worktrees/<name>"), and the SDK is
@@ -1276,7 +1280,7 @@ if (-not $IsRemote) {
         foreach ($tDef in $targetsToBuild) {
             Write-Status "[Local] Compiling target=$($tDef.Name) dev_build=$($tDef.DevBuild)$(if ($tDef.Tests) { ' tests=true' })..." -ForegroundColor Cyan
             # NOTE: each SCons variable must be a separate process argument.
-            $SconsArgs = @("platform=windows", "target=$($tDef.Name)", "dev_build=$($tDef.DevBuild)")
+            $SconsArgs = @("platform=windows", "arch=$Arch", "target=$($tDef.Name)", "dev_build=$($tDef.DevBuild)")
             if ($tDef.Tests) { $SconsArgs += "tests=true" }
             if ($EffectiveKey) { $SconsArgs += "KEEP_KEY_HEADER=1" }
             if ($ResetKeyHeader) { $SconsArgs += "DSPKG_KEY_HEADER_RESET=1" }
@@ -2094,13 +2098,13 @@ $sconsErrFile = Join-Path $env:TEMP ("scons_remote_err_" + [System.Guid]::NewGui
 $keepArg = if ($EffectiveKey) { " KEEP_KEY_HEADER=1" } elseif ($ResetKeyHeader) { " DSPKG_KEY_HEADER_RESET=1" } else { "" }
 if ($IsMultiTarget) {
     $testsArgDebug = if ($IncludeTests) { " tests=true" } else { "" }
-    $sconsRelCmd = "call scons platform=windows target=template_release dev_build=no$keepArg"
-    $sconsDbgCmd = "call scons platform=windows target=template_debug dev_build=yes$testsArgDebug$keepArg"
+    $sconsRelCmd = "call scons platform=windows arch=$Arch target=template_release dev_build=no$keepArg"
+    $sconsDbgCmd = "call scons platform=windows arch=$Arch target=template_debug dev_build=yes$testsArgDebug$keepArg"
     $remoteCmd = "cd /d `"$RemoteDirWin`" && $sconsRelCmd && $sconsDbgCmd && echo ok> `"$RemoteMarkerWin`""
 }
 else {
     $devBuildVal = if ($Target -eq "template_release") { "no" } else { "yes" }
-    $remoteCmd = "cd /d `"$RemoteDirWin`" && call scons platform=windows target=$Target dev_build=$devBuildVal$TestsFlag$keepArg && echo ok> `"$RemoteMarkerWin`""
+    $remoteCmd = "cd /d `"$RemoteDirWin`" && call scons platform=windows arch=$Arch target=$Target dev_build=$devBuildVal$TestsFlag$keepArg && echo ok> `"$RemoteMarkerWin`""
 }
 
 $sconsArgs = @(

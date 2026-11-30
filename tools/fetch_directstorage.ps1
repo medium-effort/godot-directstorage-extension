@@ -25,9 +25,10 @@
       5. Record accept/decline per version in .cache/directstorage/licenses.json.
          An accepted version whose hash still matches skips the prompt; a declined
          version refuses until -ForcePrompt or -ResetLicense.
-      6. On accept, extract the runtime DLLs to thirdparty/directstorage/bin/x64/
-         and, for 1.3.x, dstorage.lib to thirdparty/directstorage/lib/x64/.
-         The DLLs are also copied into the addon bin unless -SkipAddonCopy.
+      6. On accept, extract the runtime DLLs to thirdparty/directstorage/bin/<arch>/
+         and, for 1.3.x, dstorage.lib to thirdparty/directstorage/lib/<arch>/.
+         -Arch selects x64, arm64 or both (default both). The DLLs are also
+         copied into the addon's bin/<arch>/ directories unless -SkipAddonCopy.
 
     License acceptance is explicit. There is no automatic accept; CI must pass
     -Decision Accept, which makes the acceptance visible in the workflow log.
@@ -36,6 +37,11 @@
     Key from project/addons/directstorage_accelerator/runtime_versions.json.
     Defaults to 1.3.0, the build baseline. 1.4 fetches runtime DLLs only and leaves the 1.3 import library and
     headers untouched.
+
+.PARAMETER Arch
+    Which architecture payloads to install: x64, arm64 or all (default all).
+    The NuGet package stores ARM64 paths with uppercase ARM64; this script maps
+    them to the lowercase arm64 directories used by the build and addon layout.
 
 .PARAMETER Decision
     Non-interactive seam for CI and tests: Accept or Decline without opening the
@@ -72,6 +78,7 @@
 [CmdletBinding()]
 param(
     [string]$Version = '1.3.0',
+    [ValidateSet('x64', 'arm64', 'all')][string]$Arch = 'all',
     [ValidateSet('', 'Accept', 'Decline')][string]$Decision = '',
     [switch]$ForcePrompt,
     [switch]$ResetLicense,
@@ -349,6 +356,15 @@ if ($licenseLength -le 0) {
 Write-Info "Package license: $LicensePath ($licenseLength bytes)"
 
 # --- Decide ------------------------------------------------------------------
+# Under PowerShell 7 the active pwsh is a better viewer host than the legacy
+# powershell.exe, which may not be present on an ARM64 installation.
+$viewerExe = 'powershell.exe'
+if ($PSVersionTable.PSVersion.Major -ge 7) {
+    $processPath = (Get-Process -Id $PID).Path
+    if (-not [string]::IsNullOrWhiteSpace($processPath)) {
+        $viewerExe = $processPath
+    }
+}
 $accepted = $false
 if (-not $ForcePrompt -and $cachedAccepted) {
     Write-Info "License already accepted for $Version (hash matches); skipping the prompt."
@@ -364,7 +380,7 @@ elseif (-not [string]::IsNullOrWhiteSpace($Decision)) {
         Write-Info "License declined by -Decision."
     }
     $viewerArgs = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -LicensePath "{1}" -Version "{2}" -DecisionPath "{3}" -Decision {4}' -f $ViewerPath, $LicensePath, $Version, $DecisionPath, $Decision
-    $viewerProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList $viewerArgs -Wait -PassThru -NoNewWindow
+    $viewerProcess = Start-Process -FilePath $viewerExe -ArgumentList $viewerArgs -Wait -PassThru -NoNewWindow
     if (-not (Test-Path -LiteralPath $DecisionPath -PathType Leaf)) {
         Write-Failure "The license viewer did not record a decision (exit $($viewerProcess.ExitCode)). Nothing was installed." 1
     }
@@ -377,7 +393,7 @@ else {
     }
     Write-Info "Opening the license in a separate PowerShell window..."
     $viewerArgs = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -LicensePath "{1}" -Version "{2}" -DecisionPath "{3}"' -f $ViewerPath, $LicensePath, $Version, $DecisionPath
-    $viewerProcess = Start-Process -FilePath 'powershell.exe' -ArgumentList $viewerArgs -Wait -PassThru
+    $viewerProcess = Start-Process -FilePath $viewerExe -ArgumentList $viewerArgs -Wait -PassThru
     $decisionText = ''
     if (Test-Path -LiteralPath $DecisionPath -PathType Leaf) {
         $decisionText = ([System.IO.File]::ReadAllText($DecisionPath, [System.Text.UTF8Encoding]::new($false))).Trim().ToLowerInvariant()
@@ -406,12 +422,20 @@ if (-not $accepted) {
 }
 
 # --- Extract runtime payload -------------------------------------------------
-$DllTargets = [ordered]@{
-    'native/bin/x64/dstorage.dll'     = (Join-Path $RepoRoot 'thirdparty\directstorage\bin\x64\dstorage.dll')
-    'native/bin/x64/dstoragecore.dll' = (Join-Path $RepoRoot 'thirdparty\directstorage\bin\x64\dstoragecore.dll')
+$archList = @('x64', 'arm64')
+if ($Arch -ne 'all') {
+    $archList = @($Arch)
 }
-if ($importLib) {
-    $DllTargets['native/lib/x64/dstorage.lib'] = (Join-Path $RepoRoot 'thirdparty\directstorage\lib\x64\dstorage.lib')
+
+$DllTargets = [ordered]@{}
+foreach ($targetArch in $archList) {
+    # Microsoft's nupkg uses uppercase ARM64 in entry names but lowercase x64.
+    $entryArch = if ($targetArch -eq 'arm64') { 'ARM64' } else { 'x64' }
+    $DllTargets["native/bin/$entryArch/dstorage.dll"] = (Join-Path $RepoRoot ("thirdparty\directstorage\bin\$targetArch\dstorage.dll"))
+    $DllTargets["native/bin/$entryArch/dstoragecore.dll"] = (Join-Path $RepoRoot ("thirdparty\directstorage\bin\$targetArch\dstoragecore.dll"))
+    if ($importLib) {
+        $DllTargets["native/lib/$entryArch/dstorage.lib"] = (Join-Path $RepoRoot ("thirdparty\directstorage\lib\$targetArch\dstorage.lib"))
+    }
 }
 
 $zip = [System.IO.Compression.ZipFile]::OpenRead($NupkgPath)
@@ -449,15 +473,22 @@ if (-not $SkipAddonCopy) {
     if (-not (Test-Path -LiteralPath $addonBin -PathType Container)) {
         [System.IO.Directory]::CreateDirectory($addonBin) | Out-Null
     }
-    foreach ($dllName in @('dstorage.dll', 'dstoragecore.dll')) {
-        $source = Join-Path $RepoRoot ('thirdparty\directstorage\bin\x64\' + $dllName)
-        $destination = Join-Path $addonBin $dllName
-        try {
-            Copy-Item -LiteralPath $source -Destination $destination -Force
-            Write-Info "Copied $dllName -> $destination"
+    foreach ($targetArch in $archList) {
+        $sourceDir = Join-Path $RepoRoot ("thirdparty\directstorage\bin\$targetArch")
+        $destinationDir = Join-Path $addonBin $targetArch
+        if (-not (Test-Path -LiteralPath $destinationDir -PathType Container)) {
+            [System.IO.Directory]::CreateDirectory($destinationDir) | Out-Null
         }
-        catch {
-            Write-Warn "Could not copy $dllName into the addon bin (an editor may hold it): $($_.Exception.Message). The fetched copy in thirdparty/directstorage/bin/x64 is still valid; restart the editor and re-run the fetch, or use the in-editor runtime manager to install it."
+        foreach ($dllName in @('dstorage.dll', 'dstoragecore.dll')) {
+            $source = Join-Path $sourceDir $dllName
+            $destination = Join-Path $destinationDir $dllName
+            try {
+                Copy-Item -LiteralPath $source -Destination $destination -Force
+                Write-Info "Copied $dllName -> $destination"
+            }
+            catch {
+                Write-Warn "Could not copy $dllName into the addon bin/$targetArch (an editor may hold it): $($_.Exception.Message). The fetched copy in thirdparty/directstorage/bin/$targetArch is still valid; restart the editor and re-run the fetch, or use the in-editor runtime manager to install it."
+            }
         }
     }
 }

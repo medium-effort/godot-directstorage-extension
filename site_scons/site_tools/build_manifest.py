@@ -178,11 +178,18 @@ def _write():
             pass
 
     # Standard known binary targets: flat 2-binary model on Windows,
-    # derived from the ADDON_BINARY_* naming constants.
+    # derived from the ADDON_BINARY_* naming constants. Both Windows arch
+    # families are preserved so an x64 build never erases the arm64 provenance
+    # (and vice versa) when both share one addon bin directory.
     known_targets = {
         addon_binary_name + ".dll": "template_release",
         addon_binary_name + addon_debug_suffix + ".dll": "template_debug",
     }
+    if addon_binary_stem == "dsgd":
+        for arch_suffix in ("_64", "_arm64"):
+            stem = addon_binary_stem + arch_suffix
+            known_targets[stem + ".dll"] = "template_release"
+            known_targets[stem + addon_debug_suffix + ".dll"] = "template_debug"
     for kt_name, kt_type in known_targets.items():
         if kt_name not in targets_dict:
             targets_dict[kt_name] = {"target_type": kt_type}
@@ -310,6 +317,7 @@ def _write():
         },
         "target": target_name,
         "platform": env.get("platform", "unknown"),
+        "arch": env.get("arch", "unknown"),
         "git": {
             "commit": commit_hash,
             "short_commit": commit_short,

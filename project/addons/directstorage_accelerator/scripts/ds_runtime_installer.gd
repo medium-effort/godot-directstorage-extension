@@ -42,22 +42,29 @@ const PENDING_PATH: String = ADDON_BIN + "/.pending.json"
 const ACTIVE_PATH: String = ADDON_BIN + "/.runtime.json"
 const DOWNLOAD_DIR: String = "user://directstorage_runtime"
 
-## Package payload extracted into bin/.versions/<version>/. get_file() is used
-## for the destination name, so every basename here must be unique.
+## Package payload extracted into bin/.versions/<version>/. Each entry maps a
+## package path to a destination relative to that version directory. Microsoft's
+## nupkg uses uppercase ARM64, while the addon uses lowercase arm64. Storing the
+## two architectures in separate directories keeps the identical DLL basenames
+## from colliding and lets 1.1 add ARM64 without invalidating existing caches.
 ## Only redistributable runtime files plus the package texts are extracted: the
 ## import library is not in distributable_files.txt and the headers are unused
 ## at runtime, so neither belongs in a project that may later be packaged.
 const PAYLOAD_FILES := [
-	"native/bin/x64/dstorage.dll",
-	"native/bin/x64/dstoragecore.dll",
-	"LICENSE.txt",
-	"NOTICES.txt",
+	{"entry": "native/bin/x64/dstorage.dll", "dest": "x64/dstorage.dll"},
+	{"entry": "native/bin/x64/dstoragecore.dll", "dest": "x64/dstoragecore.dll"},
+	{"entry": "native/bin/ARM64/dstorage.dll", "dest": "arm64/dstorage.dll"},
+	{"entry": "native/bin/ARM64/dstoragecore.dll", "dest": "arm64/dstoragecore.dll"},
+	{"entry": "LICENSE.txt", "dest": "LICENSE.txt"},
+	{"entry": "NOTICES.txt", "dest": "NOTICES.txt"},
 ]
 
-## The only files copied over the active flat layout.
+## Active runtime files, relative to bin/.versions/<version>/ and to bin/.
 const RUNTIME_FILES := [
-	"dstorage.dll",
-	"dstoragecore.dll",
+	"x64/dstorage.dll",
+	"x64/dstoragecore.dll",
+	"arm64/dstorage.dll",
+	"arm64/dstoragecore.dll",
 ]
 
 ## Package table. runtime_versions.json is the maintained list: one entry per
@@ -174,6 +181,23 @@ func install(version: String) -> void:
 		_finish(version, err, "Could not start the download: %s" % error_string(err))
 
 
+static func _ensure_parent_dir(path: String) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
+
+
+## Resolve a staged runtime file, including caches created before the arch
+## directories were introduced (the x64 pair used to sit at the version root).
+static func _staged_source(source_dir: String, file_name: String) -> String:
+	var staged := source_dir.path_join(file_name)
+	if FileAccess.file_exists(staged):
+		return staged
+	if file_name.begins_with("x64/"):
+		var legacy := source_dir.path_join(file_name.get_file())
+		if FileAccess.file_exists(legacy):
+			return legacy
+	return ""
+
+
 ## Applies a staged runtime before the first DirectStorage call. Safe to call
 ## on every start: returns OK immediately when nothing is pending. On a locked
 ## DLL it leaves the stage in place and returns ERR_FILE_CANT_WRITE so the next
@@ -204,17 +228,24 @@ static func apply_pending() -> int:
 	for file_name in RUNTIME_FILES:
 		var destination := ADDON_BIN.path_join(file_name)
 		var backup := backup_dir.path_join(file_name)
+		_ensure_parent_dir(backup)
 		if FileAccess.file_exists(destination) and not _copy_verified(destination, backup):
 			push_warning(LOG_PREFIX + "Could not snapshot %s before the runtime swap; no files were changed." % file_name)
 			return ERR_FILE_CANT_WRITE
 
 	for file_name in RUNTIME_FILES:
-		var source := source_dir.path_join(file_name)
-		var destination := ADDON_BIN.path_join(file_name)
-		if not FileAccess.file_exists(source):
+		var source := _staged_source(source_dir, file_name)
+		if source.is_empty():
+			# A cache produced before ARM64 support has no arm64 payload. Leave
+			# any already-installed ARM64 files alone rather than failing the x64
+			# swap, which is what an x64 developer needs after an addon upgrade.
+			if file_name.begins_with("arm64/"):
+				continue
 			push_warning(LOG_PREFIX + "Runtime stage for %s is missing %s; reinstalling is required." % [version, file_name])
 			_restore_pair(backup_dir)
 			return ERR_FILE_NOT_FOUND
+		var destination := ADDON_BIN.path_join(file_name)
+		_ensure_parent_dir(destination)
 		if not _copy_verified(source, destination):
 			_restore_pair(backup_dir)
 			push_warning(LOG_PREFIX + "Runtime update to %s is staged but %s is in use; the previous pair was restored and the update will be retried on the next editor start." % [version, file_name])
@@ -231,6 +262,7 @@ static func _restore_pair(backup_dir: String) -> void:
 	for file_name in RUNTIME_FILES:
 		var backup := backup_dir.path_join(file_name)
 		var destination := ADDON_BIN.path_join(file_name)
+		_ensure_parent_dir(destination)
 		if FileAccess.file_exists(backup) and not _copy_verified(backup, destination):
 			push_error(LOG_PREFIX + "Could not restore %s after a failed runtime swap; reinstall the runtime before the next start." % file_name)
 
@@ -239,7 +271,7 @@ static func _restore_pair(backup_dir: String) -> void:
 static func activate_cached(version: String) -> int:
 	if not OS.has_feature("editor"):
 		return ERR_UNAUTHORIZED
-	if not FileAccess.file_exists(VERSIONS_PATH.path_join(version).path_join("dstorage.dll")):
+	if _staged_source(VERSIONS_PATH.path_join(version), "x64/dstorage.dll").is_empty():
 		return ERR_FILE_NOT_FOUND
 	return OK if _write_json(PENDING_PATH, {"version": version}) else ERR_FILE_CANT_WRITE
 
@@ -432,12 +464,15 @@ static func _extract_package(nupkg: String, version: String) -> int:
 	var target_dir := VERSIONS_PATH.path_join(version)
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target_dir))
 
-	for entry in PAYLOAD_FILES:
+	for payload in PAYLOAD_FILES:
+		var entry: String = String(payload["entry"])
+		var relative: String = String(payload["dest"])
 		if not zip.file_exists(entry):
 			zip.close()
 			return ERR_FILE_CORRUPT
 		var data: PackedByteArray = zip.read_file(entry)
-		var destination := target_dir.path_join(entry.get_file())
+		var destination := target_dir.path_join(relative)
+		_ensure_parent_dir(destination)
 		var out := FileAccess.open(destination, FileAccess.WRITE)
 		if out == null:
 			zip.close()

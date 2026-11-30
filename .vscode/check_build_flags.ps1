@@ -30,6 +30,10 @@
 .PARAMETER SconsPlatform
     SCons platform argument. Defaults to windows; the flags under test are MSVC-only.
 
+.PARAMETER Arch
+    SCons architecture argument. Defaults to x86_64; pass arm64 to verify the
+    ARM64 Spectre-mitigated libs are installed and the flags are emitted.
+
 .PARAMETER SconsExe
     SCons executable or command name. Defaults to scons.
 
@@ -46,6 +50,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$SconsPlatform = "windows",
+
+    [Parameter(Mandatory = $false)]
+    [ValidateSet('x86_64', 'arm64')][string]$Arch = "x86_64",
 
     [Parameter(Mandatory = $false)]
     [string]$SconsExe = "scons",
@@ -106,7 +113,7 @@ Push-Location -LiteralPath $Root
 try {
     $previousEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
-    $SconsOutput = @(& $SconsExe "platform=$SconsPlatform" "compiledb" "-Q" 2>&1 | ForEach-Object { $_.ToString() })
+    $SconsOutput = @(& $SconsExe "platform=$SconsPlatform" "arch=$Arch" "compiledb" "-Q" 2>&1 | ForEach-Object { $_.ToString() })
     $SconsExit = $LASTEXITCODE
     $ErrorActionPreference = $previousEap
 }
@@ -115,7 +122,7 @@ finally {
 }
 
 if ($SconsExit -ne 0) {
-    Write-HardeningError "scons platform=$SconsPlatform compiledb failed (exit $SconsExit); the flag set could not be read."
+    Write-HardeningError "scons platform=$SconsPlatform arch=$Arch compiledb failed (exit $SconsExit); the flag set could not be read."
     foreach ($line in ($SconsOutput | Select-Object -Last 20)) {
         if ($line.Trim()) { Write-Output ("[hardening]   " + $line.TrimEnd()) }
     }

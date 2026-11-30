@@ -43,11 +43,13 @@ jobs:
       # ADDON_BINARY_ARCH_SUFFIX in SConstruct. Referenced as
       # $ADDON_BINARY_STEM and $ADDON_BINARY_ARCH_SUFFIX in the bash steps.
       ADDON_BINARY_STEM: dsgd
-      ADDON_BINARY_ARCH_SUFFIX: "_64"
+      # The windows-11-arm leg produces dsgd_arm64*.dll; every other matrix leg
+      # keeps the historical _64 stem (macOS universal included).
+      ADDON_BINARY_ARCH_SUFFIX: ${{ matrix.os == 'windows-11-arm' && '_arm64' || '_64' }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest, windows-11-arm]
     
     steps:
       - name: Checkout repository
@@ -101,8 +103,13 @@ jobs:
               BIN="Godot.app/Contents/MacOS/Godot"
               ;;
             Windows)
-              FILE="Godot_v4.7.2-stable_win64.exe.zip"
-              BIN="Godot_v4.7.2-stable_win64_console.exe"
+              if [ "${{ runner.arch }}" = "ARM64" ]; then
+                FILE="Godot_v4.7.2-stable_windows_arm64.exe.zip"
+                BIN="Godot_v4.7.2-stable_windows_arm64_console.exe"
+              else
+                FILE="Godot_v4.7.2-stable_win64.exe.zip"
+                BIN="Godot_v4.7.2-stable_win64_console.exe"
+              fi
               ;;
           esac
           if [ ! -f godot.zip ]; then
@@ -138,6 +145,21 @@ jobs:
         shell: bash
         run: echo "SCONS_CACHE_ENTRIES=$(find .scons-cache -type f 2>/dev/null | wc -l | tr -d ' ')" >> "$GITHUB_ENV"
 
+      - name: Verify native ARM64 Python (Windows ARM64)
+        # The windows-11-arm image ships native ARM64 Python. Fail loudly if an
+        # emulated x64 interpreter is on PATH: SCons would then build x64 DLLs
+        # that an ARM64 Godot cannot load, surfacing much later as a confusing
+        # GDExtension load error rather than a clear toolchain problem.
+        if: matrix.os == 'windows-11-arm'
+        shell: bash
+        run: |
+          MACHINE=$(python -c "import platform; print(platform.machine())")
+          echo "Python platform.machine()=$MACHINE"
+          case "$MACHINE" in
+            ARM64|arm64|AARCH64|aarch64) ;;
+            *) echo "ERROR: native ARM64 Python required on windows-11-arm"; exit 1 ;;
+          esac
+
       - name: Build extension and tests
         id: build
         # Do not hardcode arch= here: macos-latest is arm64 and passing x86_64
@@ -145,7 +167,10 @@ jobs:
         # TOML build.args which have no arch, defaulting to universal on macOS).
         # Leaving arch unset lets SCons select the host architecture so both
         # this step and the gdextest run step agree on the output path and no
-        # rebuild is needed.
+        # rebuild is needed. The windows-11-arm leg relies on the same native
+        # detection: the guard step above fails if Python reports an emulated
+        # x64 machine, so SCons and gdextest.py both select arm64 without an
+        # explicit arch= flag.
         # NOTE: keep these flags identical to [gdextest.build] args in
         # .gdextest.toml. The test step re-invokes scons with the TOML args;
         # any extra flag here (e.g. debug_symbols=no) changes the build

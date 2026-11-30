@@ -3,6 +3,10 @@ version = "1"
 minimum_required_godot_version = "4.5"
 
 [gdextest.tests]
+# The libdeflate x86 glob mirrors the main SConstruct source set. An ARM64 test
+# build must swap it for thirdparty/libdeflate/lib/arm/*.c; SConstruct applies
+# that swap for both source-discovery paths: gdextest_SOURCES from the CLI and
+# this TOML's own resolution on a local -IncludeTests build.
 sources = ["tests/**/*.cpp", "src/register_types.cpp", "src/formats/*.cpp", "src/compression/*.cpp", "src/core/*.cpp", "src/integration/*.cpp", "src/platform/win32/*.cpp", "src/platform/fallback/*.cpp", "thirdparty/gdeflate/*.cpp", "thirdparty/libdeflate/lib/*.c", "thirdparty/libdeflate/lib/x86/*.c", "thirdparty/monocypher/*.c"]
 exclude = ["tests/helpers/**"]
 # NOTE: code under test must compile INTO the test library.

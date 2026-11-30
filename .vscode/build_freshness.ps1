@@ -230,10 +230,10 @@ function Get-TargetArtifact {
     if ($names.Count -eq 0) {
         # Fallback only: SConstruct names the debug output with the debug suffix.
         if ($Config -eq "template_debug") {
-            $names = @("dsgd_64.debug.dll")
+            $names = @("dsgd_64.debug.dll", "dsgd_arm64.debug.dll")
         }
         else {
-            $names = @("dsgd_64.dll")
+            $names = @("dsgd_64.dll", "dsgd_arm64.dll")
         }
     }
     return $names

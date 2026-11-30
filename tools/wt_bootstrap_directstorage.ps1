@@ -6,7 +6,9 @@
     thirdparty/directstorage/lib/x64/dstorage.lib and thirdparty/directstorage/bin/x64/*.dll
     are Microsoft EULA binaries and are gitignored, so a fresh worktree has neither and
     SConstruct refuses to link. This pre-start hook copies them from the primary worktree
-    instead of fetching again.
+    instead of fetching again. When the primary also has the arm64 import library and
+    runtime DLLs, they are seeded alongside x64; a missing arm64 set is optional because
+    x64-only checkouts remain valid.
 
     It is deliberately not interactive: worktree creation must never show a license
     window or accept a license on the user's behalf. If the primary has not fetched the
@@ -89,6 +91,21 @@ $pairs = @(
         Source = (Join-Path $primaryRoot 'thirdparty\directstorage\bin\x64\dstoragecore.dll')
         Destination = (Join-Path $worktreeRoot 'thirdparty\directstorage\bin\x64\dstoragecore.dll')
         Required = $false
+    },
+    [pscustomobject]@{
+        Source = (Join-Path $primaryRoot 'thirdparty\directstorage\lib\arm64\dstorage.lib')
+        Destination = (Join-Path $worktreeRoot 'thirdparty\directstorage\lib\arm64\dstorage.lib')
+        Required = $false
+    },
+    [pscustomobject]@{
+        Source = (Join-Path $primaryRoot 'thirdparty\directstorage\bin\arm64\dstorage.dll')
+        Destination = (Join-Path $worktreeRoot 'thirdparty\directstorage\bin\arm64\dstorage.dll')
+        Required = $false
+    },
+    [pscustomobject]@{
+        Source = (Join-Path $primaryRoot 'thirdparty\directstorage\bin\arm64\dstoragecore.dll')
+        Destination = (Join-Path $worktreeRoot 'thirdparty\directstorage\bin\arm64\dstoragecore.dll')
+        Required = $false
     }
 )
 
@@ -99,7 +116,7 @@ foreach ($pair in $pairs) {
             Write-Host "ERROR: Missing required DirectStorage file: $($pair.Source)" -ForegroundColor Red
             exit 1
         }
-        Write-Host "[wt] DirectStorage runtime DLL not present in the primary; skipping $($pair.Source)" -ForegroundColor DarkGray
+        Write-Host "[wt] Optional DirectStorage file not present in the primary; skipping $($pair.Source)" -ForegroundColor DarkGray
         continue
     }
 

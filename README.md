@@ -31,6 +31,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 | Platform | Target Architectures | Backend | Notes |
 | :--- | :--- | :--- | :--- |
 | Windows 10/11 | `x86_64` | DirectStorage + GPU GDeflate (D3D12) | BypassIO on NVMe + NTFS; standard I/O on other local volumes. Falls back to `SoftwareFallback` on non-D3D12 renderers. |
+| Windows 10/11 | `arm64` | DirectStorage + GPU GDeflate (D3D12) | Supported but untested: native ARM64 builds and per-architecture runtime DLL staging are in place, but the D3D12/DirectStorage GPU path has not been verified on ARM64 hardware. `SoftwareFallback` remains available on non-D3D12 renderers. |
 | Linux | `x86_64` | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
 | macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
 
@@ -67,7 +68,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 
 ## Building from Source
 
-**Prerequisites**: Git, Python 3.8+, SCons `>= 4.11`, and (on Windows) Visual Studio 2022/2026 Build Tools with the C++ workload and Windows 10/11 SDK.
+**Prerequisites**: Git, Python 3.8+, SCons `>= 4.11`, and (on Windows) Visual Studio 2022/2026 Build Tools with the C++ workload and Windows 10/11 SDK. Native Windows ARM64 builds also need the C++ ARM64/ARM64EC build tools and the ARM64 Spectre-mitigated libraries.
 
 ```powershell
 git submodule update --init --recursive
@@ -80,8 +81,17 @@ scons platform=windows target=template_release
 
 On Linux or macOS, pass `platform=linux` or `platform=macos` (no DirectStorage SDK fetch needed; builds `SoftwareFallback`). Compiled binaries are placed in `project/addons/directstorage_accelerator/bin/`.
 
+For Windows ARM64, pass `arch=arm64` (cross-compiles from an x64 host, builds natively on an ARM64 host):
+
+```powershell
+scons platform=windows arch=arm64 target=template_debug
+scons platform=windows arch=arm64 target=template_release
+```
+
+The DirectStorage runtime DLLs are installed under `bin/x64/` or `bin/arm64/` to match the host architecture, and extension binaries use the `dsgd_64*` or `dsgd_arm64*` stem.
+
 ## Roadmap
-- [ ] Windows on ARM support
+- [ ] Windows on ARM support (build and CI enablement in place; the D3D12/DirectStorage GPU path on ARM64 hardware is untested)
 - [ ] Support Embed PCK binary format
 - [ ] Zstd asset compression export for MacOS/Linux for faster CPU decompression
 - [ ] Full on GPU Zstd decompression support (DirectStorage 1.4)

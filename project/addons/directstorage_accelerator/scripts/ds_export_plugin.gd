@@ -41,11 +41,12 @@ var _policy: GDScript = _load_policy()
 ##
 ## Author: MediumEffort
 ## Description: Bundles imported .dstex texture files into one .dspkg archive
-## during project export. Native GDExtension binaries (dsgd_64.dll /
-## dsgd_64.debug.dll plus dstorage.dll / dstoragecore.dll) are placed flat
-## on the export root automatically by Godot's built-in GDExtension exporter
-## via the .gdextension [libraries] / [dependencies] mappings — no manual
-## DLL relocation is performed by this plugin.
+## during project export. Native GDExtension binaries (dsgd_<arch>.dll /
+## dsgd_<arch>.debug.dll plus the architecture-matched dstorage.dll and
+## dstoragecore.dll) are placed flat on the export root automatically by Godot's
+## built-in GDExtension exporter via the .gdextension [libraries] /
+## [dependencies] mappings — no manual DLL relocation is performed by this
+## plugin.
 
 const LOG_PREFIX: String = "[dsgd Exporter] "
 
@@ -678,7 +679,7 @@ func _resolve_dstex_path(path: String) -> String:
 ## NOTE: Godot does not let an EditorExportPlugin abort the core PCK/exe steps
 ## from _export_end(), so push_error() here marks the export as failed in the
 ## log but the remaining core steps still run outside this plugin's control.
-## Native DLLs (dsgd_64, dstorage) are exported flat by Godot itself.
+## Native DLLs (dsgd_<arch>, dstorage) are exported flat by Godot itself.
 func _export_end() -> void:
 	_sync_notice_files()
 	var dspkg_ok := true
@@ -755,7 +756,10 @@ func _export_end() -> void:
 
 
 func _has_runtime_dlls() -> bool:
-	return FileAccess.file_exists(ADDON_RUNTIME_BIN.path_join("dstorage.dll"))
+	# The runtime is staged per architecture. Presets without an explicit
+	# architecture feature keep the historical x64 default.
+	var arch := "arm64" if _export_features.has("arm64") else "x64"
+	return FileAccess.file_exists(ADDON_RUNTIME_BIN.path_join(arch).path_join("dstorage.dll"))
 
 
 ## The runtime is redistributed under Microsoft's license. Whenever runtime DLLs
@@ -828,7 +832,7 @@ func _sync_notice_files() -> void:
 	_notice_runtime_license(runtime_license_written)
 
 
-## Project license and the components inside dsgd_64.dll. Both describe the same
+## Project license and the components inside the native DSGD extension DLL. Both describe the same
 ## artifact, so they are one file; a reader never needs one without the other.
 static func _collect_dsgd_license_sections() -> Array[Dictionary]:
 	var sections: Array[Dictionary] = []
@@ -846,7 +850,7 @@ static func _collect_dsgd_license_sections() -> Array[Dictionary]:
 	if notices_data.is_empty():
 		push_warning(LOG_PREFIX + "Third-party notices are missing at '" + THIRD_PARTY_NOTICES_SOURCE + "'. Run a build to copy it from the repository root.")
 	else:
-		sections.append({"title": "Third-party components of dsgd_64.dll", "data": notices_data})
+		sections.append({"title": "Third-party components of the DSGD native library", "data": notices_data})
 	return sections
 
 
