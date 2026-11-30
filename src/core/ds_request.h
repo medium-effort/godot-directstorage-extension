@@ -33,6 +33,7 @@ public:
 	enum CompressionFormat {
 		COMPRESSION_NONE = 0,
 		COMPRESSION_GDEFLATE = 1,
+		COMPRESSION_ZSTD = 2,
 	};
 
 	enum DSDestinationType {

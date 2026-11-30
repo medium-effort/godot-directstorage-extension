@@ -97,7 +97,7 @@
 		<method name="set_compression_format">
 			<return type="void" />
 			<param index="0" name="format" type="int" enum="DSRequest.CompressionFormat" />
-			<description>Sets whether the source data is raw or GDeflate-compressed.</description>
+			<description>Sets whether the source data is raw, GDeflate-compressed, or Zstd-compressed. Zstd requests are decoded by the software fallback backend only.</description>
 		</method>
 		<method name="set_destination_buffer">
 			<return type="void" />
@@ -176,7 +176,7 @@
 			An arbitrary [int] tag assigned to this request used for batch cancellation via [method DSContext.cancel_requests_with_tag].
 		</member>
 		<member name="compression_format" type="int" setter="set_compression_format" getter="get_compression_format" enum="DSRequest.CompressionFormat" default="0">
-			The compression format of the source data ([code]COMPRESSION_NONE[/code] or [code]COMPRESSION_GDEFLATE[/code]).
+			The compression format of the source data ([code]COMPRESSION_NONE[/code], [code]COMPRESSION_GDEFLATE[/code], or [code]COMPRESSION_ZSTD[/code]).
 		</member>
 		<member name="destination_buffer" type="PackedByteArray" setter="set_destination_buffer" getter="get_destination_buffer" default="PackedByteArray()">
 			The destination memory buffer where decompressed or raw uncompressed bytes are written when [member destination_type] is [constant DESTINATION_MEMORY].
@@ -239,6 +239,9 @@
 		</constant>
 		<constant name="COMPRESSION_GDEFLATE" value="1" enum="CompressionFormat">
 			Data is compressed with GPUOpen/NVIDIA GDeflate tile format.
+		</constant>
+		<constant name="COMPRESSION_ZSTD" value="2" enum="CompressionFormat">
+			Data is compressed with a single Zstandard frame. Only supported by the software fallback backend; a DirectStorage 1.3 queue must fail closed instead of treating the payload as uncompressed.
 		</constant>
 		<constant name="DESTINATION_MEMORY" value="0" enum="DSDestinationType">
 			Destination is a CPU system memory buffer ([member destination_buffer]).
