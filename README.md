@@ -45,7 +45,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 | Platform | Target Architectures | Backend | Notes |
 | :--- | :--- | :--- | :--- |
 | Windows 10/11 | `x86_64` | DirectStorage + GPU GDeflate (D3D12) | BypassIO on NVMe + NTFS; standard I/O on other local volumes. Falls back to `SoftwareFallback` on non-D3D12 renderers. |
-| Windows 10/11 | `arm64` | DirectStorage + GPU GDeflate (D3D12) | Supported but untested: native ARM64 builds and per-architecture runtime DLL staging are in place, but the D3D12/DirectStorage GPU path has not been verified on ARM64 hardware. `SoftwareFallback` remains available on non-D3D12 renderers. |
+| Windows 10/11 | `arm64` | DirectStorage + GPU GDeflate (D3D12) | Supported but hardware-untested: native ARM64 builds, per-architecture runtime DLL staging, and D3D12/Win32DirectStorage backend initialization are CI-smoked under WARP. GPU GDeflate decompression and real NVMe/BypassIO behavior have not been verified on ARM64 hardware; `SoftwareFallback` remains available on non-D3D12 renderers. |
 | Linux | `x86_64` | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
 | macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
 
@@ -105,7 +105,7 @@ scons platform=windows arch=arm64 target=template_release
 The DirectStorage runtime DLLs are installed under `bin/x64/` or `bin/arm64/` to match the host architecture, and extension binaries use the `dsgd_64*` or `dsgd_arm64*` stem.
 
 ## Roadmap
-- [ ] Windows on ARM support (build and CI enablement in place; the D3D12/DirectStorage GPU path on ARM64 hardware is untested)
+- [ ] Windows on ARM support (build, CI, and a WARP backend-init smoke are in place; GPU decompression and hardware behavior on ARM64 remain untested)
 - [ ] Support Embed PCK binary format
 - [ ] Zstd asset compression export for MacOS/Linux for faster CPU decompression
 - [ ] Full on GPU Zstd decompression support (DirectStorage 1.4)
