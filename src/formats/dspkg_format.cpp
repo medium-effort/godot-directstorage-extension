@@ -1418,11 +1418,18 @@ Error DSPkg::finalize() {
 				}
 				PackedByteArray frame;
 				if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD)) {
+#if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 					const Error err = zstd_codec::compress(footprint.ptr(), static_cast<size_t>(uncomp_size), repack_level, frame);
 					if (err != OK) {
 						all_shrink = false;
 						break;
 					}
+#else
+					// No encoder in game runtimes. set_repack_compression_format
+					// rejects a Zstd target before finalize reaches this point.
+					all_shrink = false;
+					break;
+#endif
 				} else {
 					frame = repack_encoder->compress_serial(footprint, std::clamp(repack_level, 1, 12));
 				}
