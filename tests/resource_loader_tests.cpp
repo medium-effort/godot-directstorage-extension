@@ -2044,6 +2044,70 @@ GDEX_TEST_T(loader, gpu_failed_upload_defers_rid_release, TAG_INTEGRATION) {
 #endif
 }
 
+GDEX_TEST_T(loader, layered_gpu_failed_upload_defers_rid_release, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The flush-submission seam is compiled out of release builds.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+		GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver).");
+	}
+	if (!loader_worker_gate_d3d12()) {
+		GDEX_SKIP("No live D3D12 RenderingDevice (headless or non-D3D12 driver).");
+	}
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	if (rs == nullptr || !rs->is_on_render_thread()) {
+		GDEX_SKIP("Loader GPU branch requires the render thread.");
+	}
+	godot::RenderingDevice *rd = rs->get_rendering_device();
+
+	const char *dstex_path = "user://gdextest_loader_layered_failed_gpu_release.dstex";
+	ctx.add_teardown([ds, dstex_path]() {
+		ds->shutdown_ds();
+		remove_user_file(dstex_path);
+		ds->initialize_ds();
+	});
+	GDEX_ASSERT_TRUE(write_layered_loader_dstex(dstex_path));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	ds->_debug_skip_next_flush_submission_for_testing();
+
+	godot::Variant result = loader->_load(godot::String(dstex_path), godot::String(""), false, godot::ResourceLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> texture(result);
+	GDEX_ASSERT_TRUE(texture.is_valid());
+
+	const godot::RID failed_rid = loader->_debug_last_failed_gpu_rid_for_testing();
+	GDEX_ASSERT_TRUE(failed_rid.is_valid());
+	// The premise: at the release decision the backend still reported it in use.
+	GDEX_EXPECT_TRUE(loader->_debug_last_failed_gpu_rid_was_in_flight_for_testing());
+
+	// Released, not destroyed, while a backend slot still owns it.
+	GDEX_EXPECT_TRUE(rd->texture_is_valid(failed_rid));
+
+	// ... and retired rather than leaked once the fence has and the queue drains.
+	ds->flush_batch();
+	ds->wait_for_completion(5000);
+	ds->collect_completed_results();
+	godot::DSTextureCache::flush_deferred_rid_releases(true);
+	GDEX_EXPECT_FALSE(rd->texture_is_valid(failed_rid));
+#endif
+#else
+	(void)ctx;
+	GDEX_SKIP("Win32 backend is excluded from the test build on non-Windows.");
+#endif
+}
+
 // --- Archive lookups must not wait behind another thread's archive I/O ---------
 //
 // The loader keeps one parsed archive per process and guards the cache with

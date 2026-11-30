@@ -1251,11 +1251,15 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 					}
 				}
 			}
-			// A failed upload leaves the RID owned by the backend. Never free a
-			// destination that a partially staged batch still claims.
-			if (ds_ctx == nullptr || !ds_ctx->is_resource_in_flight(tex_rid)) {
-				DSTextureCache::release_owned_rid(tex_rid);
-			}
+			// A failed upload leaves the RID owned by the backend. release_owned_rid()
+			// re-tests in-flight, frees inline on the render thread when no request
+			// targets it, and otherwise defers to the evict queue that drains once the
+			// governing fence retires. Never duplicate that re-test here.
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			debug_last_failed_gpu_rid = tex_rid;
+			debug_last_failed_gpu_rid_in_flight = ds_ctx != nullptr && ds_ctx->is_resource_in_flight(tex_rid);
+#endif
+			DSTextureCache::release_owned_rid(tex_rid);
 		}
 	}
 
