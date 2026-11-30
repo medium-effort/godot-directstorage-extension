@@ -412,6 +412,10 @@ jobs:
           path: test-results.xml
           reporter: java-junit
           fail-on-error: false
+          # dorny defaults to collapsed: auto, which expands the whole report
+          # whenever any test fails and leaves no toggle. Always collapse here;
+          # the post-processing step below then leaves these blocks untouched.
+          collapsed: always
 
       - name: Add GUT summary heading
         if: always() && hashFiles('project/gut-results.xml') != ''
@@ -426,6 +430,10 @@ jobs:
           path: project/gut-results.xml
           reporter: java-junit
           fail-on-error: false
+          # dorny defaults to collapsed: auto, which expands the whole report
+          # whenever any test fails and leaves no toggle. Always collapse here;
+          # the post-processing step below then leaves these blocks untouched.
+          collapsed: always
 
       - name: Collapse failed test report summaries
         if: always() && (hashFiles('test-results.xml') != '' || hashFiles('project/gut-results.xml') != '')

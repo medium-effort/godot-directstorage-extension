@@ -14,12 +14,14 @@ from typing import List, Tuple
 # captured through tee, so the escapes would otherwise prefix every marker.
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
-# Failing-test marker emitted by gdextest; the indented lines below it carry
-# the file:line assertions that failed. Self-contained: never backtrack into
-# the preceding suite output for compiler-style context.
-TEST_FAILURE_PATTERN = re.compile(r"^\s*(?:❌|\[\s*FAILED\s*\])")
-TEST_FAILURE_SUMMARY_HEADER = re.compile(r"^\s*\[\s*FAILED\s*\]\s+\d+\s+tests?,\s+listed below:")
-TEST_RESULT_LINE = re.compile(r"^\s*\[(?:\s*(?:RUN|OK|FAILED|PASSED|SKIPPED)\s*|[-=]{4,})\]")
+# Failing-test markers from gdextest ([FAILED]/❌) and GUT ([Failed]:).
+# Case-insensitive: GUT uses mixed case, and a case-sensitive pattern made the
+# extractor fall back to generic ERROR: lines, quoting expected engine errors
+# instead of the real assertion. Indented detail lines below a marker carry
+# the file:line, so these blocks stay self-contained.
+TEST_FAILURE_PATTERN = re.compile(r"^\s*(?:❌|\[\s*FAILED\s*\])", re.IGNORECASE)
+TEST_FAILURE_SUMMARY_HEADER = re.compile(r"^\s*\[\s*FAILED\s*\]\s+\d+\s+tests?,\s+listed below:", re.IGNORECASE)
+TEST_RESULT_LINE = re.compile(r"^\s*\[(?:\s*(?:RUN|OK|FAILED|PASSED|SKIPPED)\s*|[-=]{4,})\]", re.IGNORECASE)
 
 # Patterns that indicate an actual error line
 ERROR_PATTERNS = [
@@ -27,6 +29,7 @@ ERROR_PATTERNS = [
     re.compile(r"\b(error C\d+|error LNK\d+):", re.IGNORECASE),          # MSVC
     re.compile(r"^\s*clang(\+\+)?: error:", re.IGNORECASE),              # Clang driver
     re.compile(r"^\s*scons:\s*\*\*\*\s*\[.*\]\s*Error\s+\d+", re.IGNORECASE), # SCons target error
+    re.compile(r"^\[SCons\] ERROR:", re.IGNORECASE),                     # SConstruct validation abort
     re.compile(r"^\s*SCRIPT ERROR:", re.IGNORECASE),                     # Godot GDScript
     re.compile(r"^\s*ERROR:\s"),                                         # Godot engine error
     TEST_FAILURE_PATTERN,                                                # gdextest failing test
@@ -88,6 +91,9 @@ def is_continuation_line(line: str) -> bool:
         return True
     # MSVC continuation: '  see reference to ...' or '  while compiling ...'
     if line.startswith("        ") or line.startswith("\t"):
+        return True
+    # SConstruct validation detail: '[SCons]   - key: expected ..., found ...'
+    if re.match(r"^\[SCons\]\s+-", line):
         return True
     return False
 
@@ -193,6 +199,11 @@ def extract_error_blocks(log_content: str, max_blocks: int = 20, kind: str = "bu
                 merged_spans.append((s, e))
 
     blocks = ["".join(lines[s:e]).rstrip() for s, e in merged_spans]
+    if kind == "test":
+        # GUT repeats every failure in its run summary; keep one copy so the
+        # heading reports the real number of distinct failing test blocks.
+        blocks = list(dict.fromkeys(blocks))
+        total_errors = len(blocks)
     return (blocks, total_errors)
 
 

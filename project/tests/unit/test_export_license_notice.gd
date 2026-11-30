@@ -11,7 +11,7 @@ func test_dsgd_notice_header_includes_source_url_and_is_deterministic() -> void:
 
 	assert_has(titles, "DSGD license (MPL-2.0)")
 	assert_has(titles, "DSGD runtime GDScript license (MIT)")
-	assert_has(titles, "Third-party components of dsgd_64.dll")
+	assert_has(titles, "Third-party components of the DSGD native library")
 
 	var dsgd_header: PackedStringArray = ExportPlugin._notice_header("DSGD - license and notices", sections, true)
 	var dsgd_header_text: String = "\n".join(dsgd_header)
