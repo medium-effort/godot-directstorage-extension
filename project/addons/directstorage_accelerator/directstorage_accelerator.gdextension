@@ -10,6 +10,9 @@ reloadable = true
 windows.editor.x86_64 = "bin/dsgd_64.debug.dll"
 windows.debug.x86_64 = "bin/dsgd_64.debug.dll"
 windows.release.x86_64 = "bin/dsgd_64.dll"
+windows.editor.arm64 = "bin/dsgd_arm64.debug.dll"
+windows.debug.arm64 = "bin/dsgd_arm64.debug.dll"
+windows.release.arm64 = "bin/dsgd_arm64.dll"
 linux.editor.x86_64 = "bin/libdsgd_64.debug.so"
 linux.debug.x86_64 = "bin/libdsgd_64.debug.so"
 linux.release.x86_64 = "bin/libdsgd_64.so"
@@ -18,6 +21,9 @@ macos.debug = "bin/libdsgd_64.debug.dylib"
 macos.release = "bin/libdsgd_64.dylib"
 
 [dependencies]
-windows.editor.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
-windows.debug.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
-windows.release.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
+windows.editor.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}
+windows.debug.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}
+windows.release.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}
+windows.editor.arm64 = {"bin/arm64/dstorage.dll": "", "bin/arm64/dstoragecore.dll": ""}
+windows.debug.arm64 = {"bin/arm64/dstorage.dll": "", "bin/arm64/dstoragecore.dll": ""}
+windows.release.arm64 = {"bin/arm64/dstorage.dll": "", "bin/arm64/dstoragecore.dll": ""}

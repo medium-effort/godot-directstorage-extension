@@ -18,6 +18,8 @@ ARCHIVE_PREFIX = "addons/directstorage_accelerator"
 CANONICAL_BINARIES = (
     "dsgd_64.debug.dll",
     "dsgd_64.dll",
+    "dsgd_arm64.debug.dll",
+    "dsgd_arm64.dll",
     "libdsgd_64.debug.so",
     "libdsgd_64.so",
     "libdsgd_64.debug.dylib",
@@ -259,7 +261,7 @@ def main() -> int:
     parser.add_argument(
         "--allow-partial",
         action="store_true",
-        help="Allow packing a subset of the 6 canonical binaries (for local single-OS smoke tests).",
+        help="Allow packing a subset of the 8 canonical binaries (for local single-OS smoke tests).",
     )
     parser.add_argument(
         "--write-sha256",

@@ -561,10 +561,14 @@ if ($NewestTestInput -and $NewestTestInput.LastWriteTime -gt $TestDll.LastWriteT
     Show-StepFailure -Step "Step [2/5] Fixture" -Message ("Stale test library: {0} ({1:yyyy-MM-dd HH:mm:ss}) is older than {2} ({3:yyyy-MM-dd HH:mm:ss}). Rebuild with .vscode/build_remote.ps1 -IncludeTests." -f $TestDll.Name, $TestDll.LastWriteTime, $newestRel, $NewestTestInput.LastWriteTime) -Code 1
 }
 Write-VerboseHost "Using test library: $($TestDll.FullName)" -ForegroundColor DarkGray
+# gdextest encodes the architecture in the DLL name (windows.debug.<arch>).
+# Derive the fixture manifest key from that name instead of hardcoding x86_64.
+$LibraryArch = if ($TestDll.Name -match '\.arm64\.') { 'arm64' } else { 'x86_64' }
+$LibraryKey = "windows.debug.$LibraryArch"
 if ($Verbose) {
-    & python extern/gdextest/tools/generate_fixture.py --project-root $FixtureRoot --library $TestDll.FullName --godot-version 4.7 --library-key windows.debug.x86_64 --project-name "$FixtureProjectName" --scan-timeout-ms 30000
+    & python extern/gdextest/tools/generate_fixture.py --project-root $FixtureRoot --library $TestDll.FullName --godot-version 4.7 --library-key $LibraryKey --project-name "$FixtureProjectName" --scan-timeout-ms 30000
 } else {
-    $fixtureOut = & python extern/gdextest/tools/generate_fixture.py --project-root $FixtureRoot --library $TestDll.FullName --godot-version 4.7 --library-key windows.debug.x86_64 --project-name "$FixtureProjectName" --scan-timeout-ms 30000 2>&1
+    $fixtureOut = & python extern/gdextest/tools/generate_fixture.py --project-root $FixtureRoot --library $TestDll.FullName --godot-version 4.7 --library-key $LibraryKey --project-name "$FixtureProjectName" --scan-timeout-ms 30000 2>&1
 }
 if ($LASTEXITCODE -ne 0) {
     if (-not $Verbose -and $fixtureOut) {

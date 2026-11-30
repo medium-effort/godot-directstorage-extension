@@ -1,6 +1,6 @@
 # Cross-platform release build and addon packaging workflow.
-# Produces keyless binaries for Windows (x86_64), Linux (x86_64), and
-# macOS (Universal x86_64 + arm64), verifies licensing and doc_classes,
+# Produces keyless binaries for Windows (x86_64 and arm64), Linux (x86_64),
+# and macOS (Universal x86_64 + arm64), verifies licensing and doc_classes,
 # and packs dsgd-<version>.zip + .sha256 via tools/pack_addon.py.
 
 name: Release Addon
@@ -49,6 +49,11 @@ jobs:
             bin_debug: project/addons/directstorage_accelerator/bin/dsgd_64.debug.dll
             bin_release: project/addons/directstorage_accelerator/bin/dsgd_64.dll
             scons_extra: ''
+          - os: windows-11-arm
+            artifact_name: bin-windows-arm64
+            bin_debug: project/addons/directstorage_accelerator/bin/dsgd_arm64.debug.dll
+            bin_release: project/addons/directstorage_accelerator/bin/dsgd_arm64.dll
+            scons_extra: 'arch=arm64'
           - os: ubuntu-22.04
             artifact_name: bin-linux
             bin_debug: project/addons/directstorage_accelerator/bin/libdsgd_64.debug.so

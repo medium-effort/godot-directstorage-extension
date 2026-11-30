@@ -3404,7 +3404,16 @@ PackedStringArray Win32Backend::get_runtime_search_dirs() {
 	if (ps) {
 		String addon_bin = ps->globalize_path("res://addons/directstorage_accelerator/bin");
 		if (!addon_bin.is_empty()) {
+#if defined(_M_ARM64)
+			// Never offer an x64 DLL to an ARM64 editor: LoadLibraryExW would
+			// fail with ERROR_BAD_EXE_FORMAT and the runtime probe would
+			// inspect the wrong dstoragecore.dll.
+			dirs.push_back(addon_bin.path_join("arm64"));
+#elif defined(_M_X64)
+			dirs.push_back(addon_bin.path_join("x64"));
+#else
 			dirs.push_back(addon_bin);
+#endif
 		}
 	}
 	OS *os = OS::get_singleton();

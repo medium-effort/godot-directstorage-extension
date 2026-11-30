@@ -51,8 +51,13 @@ project/addons/directstorage_accelerator/.migration_backup/
 # "Fetch DirectStorage Runtime").
 thirdparty/directstorage/bin/x64/*.dll
 thirdparty/directstorage/lib/x64/*.lib
+thirdparty/directstorage/bin/arm64/*.dll
+thirdparty/directstorage/lib/arm64/*.lib
 project/addons/directstorage_accelerator/bin/dstorage.dll
 project/addons/directstorage_accelerator/bin/dstoragecore.dll
+# Architecture-separated runtime DLLs (Option A layout).
+project/addons/directstorage_accelerator/bin/x64/dstorage*.dll
+project/addons/directstorage_accelerator/bin/arm64/dstorage*.dll
 
 # ==============================================================================
 # Godot Runtime Cache, Imports & Project Outputs
