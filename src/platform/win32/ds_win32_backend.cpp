@@ -4292,6 +4292,15 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		}
 		return false;
 	};
+	// DirectStorage 1.3 has no Zstd compression format. Fail closed before any
+	// other gate, including an uninitialized backend, so a Zstd payload can
+	// never fall through the binary GDEFLATE checks below and be staged as
+	// COMPRESSION_NONE.
+	if (p_request.is_valid() && p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+		return reject(p_request,
+				"Win32Backend: COMPRESSION_ZSTD is unsupported by DirectStorage 1.3; use the software fallback backend or a DS 1.4 runtime.",
+				EnqueueOutcome::TERMINAL);
+	}
 	if (!accepting_requests.load() || p_request.is_null() || !factory) {
 		if (p_request.is_valid()) {
 			return reject(p_request,

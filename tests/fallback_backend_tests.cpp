@@ -3,6 +3,7 @@
 #include "core/ds_profiler.h"
 #include "platform/fallback/ds_fallback_backend.h"
 #include "compression/gdeflate_compressor.h"
+#include "compression/zstd_codec.h"
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
@@ -200,6 +201,98 @@ GDEX_TEST_T(fallback_gdeflate_guard, legal_stream_still_decompresses, TAG_UNIT) 
     GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), kTileSize);
     GDEX_EXPECT_TRUE(req->get_destination_buffer_ref() == original);
 }
+
+#if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+namespace {
+
+godot::Ref<godot::DSRequest> make_zstd_request(const char *p_path, int64_t p_size,
+        int64_t p_uncompressed_size) {
+    godot::Ref<godot::DSRequest> req;
+    req.instantiate();
+    req->set_file_path(godot::String(p_path));
+    req->set_offset(0);
+    req->set_size(p_size);
+    req->set_uncompressed_size(p_uncompressed_size);
+    req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+    return req;
+}
+
+godot::PackedByteArray make_zstd_compressible_payload(int64_t p_size) {
+    godot::PackedByteArray original;
+    original.resize(p_size);
+    for (int64_t i = 0; i < p_size; i++) {
+        original[i] = static_cast<uint8_t>((i / 97) % 11);
+    }
+    return original;
+}
+
+} // namespace
+
+// Zstd is decoded by the software fallback with the same synchronous entry
+// points as GDeflate. This is the anti-over-tightening control leg.
+GDEX_TEST_T(fallback_zstd, legal_frame_decompresses, TAG_UNIT) {
+    const int64_t kSize = kTileSize;
+    const godot::PackedByteArray original = make_zstd_compressible_payload(kSize);
+    godot::PackedByteArray compressed;
+    GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(original.ptr(),
+                    static_cast<size_t>(kSize), 3, compressed)),
+            static_cast<int64_t>(godot::OK));
+
+    const char *kPath = "user://gdextest_fallback_zstd_legal.bin";
+    GDEX_ASSERT_TRUE(write_bytes(kPath, compressed));
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req = make_zstd_request(kPath, compressed.size(), kSize);
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), kSize);
+    GDEX_EXPECT_TRUE(req->get_destination_buffer_ref() == original);
+}
+
+// Declared output above the container cap must be rejected before resize.
+GDEX_TEST_T(fallback_zstd, hostile_size_rejected_before_resize, TAG_UNIT) {
+    const char *kPath = "user://gdextest_fallback_zstd_cap.bin";
+    const godot::PackedByteArray payload = make_zstd_compressible_payload(256);
+    GDEX_ASSERT_TRUE(write_bytes(kPath, payload));
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req = make_zstd_request(kPath, payload.size(), static_cast<int64_t>(kCapPlusOne));
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), static_cast<int64_t>(0));
+    GDEX_EXPECT_TRUE(req->get_error_message().find("512 MiB") != -1);
+}
+
+// A payload that is not a Zstd frame must fail before any allocation.
+GDEX_TEST_T(fallback_zstd, corrupt_frame_rejected_before_resize, TAG_UNIT) {
+    const char *kPath = "user://gdextest_fallback_zstd_corrupt.bin";
+    godot::PackedByteArray payload;
+    payload.resize(32);
+    for (int64_t i = 0; i < payload.size(); i++) {
+        payload[i] = 0xff;
+    }
+    GDEX_ASSERT_TRUE(write_bytes(kPath, payload));
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req = make_zstd_request(kPath, payload.size(), kTileSize);
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), static_cast<int64_t>(0));
+    GDEX_EXPECT_TRUE(req->get_error_message().find("bad frame magic") != -1);
+}
+#endif
 
 // A cached input handle must not outlive the batch that opened it. The control
 // leg proves the delete probe succeeds with no cache outstanding; the batch leg

@@ -23,6 +23,7 @@
 #include "TileStream.h"
 #include "../../compression/gdeflate_decompressor.h"
 #include "../../compression/gdeflate_parallel.h"
+#include "../../compression/zstd_codec.h"
 #include "../../formats/dstex_format.h"
 
 namespace godot {
@@ -63,6 +64,10 @@ struct FallbackBackend::WorkerScratch {
 	// Batch whose handles are cached here; 0 means none yet. Async batch ids
 	// start at 1 (submit_async, next_async_batch_id), so 0 is a safe sentinel.
 	uint64_t batch_id = 0;
+	// One reusable Zstd decoding context per worker. Created lazily on the first
+	// Zstd request so workers that never see Zstd pay no allocation. Freed when
+	// the worker exits, never shared across threads.
+	zstd_codec::DecodeContext *zstd_dctx = nullptr;
 };
 
 FallbackBackend::FallbackBackend() {
@@ -197,6 +202,10 @@ void FallbackBackend::worker_thread_func() {
 		}
 		if (stopping) {
 			clear_worker_file_cache(scratch);
+			if (scratch.zstd_dctx != nullptr) {
+				zstd_codec::free_decode_context(scratch.zstd_dctx);
+				scratch.zstd_dctx = nullptr;
+			}
 			return;
 		}
 
@@ -450,6 +459,61 @@ bool FallbackBackend::process_request(Ref<DSRequest> p_request, WorkerScratch *p
 		if (!ok) {
 			p_request->set_status(DSRequest::STATUS_FAILED);
 			p_request->set_error_message("FallbackBackend: CPU GDeflate decompression failed.");
+			return false;
+		}
+	} else if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+		// Same post-I/O cancellation re-check as the GDeflate branch: the tag
+		// may have been cancelled while the payload was being read.
+		if (should_drop_request(p_request, true)) {
+			return false;
+		}
+		if (static_cast<uint64_t>(uncompressed_size) > DSTEX_MAX_TOTAL_BYTES) {
+			p_request->set_status(DSRequest::STATUS_FAILED);
+			p_request->set_error_message("FallbackBackend: Zstd output size " + String::num_uint64(uncompressed_size) + " exceeds the 512 MiB limit.");
+			return false;
+		}
+		// Validate the frame before sizing the destination, mirroring the
+		// GDeflate stream predicate so a corrupt payload cannot cause a large
+		// allocation that only fails afterwards.
+		String frame_error;
+		if (zstd_codec::validate_frame(raw_bytes.ptr(), static_cast<size_t>(raw_bytes.size()),
+					static_cast<uint64_t>(uncompressed_size), &frame_error) != OK) {
+			p_request->set_status(DSRequest::STATUS_FAILED);
+			p_request->set_error_message("FallbackBackend: Invalid Zstd frame: " + frame_error);
+			return false;
+		}
+		PackedByteArray &dest = p_request->get_destination_buffer_ref();
+		if (dest.size() != static_cast<int64_t>(uncompressed_size)) {
+			dest.resize(static_cast<int64_t>(uncompressed_size));
+		}
+		if (dest.size() == 0) {
+			p_request->set_status(DSRequest::STATUS_FAILED);
+			p_request->set_error_message("FallbackBackend: Destination buffer unallocated for Zstd decompression.");
+			return false;
+		}
+
+		// Async workers reuse their own context; the synchronous path uses a
+		// short-lived one that is freed before returning.
+		zstd_codec::DecodeContext *context = nullptr;
+		bool owns_context = false;
+		if (p_scratch != nullptr) {
+			if (p_scratch->zstd_dctx == nullptr) {
+				p_scratch->zstd_dctx = zstd_codec::create_decode_context();
+			}
+			context = p_scratch->zstd_dctx;
+		} else {
+			context = zstd_codec::create_decode_context();
+			owns_context = true;
+		}
+		String zstd_error;
+		const Error result = zstd_codec::decompress(context, raw_bytes.ptr(), static_cast<size_t>(raw_bytes.size()),
+				dest.ptrw(), static_cast<size_t>(dest.size()), static_cast<uint64_t>(uncompressed_size), &zstd_error);
+		if (owns_context) {
+			zstd_codec::free_decode_context(context);
+		}
+		if (result != OK) {
+			p_request->set_status(DSRequest::STATUS_FAILED);
+			p_request->set_error_message("FallbackBackend: CPU Zstd decompression failed: " + zstd_error);
 			return false;
 		}
 	} else {

@@ -333,6 +333,32 @@ GDEX_TEST_T(win32_remediation, uninitialized_backend_contracts, TAG_UNIT) {
 #endif
 }
 
+// DirectStorage 1.3 has no Zstd format. The guard must win over every other
+// refusal path, including an uninitialized backend, so a Zstd payload can never
+// fall through the binary GDEFLATE checks and be staged as COMPRESSION_NONE.
+GDEX_TEST_T(win32_remediation, zstd_request_fails_closed, TAG_UNIT) {
+#ifdef _WIN32
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+
+    godot::Ref<godot::DSRequest> req = make_dummy_request("user://gdextest_zstd_failclosed.bin");
+    req->set_size(256);
+    req->set_uncompressed_size(256);
+    req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+
+    godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::STAGED;
+    GDEX_EXPECT_FALSE(backend->enqueue_request(req, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome),
+            static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::TERMINAL));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_TRUE(req->get_error_message().find("COMPRESSION_ZSTD is unsupported") != -1);
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
 GDEX_TEST_T(win32_remediation, storage_media_classification, TAG_UNIT) {
 #ifdef _WIN32
     using Media = godot::Win32Backend::StorageMediaClass;
