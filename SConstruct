@@ -535,6 +535,7 @@ include_paths = [
     "thirdparty/gdeflate",
     "thirdparty/libdeflate",
     "thirdparty/libdeflate/lib",
+    "thirdparty/zstd",
 ]
 if env["platform"] == "windows":
     include_paths.append("thirdparty/directstorage/include")
@@ -768,6 +769,19 @@ thirdparty_sources = (
     Glob("thirdparty/libdeflate/lib/*.c") +
     Glob("thirdparty/libdeflate/lib/x86/*.c")
 )
+
+# Zstd v1.5.7 (pinned vendored copy). The decompressor is in every target so
+# FallbackBackend can read Zstd payloads on non-Windows platforms. The encoder
+# is editor/debug-only: DSGD_ENABLE_ZSTD_COMPRESSOR is defined there and not in
+# template_release, so shipped game runtimes never carry compression code.
+zstd_sources = (
+    Glob("thirdparty/zstd/common/*.c") +
+    Glob("thirdparty/zstd/decompress/*.c")
+)
+if env["target"] != "template_release":
+    env.Append(CPPDEFINES=["DSGD_ENABLE_ZSTD_COMPRESSOR"])
+    zstd_sources += Glob("thirdparty/zstd/compress/*.c")
+thirdparty_sources += zstd_sources
 
 monocypher_sources = Glob("thirdparty/monocypher/monocypher.c")
 if env["platform"] == "windows":
