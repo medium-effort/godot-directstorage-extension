@@ -405,7 +405,7 @@ jobs:
         run: echo "### gdextest (C++ Native Tests)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish gdextest report (GitHub Annotations)
-        uses: dorny/test-reporter@v1
+        uses: dorny/test-reporter@v3.2.0
         if: always() && hashFiles('test-results.xml') != ''
         with:
           name: gdextest (${{ matrix.os }})
@@ -423,7 +423,7 @@ jobs:
         run: echo "### GUT (GDScript Unit Tests)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GUT report (GitHub Annotations)
-        uses: dorny/test-reporter@v1
+        uses: dorny/test-reporter@v3.2.0
         if: always() && hashFiles('project/gut-results.xml') != ''
         with:
           name: GUT (${{ matrix.os }})
