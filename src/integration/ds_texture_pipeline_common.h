@@ -8,6 +8,9 @@
 #ifndef DS_TEXTURE_PIPELINE_COMMON_H
 #define DS_TEXTURE_PIPELINE_COMMON_H
 
+#include "core/ds_request.h"
+#include "formats/ds_format_common.h"
+
 #include <godot_cpp/classes/rd_texture_format.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/templates/vector.hpp>
@@ -69,6 +72,10 @@ Ref<RDTextureFormat> build_gpu_destination_texture_format(uint32_t p_width,
 		uint32_t p_mip_count,
 		uint32_t p_array_layers = 1,
 		bool p_layered = false);
+
+// Maps an on-disk codec to the DSRequest codec. Zstd maps through here too:
+// FallbackBackend decodes it, and Win32Backend fails closed before staging.
+DSRequest::CompressionFormat ds_compression_to_request_format(DSCompressionFormat p_format);
 
 // Non-owning input descriptor for GPU upload unit enumeration and DSRequest
 // assembly, shared between DSResourceFormatLoader and DSPreloader.

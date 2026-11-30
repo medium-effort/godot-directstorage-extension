@@ -842,7 +842,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 					req->set_size(static_cast<uint32_t>(p_mip_sizes[i]));
 					uint32_t uncomp_size = (p_mip_uncompressed_sizes.size() > static_cast<int64_t>(i)) ? static_cast<uint32_t>(p_mip_uncompressed_sizes[i]) : 0;
 					req->set_uncompressed_size(uncomp_size);
-					req->set_compression_format(is_gdeflate ? DSRequest::COMPRESSION_GDEFLATE : DSRequest::COMPRESSION_NONE);
+					req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+							static_cast<DSCompressionFormat>(p_compression_format)));
 					req->get_destination_buffer_ref().resize(static_cast<int64_t>(uncomp_size));
 					// Sync path: from_stream=false; stream queue untouched.
 					if (ds_ctx->enqueue_request(req, false)) {

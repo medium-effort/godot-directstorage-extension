@@ -4,9 +4,14 @@
 #include "platform/fallback/ds_fallback_backend.h"
 #include "compression/gdeflate_compressor.h"
 #include "compression/zstd_codec.h"
+#include "integration/ds_texture_pipeline_common.h"
+
+#include <chrono>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/json.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/time.hpp>
 
@@ -105,6 +110,20 @@ bool wait_for_fallback_drain(godot::FallbackBackend &p_backend, int64_t p_timeou
 }
 
 } // namespace
+
+// The on-disk codec enum and the request codec enum are distinct. Keep the
+// mapping explicit so a new container codec cannot silently become NONE.
+GDEX_TEST_T(zstd_mapping, compression_format_maps_to_request_format, TAG_UNIT) {
+    using godot::DSCompressionFormat;
+    using godot::DSRequest;
+    using godot::dsgd_texture_pipeline::ds_compression_to_request_format;
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds_compression_to_request_format(DSCompressionFormat::NONE)),
+            static_cast<int64_t>(DSRequest::COMPRESSION_NONE));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds_compression_to_request_format(DSCompressionFormat::GDEFLATE)),
+            static_cast<int64_t>(DSRequest::COMPRESSION_GDEFLATE));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds_compression_to_request_format(DSCompressionFormat::ZSTD)),
+            static_cast<int64_t>(DSRequest::COMPRESSION_ZSTD));
+}
 
 // Declared size above the 512 MiB container cap. The header itself claims the
 // cap (8192 tiles of 65536 bytes), so only the cap predicate can reject it.
@@ -457,4 +476,147 @@ GDEX_TEST_T(fallback_shutdown, submitted_request_result_survives_shutdown, TAG_U
             terminal == static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
     backend.shutdown();
     GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()), terminal);
+}
+
+namespace {
+
+struct BenchItem {
+    godot::String paths[3];
+    int64_t payload_sizes[3] = { 0, 0, 0 };
+    int64_t original_size = 0;
+};
+
+} // namespace
+
+// Focused release-mode codec throughput benchmark. Uses hand-built fixtures so
+// it does not depend on the exporter (Step 5) or the game harness. Skips when
+// the fixtures are absent, so it is safe in any checkout.
+GDEX_TEST_T(codec_bench_release, fallback_decode_throughput, TAG_INTEGRATION | TAG_SLOW) {
+    const godot::String manifest_path = "<redacted-absolute-fixture-path>/release_fixtures/manifest.jsonl";
+    godot::Ref<godot::FileAccess> manifest = godot::FileAccess::open(manifest_path, godot::FileAccess::READ);
+    if (manifest.is_null()) {
+        GDEX_SKIP("release benchmark fixtures are not present");
+        return;
+    }
+
+    std::vector<BenchItem> items;
+    while (!manifest->eof_reached()) {
+        const godot::String line = manifest->get_line();
+        if (line.strip_edges().is_empty()) {
+            continue;
+        }
+        godot::Ref<godot::JSON> parser;
+        parser.instantiate();
+        if (parser->parse(line) != godot::OK) {
+            continue;
+        }
+        const godot::Dictionary row = parser->get_data();
+        BenchItem item;
+        item.paths[0] = static_cast<godot::String>(row["raw"]);
+        item.paths[1] = static_cast<godot::String>(row["gdef"]);
+        item.paths[2] = static_cast<godot::String>(row["zstd"]);
+        item.original_size = static_cast<int64_t>(row["size"]);
+        item.payload_sizes[0] = godot::FileAccess::get_size(item.paths[0]);
+        item.payload_sizes[1] = godot::FileAccess::get_size(item.paths[1]);
+        item.payload_sizes[2] = godot::FileAccess::get_size(item.paths[2]);
+        if (item.original_size <= 0 || item.payload_sizes[0] <= 0 ||
+                item.payload_sizes[1] <= 0 || item.payload_sizes[2] <= 0) {
+            continue;
+        }
+        items.push_back(item);
+    }
+    manifest->close();
+    if (items.empty()) {
+        GDEX_SKIP("release benchmark fixtures are empty");
+        return;
+    }
+
+    const godot::DSRequest::CompressionFormat formats[3] = {
+        godot::DSRequest::COMPRESSION_NONE,
+        godot::DSRequest::COMPRESSION_GDEFLATE,
+        godot::DSRequest::COMPRESSION_ZSTD,
+    };
+    const char *names[3] = { "raw", "gdeflate_l3", "zstd_l3" };
+
+    for (int codec = 0; codec < 3; ++codec) {
+        int64_t total_payload = 0;
+        int64_t total_original = 0;
+        for (const BenchItem &item : items) {
+            total_payload += item.payload_sizes[codec];
+            total_original += item.original_size;
+        }
+
+        double best_sync_ms = 1e18;
+        for (int rep = 0; rep < 3; ++rep) {
+            godot::FallbackBackend backend;
+            const auto start = std::chrono::steady_clock::now();
+            bool ok = true;
+            for (const BenchItem &item : items) {
+                godot::Ref<godot::DSRequest> req;
+                req.instantiate();
+                req->set_file_path(item.paths[codec]);
+                req->set_size(item.payload_sizes[codec]);
+                req->set_uncompressed_size(item.original_size);
+                req->set_compression_format(formats[codec]);
+                if (!backend.enqueue_request(req)) {
+                    ok = false;
+                    break;
+                }
+                backend.submit_batch();
+                if (req->get_status() != godot::DSRequest::STATUS_COMPLETED) {
+                    ok = false;
+                    break;
+                }
+            }
+            const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            if (ok) {
+                best_sync_ms = std::min(best_sync_ms, ms);
+            }
+        }
+
+        double best_async_ms = 1e18;
+        for (int rep = 0; rep < 3; ++rep) {
+            godot::FallbackBackend backend;
+            if (!backend.initialize()) {
+                break;
+            }
+            std::vector<godot::Ref<godot::DSRequest>> requests;
+            for (const BenchItem &item : items) {
+                godot::Ref<godot::DSRequest> req;
+                req.instantiate();
+                req->set_file_path(item.paths[codec]);
+                req->set_size(item.payload_sizes[codec]);
+                req->set_uncompressed_size(item.original_size);
+                req->set_compression_format(formats[codec]);
+                if (!backend.enqueue_request(req)) {
+                    break;
+                }
+                requests.push_back(req);
+            }
+            if (static_cast<int>(requests.size()) != static_cast<int>(items.size())) {
+                break;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            const bool submitted = backend.submit_async();
+            const bool drained = submitted && wait_for_fallback_drain(backend, 10000);
+            const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+            bool ok = drained;
+            for (const godot::Ref<godot::DSRequest> &req : requests) {
+                ok = ok && req->get_status() == godot::DSRequest::STATUS_COMPLETED;
+            }
+            if (ok) {
+                best_async_ms = std::min(best_async_ms, ms);
+            }
+        }
+
+        godot::UtilityFunctions::print("[CODEC_BENCH_RELEASE] ", names[codec],
+                " count=", static_cast<int64_t>(items.size()),
+                " payload=", total_payload, " original=", total_original,
+                " sync_ms=", best_sync_ms,
+                " sync_MBps=", (best_sync_ms > 0 ? static_cast<double>(total_original) / best_sync_ms / 1024.0 : 0.0),
+                " async_ms=", best_async_ms,
+                " async_MBps=", (best_async_ms > 0 ? static_cast<double>(total_original) / best_async_ms / 1024.0 : 0.0));
+    }
 }

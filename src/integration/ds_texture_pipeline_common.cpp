@@ -385,6 +385,18 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 	return !r_uploads.is_empty();
 }
 
+DSRequest::CompressionFormat ds_compression_to_request_format(DSCompressionFormat p_format) {
+	switch (p_format) {
+		case DSCompressionFormat::NONE:
+			return DSRequest::COMPRESSION_NONE;
+		case DSCompressionFormat::GDEFLATE:
+			return DSRequest::COMPRESSION_GDEFLATE;
+		case DSCompressionFormat::ZSTD:
+			return DSRequest::COMPRESSION_ZSTD;
+	}
+	return DSRequest::COMPRESSION_NONE;
+}
+
 bool is_dummy_renderer() {
 	DisplayServer *ds = DisplayServer::get_singleton();
 	if (ds != nullptr && ds->get_name().nocasecmp_to("headless") == 0) {

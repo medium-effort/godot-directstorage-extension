@@ -315,15 +315,14 @@ bool DSPreloader::fill_from_dspkg(const String &p_engine_path, Payload &r_out) {
 	if (info.is_empty()) {
 		return false;
 	}
-	// Preload stages GDeflate and raw-NONE requests. Zstd and GACL still fail
+	// Preload stages GDeflate, Zstd and raw-NONE requests. GACL still fails
 	// closed; chunked entries are staged with their chunk table (CPU prewarm
 	// expands one request per chunk and validate_payload checks the table).
 	const int entry_compression_format = (int)info.get("compression_format", 1);
 	if ((int)info.get("entry_kind", 0) != static_cast<int>(DSPkgEntryKind::TEXTURE) ||
-			(entry_compression_format != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
-					entry_compression_format != static_cast<int>(DSCompressionFormat::NONE)) ||
+			!ds_compression_format_is_valid(static_cast<uint8_t>(entry_compression_format)) ||
 			(int)info.get("gacl_transform", 0) != static_cast<int>(DSGaclTransform::NONE)) {
-		UtilityFunctions::push_error("DirectStorage Preloader: Entry requires a GDeflate/NONE, non-GACL payload; preload skipped: " + p_engine_path);
+		UtilityFunctions::push_error("DirectStorage Preloader: Entry requires a GDeflate/Zstd/NONE, non-GACL payload; preload skipped: " + p_engine_path);
 		return false;
 	}
 	r_out.engine_path = p_engine_path;
@@ -1160,8 +1159,8 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 		req->set_offset(p_payload.data_offset);
 		req->set_size((uint32_t)p_payload.compressed_size);
 		req->set_uncompressed_size((uint32_t)p_payload.original_size);
-		req->set_compression_format(p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)
-				? DSRequest::COMPRESSION_GDEFLATE : DSRequest::COMPRESSION_NONE);
+		req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+				static_cast<DSCompressionFormat>(p_payload.compression_format)));
 		req->set_cancellation_tag(p_tag);
 		stamp_validation(req);
 		r_out.push_back(req);
@@ -1185,9 +1184,8 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 				req->set_offset(static_cast<uint64_t>(p_payload.mip_offsets[i]));
 				req->set_size(static_cast<uint32_t>(p_payload.mip_sizes[i]));
 				req->set_uncompressed_size(static_cast<uint32_t>(p_payload.mip_uncompressed_sizes[i]));
-				req->set_compression_format(p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)
-								? DSRequest::COMPRESSION_GDEFLATE
-								: DSRequest::COMPRESSION_NONE);
+				req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+						static_cast<DSCompressionFormat>(p_payload.compression_format)));
 				req->set_cancellation_tag(p_tag);
 				stamp_validation(req);
 				r_out.push_back(req);
@@ -1206,9 +1204,8 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 				req->set_offset(static_cast<uint64_t>(p_payload.chunk_offsets[chunk_cursor]));
 				req->set_size(static_cast<uint32_t>(p_payload.chunk_compressed_sizes[chunk_cursor]));
 				req->set_uncompressed_size(static_cast<uint32_t>(p_payload.chunk_uncompressed_sizes[chunk_cursor]));
-				req->set_compression_format(p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)
-								? DSRequest::COMPRESSION_GDEFLATE
-								: DSRequest::COMPRESSION_NONE);
+				req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+						static_cast<DSCompressionFormat>(p_payload.compression_format)));
 				req->set_cancellation_tag(p_tag);
 				stamp_validation(req);
 				r_out.push_back(req);
@@ -1239,8 +1236,8 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 		req->set_offset((uint64_t)offsets[i]);
 		req->set_size((uint32_t)size);
 		req->set_uncompressed_size((uint32_t)uncomp);
-		req->set_compression_format(p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)
-				? DSRequest::COMPRESSION_GDEFLATE : DSRequest::COMPRESSION_NONE);
+		req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+				static_cast<DSCompressionFormat>(p_payload.compression_format)));
 		req->set_cancellation_tag(p_tag);
 		stamp_validation(req);
 		r_out.push_back(req);
@@ -1724,9 +1721,9 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 		// Chunked payloads upload through per-chunk row-range requests (the
 		// same shape the loader's sync GPU path emits). The tables were fully
 		// validated at collect time; re-check the shape cheaply here because
-		// availability may have changed between pump and alloc. Both codecs
-		// are eligible: a NONE chunk is a raw row slice the backend uploads
-		// without decompression.
+		// availability may have changed between pump and alloc. Only GDeflate and
+		// NONE have a GPU row-range upload path; Zstd stays on the memory path,
+		// where FallbackBackend decodes it and Win32Backend fails closed.
 		if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::GDEFLATE) &&
 				p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::NONE)) {
 			return false;
