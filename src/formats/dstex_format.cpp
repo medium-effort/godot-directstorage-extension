@@ -8,6 +8,7 @@
 #include "dstex_format.h"
 #include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_decompressor.h"
+#include "compression/zstd_codec.h"
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
@@ -1019,6 +1020,7 @@ void DSTex::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("read_from_file", "path"), &DSTex::read_from_file);
 	ClassDB::bind_method(D_METHOD("get_file_info", "path"), &DSTex::get_file_info);
 	ClassDB::bind_method(D_METHOD("repack_uncompressed_to_buffer", "src_path"), &DSTex::repack_uncompressed_to_buffer);
+	ClassDB::bind_method(D_METHOD("repack_with_compression_to_buffer", "src_path", "format", "level"), &DSTex::repack_with_compression_to_buffer, DEFVAL(0), DEFVAL(3));
 
 	ClassDB::bind_static_method("DSTex", D_METHOD("is_format_supported", "image_format"), &DSTex::is_format_supported);
 	ClassDB::bind_static_method("DSTex", D_METHOD("godot_format_to_rd_format", "image_format", "is_srgb"), &DSTex::godot_format_to_rd_format, DEFVAL(false));
@@ -2525,7 +2527,7 @@ Dictionary DSTex::get_file_info(const String &p_path) {
 	return read_header(p_path);
 }
 
-PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
+PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_path, int p_format, int p_level) {
 	Dictionary hdr = read_header(p_src_path);
 	if (hdr.is_empty()) {
 		return PackedByteArray();
@@ -2536,7 +2538,23 @@ PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
 	const int gacl = hdr.get("gacl_transform", 0);
 	const bool chunked = hdr.get("chunked", false);
 	const bool uncompressed_source = comp_fmt == static_cast<int>(DSCompressionFormat::NONE);
-	if (uncompressed_source && gacl == static_cast<int>(DSGaclTransform::NONE) && !chunked) {
+	const bool target_zstd = p_format == static_cast<int>(DSCompressionFormat::ZSTD);
+	if (p_format == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+		// Pass-through: keep the source container untouched.
+		return FileAccess::get_file_as_bytes(p_src_path);
+	}
+	if (p_format != static_cast<int>(DSCompressionFormat::NONE) && !target_zstd) {
+		UtilityFunctions::push_error("DSTex: Unsupported repack compression format: ", p_format);
+		return PackedByteArray();
+	}
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	if (target_zstd) {
+		UtilityFunctions::push_error("DSTex: This build has no Zstd encoder; cannot repack to Zstd.");
+		return PackedByteArray();
+	}
+#endif
+	if (p_format == static_cast<int>(DSCompressionFormat::NONE) && uncompressed_source &&
+			gacl == static_cast<int>(DSGaclTransform::NONE) && !chunked) {
 		return FileAccess::get_file_as_bytes(p_src_path);
 	}
 	if (gacl != static_cast<int>(DSGaclTransform::NONE) ||
@@ -2695,6 +2713,45 @@ PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
 	}
 	file->close();
 
+	// Repack the decoded footprints into the requested codec. The container has
+	// one codec word, so the shrink decision is per file: if any Zstd frame is
+	// not smaller than its footprint, fall the whole file back to NONE.
+	std::vector<PackedByteArray> payloads(mip_footprints);
+	int out_format = p_format;
+	uint64_t total_compressed = 0;
+	if (target_zstd) {
+#if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+		bool all_shrink = true;
+		for (uint32_t m = 0; m < mip_count; ++m) {
+			PackedByteArray frame;
+			const Error err = zstd_codec::compress(mip_footprints[m].ptr(),
+					static_cast<size_t>(mip_footprints[m].size()), p_level, frame);
+			if (err != OK || frame.size() <= 0 || frame.size() >= mip_footprints[m].size()) {
+				all_shrink = false;
+				break;
+			}
+			payloads[m] = std::move(frame);
+		}
+		if (all_shrink) {
+			out_format = static_cast<int>(DSCompressionFormat::ZSTD);
+		} else {
+			out_format = static_cast<int>(DSCompressionFormat::NONE);
+			payloads = mip_footprints;
+		}
+#else
+		out_format = static_cast<int>(DSCompressionFormat::NONE);
+		payloads = mip_footprints;
+#endif
+	}
+	for (uint32_t m = 0; m < mip_count; ++m) {
+		const uint64_t payload_size = static_cast<uint64_t>(payloads[m].size());
+		if (payload_size > DSTEX_MAX_TOTAL_BYTES - total_compressed) {
+			UtilityFunctions::push_error("DSTex: Repacked payload exceeds the container limit: ", p_src_path);
+			return PackedByteArray();
+		}
+		total_compressed += payload_size;
+	}
+
 	uint64_t data_offset = sizeof(DSTexHeaderV3) + (sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(mip_count));
 	if (!align_up(data_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, data_offset)) {
 		return PackedByteArray();
@@ -2706,11 +2763,11 @@ PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
 			return PackedByteArray();
 		}
 		mip_entries[m].offset = running_offset;
-		mip_entries[m].compressed_size = static_cast<uint32_t>(mip_footprints[m].size());
+		mip_entries[m].compressed_size = static_cast<uint32_t>(payloads[m].size());
 		mip_entries[m].uncompressed_size = static_cast<uint32_t>(mip_footprints[m].size());
 		mip_entries[m].row_pitch = static_cast<uint32_t>(src_mip_pitches[m]);
 		mip_entries[m].chunk_count = 1;
-		running_offset += static_cast<uint64_t>(mip_footprints[m].size());
+		running_offset += static_cast<uint64_t>(payloads[m].size());
 	}
 
 	DSTexHeader out_hdr{};
@@ -2722,8 +2779,8 @@ PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
 	out_hdr.pixel_format = pixel_format;
 	out_hdr.mip_count = mip_count;
 	out_hdr.original_size = footprint_total;
-	out_hdr.compressed_size = footprint_total;
-	out_hdr.reserved = static_cast<uint64_t>(DSCompressionFormat::NONE);
+	out_hdr.compressed_size = total_compressed;
+	out_hdr.reserved = static_cast<uint64_t>(out_format);
 
 	DSTexHeaderV3Ext out_ext{};
 	out_ext.logical_width = (logical_width != width || logical_height != height) ? logical_width : 0;
@@ -2739,9 +2796,13 @@ PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
 	memcpy(dst + sizeof(DSTexHeader), &out_ext, sizeof(DSTexHeaderV3Ext));
 	memcpy(dst + sizeof(DSTexHeaderV3), mip_entries.data(), sizeof(DSTexMipEntryV2) * mip_count);
 	for (uint32_t m = 0; m < mip_count; ++m) {
-		memcpy(dst + mip_entries[m].offset, mip_footprints[m].ptr(), static_cast<size_t>(mip_footprints[m].size()));
+		memcpy(dst + mip_entries[m].offset, payloads[m].ptr(), static_cast<size_t>(payloads[m].size()));
 	}
 	return out_buf;
+}
+
+PackedByteArray DSTex::repack_uncompressed_to_buffer(const String &p_src_path) {
+	return repack_with_compression_to_buffer(p_src_path, static_cast<int>(DSCompressionFormat::NONE), 3);
 }
 
 } // namespace godot

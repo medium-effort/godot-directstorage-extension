@@ -172,6 +172,7 @@ public:
 	Dictionary read_from_file(const String &p_path);
 	/// Convenience alias for read_header; returns the same header metadata dictionary.
 	Dictionary get_file_info(const String &p_path);
+	PackedByteArray repack_with_compression_to_buffer(const String &p_src_path, int p_format = 0, int p_level = 3);
 	PackedByteArray repack_uncompressed_to_buffer(const String &p_src_path);
 
 	static DSTexMipLayout get_mip_layout(uint32_t p_width, uint32_t p_height, int p_image_format);
