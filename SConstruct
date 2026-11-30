@@ -787,6 +787,15 @@ zstd_sources = (
     Glob("thirdparty/zstd/common/*.c") +
     Glob("thirdparty/zstd/decompress/*.c")
 )
+# huf_decompress.c declares and calls the BMI2 asm fast loops whenever
+# ZSTD_ENABLE_ASM_X86_64_BMI2 is 1, which portability_macros.h sets for GCC/
+# Clang on x86_64 (ZSTD_ASM_SUPPORTED + DYNAMIC_BMI2). The .S file that defines
+# those hidden symbols must be assembled alongside the C sources, or the link
+# fails with undefined HUF_decompress4X1/4X2_usingDTable_internal_fast_asm_loop
+# (Linux ld and macOS ld64 both hit this; MSVC sets ZSTD_ASM_SUPPORTED=0 and
+# must keep the GAS file out). Mirrors Godot's own core/SCsub zstd handling.
+if env["arch"] == "x86_64" and "msvc" not in env["TOOLS"]:
+    zstd_sources += ["thirdparty/zstd/decompress/huf_decompress_amd64.S"]
 if env["target"] != "template_release":
     env.Append(CPPDEFINES=["DSGD_ENABLE_ZSTD_COMPRESSOR"])
     zstd_sources += Glob("thirdparty/zstd/compress/*.c")
@@ -1074,6 +1083,19 @@ if env["tests"]:
             ]
             if len(_filtered_sources) != len(_suite_sources):
                 _suite_sources = _filtered_sources
+        # Mirror the main build: assemble zstd's x86-64 BMI2 Huffman fast loops
+        # into the test library too. Both discovery paths (gdextest_SOURCES from
+        # the CLI and .gdextest.toml's own glob) only pick up *.c, so without
+        # this the test DLL has the same undefined asm symbols as the extension
+        # on Linux/macOS. Gated off for MSVC (no GAS assembler) and ARM64.
+        if (_gdex_env.get("arch", "") == "x86_64"
+                and "msvc" not in _gdex_env.get("TOOLS", [])):
+            _zstd_asm = "thirdparty/zstd/decompress/huf_decompress_amd64.S"
+            if not any(
+                str(_source).replace("\\", "/").endswith(_zstd_asm)
+                for _source in _suite_sources
+            ):
+                _suite_sources.append(_zstd_asm)
         if _suite_sources:
             _gdex_exports["gdextest"] = {"suites": _suite_sources}
         _before_gdex_defaults = len(SCons.Script.DEFAULT_TARGETS)
