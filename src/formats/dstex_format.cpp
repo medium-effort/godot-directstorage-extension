@@ -7,6 +7,7 @@
 
 #include "dstex_format.h"
 #include "compression/gdeflate_compressor.h"
+#include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_decompressor.h"
 #include "compression/zstd_codec.h"
 #include <godot_cpp/classes/dir_access.hpp>
@@ -2538,12 +2539,10 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	const int gacl = hdr.get("gacl_transform", 0);
 	const bool chunked = hdr.get("chunked", false);
 	const bool uncompressed_source = comp_fmt == static_cast<int>(DSCompressionFormat::NONE);
+	const bool zstd_source = comp_fmt == static_cast<int>(DSCompressionFormat::ZSTD);
 	const bool target_zstd = p_format == static_cast<int>(DSCompressionFormat::ZSTD);
-	if (p_format == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
-		// Pass-through: keep the source container untouched.
-		return FileAccess::get_file_as_bytes(p_src_path);
-	}
-	if (p_format != static_cast<int>(DSCompressionFormat::NONE) && !target_zstd) {
+	const bool target_gdeflate = p_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	if (!ds_compression_format_is_valid(static_cast<uint8_t>(p_format))) {
 		UtilityFunctions::push_error("DSTex: Unsupported repack compression format: ", p_format);
 		return PackedByteArray();
 	}
@@ -2558,8 +2557,8 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 		return FileAccess::get_file_as_bytes(p_src_path);
 	}
 	if (gacl != static_cast<int>(DSGaclTransform::NONE) ||
-			(!uncompressed_source && comp_fmt != static_cast<int>(DSCompressionFormat::GDEFLATE))) {
-		UtilityFunctions::push_error("DSTex: Unsupported codec/transform for uncompressed repack: ", p_src_path);
+			!ds_compression_format_is_valid(static_cast<uint8_t>(comp_fmt))) {
+		UtilityFunctions::push_error("DSTex: Unsupported codec/transform for repack: ", p_src_path);
 		return PackedByteArray();
 	}
 	if (version == 1) {
@@ -2611,6 +2610,21 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 
 	Ref<GDeflateDecompressor> decompressor;
 	decompressor.instantiate();
+	if (chunked && zstd_source) {
+		UtilityFunctions::push_error("DSTex: Chunked Zstd sources are not supported by repack: ", p_src_path);
+		return PackedByteArray();
+	}
+	struct SourceZstdGuard {
+		zstd_codec::DecodeContext *ctx = nullptr;
+		~SourceZstdGuard() {
+			if (ctx != nullptr) {
+				zstd_codec::free_decode_context(ctx);
+			}
+		}
+	} source_zstd_guard;
+	if (zstd_source) {
+		source_zstd_guard.ctx = zstd_codec::create_decode_context();
+	}
 	std::vector<PackedByteArray> mip_footprints(mip_count);
 	uint64_t footprint_total = 0;
 	int64_t chunk_cursor = 0;
@@ -2644,11 +2658,22 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 					return PackedByteArray();
 				}
 				mip_footprints[m] = std::move(comp);
+			} else if (zstd_source) {
+				PackedByteArray dec;
+				dec.resize(static_cast<int64_t>(expected_mip_bytes));
+				const Error err = zstd_codec::decompress(source_zstd_guard.ctx, comp.ptr(), static_cast<size_t>(comp.size()),
+						dec.ptrw(), static_cast<size_t>(dec.size()), static_cast<uint64_t>(expected_mip_bytes), nullptr);
+				if (err != OK || dec.size() != static_cast<int64_t>(expected_mip_bytes)) {
+					file->close();
+					UtilityFunctions::push_error("DSTex: Failed to decompress Zstd mip during repack: ", p_src_path);
+					return PackedByteArray();
+				}
+				mip_footprints[m] = std::move(dec);
 			} else {
 				PackedByteArray dec = decompressor->decompress(comp, static_cast<int>(expected_mip_bytes));
 				if (dec.size() != static_cast<int64_t>(expected_mip_bytes)) {
 					file->close();
-					UtilityFunctions::push_error("DSTex: Failed to decompress mip during uncompressed repack: ", p_src_path);
+					UtilityFunctions::push_error("DSTex: Failed to decompress mip during repack: ", p_src_path);
 					return PackedByteArray();
 				}
 				mip_footprints[m] = std::move(dec);
@@ -2742,6 +2767,25 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 		out_format = static_cast<int>(DSCompressionFormat::NONE);
 		payloads = mip_footprints;
 #endif
+	} else if (target_gdeflate) {
+		Ref<GDeflateCompressor> encoder;
+		encoder.instantiate();
+		const int level = std::clamp(p_level, 1, 12);
+		bool all_shrink = true;
+		for (uint32_t m = 0; m < mip_count; ++m) {
+			const PackedByteArray frame = encoder->compress(mip_footprints[m], level);
+			if (frame.size() <= 0 || frame.size() >= mip_footprints[m].size()) {
+				all_shrink = false;
+				break;
+			}
+			payloads[m] = frame;
+		}
+		if (all_shrink) {
+			out_format = static_cast<int>(DSCompressionFormat::GDEFLATE);
+		} else {
+			out_format = static_cast<int>(DSCompressionFormat::NONE);
+			payloads = mip_footprints;
+		}
 	}
 	for (uint32_t m = 0; m < mip_count; ++m) {
 		const uint64_t payload_size = static_cast<uint64_t>(payloads[m].size());

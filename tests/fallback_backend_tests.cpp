@@ -620,3 +620,98 @@ GDEX_TEST_T(codec_bench_release, fallback_decode_throughput, TAG_INTEGRATION | T
                 " async_MBps=", (best_async_ms > 0 ? static_cast<double>(total_original) / best_async_ms / 1024.0 : 0.0));
     }
 }
+
+// Single-thread export encode benchmark. Fixture-gated so it is safe in any
+// checkout. Measures raw encode cost for GDeflate and Zstd, no thread pool.
+GDEX_TEST_T(encoding_bench, single_thread_gdeflate_vs_zstd, TAG_INTEGRATION | TAG_SLOW) {
+    const godot::String manifest_path = "<redacted-absolute-fixture-path>/release_fixtures/manifest.jsonl";
+    godot::Ref<godot::FileAccess> manifest = godot::FileAccess::open(manifest_path, godot::FileAccess::READ);
+    if (manifest.is_null()) {
+        GDEX_SKIP("encode benchmark fixtures are not present");
+        return;
+    }
+    std::vector<godot::PackedByteArray> footprints;
+    while (!manifest->eof_reached()) {
+        const godot::String line = manifest->get_line();
+        if (line.strip_edges().is_empty()) {
+            continue;
+        }
+        godot::Ref<godot::JSON> parser;
+        parser.instantiate();
+        if (parser->parse(line) != godot::OK) {
+            continue;
+        }
+        const godot::Dictionary row = parser->get_data();
+        footprints.push_back(godot::FileAccess::get_file_as_bytes(static_cast<godot::String>(row["raw"])));
+    }
+    manifest->close();
+    if (footprints.empty()) {
+        GDEX_SKIP("encode benchmark fixtures are empty");
+        return;
+    }
+
+    int64_t total_original = 0;
+    for (const godot::PackedByteArray &footprint : footprints) {
+        total_original += footprint.size();
+    }
+
+    godot::Ref<godot::GDeflateCompressor> gdeflate;
+    gdeflate.instantiate();
+    godot::String report;
+    for (int codec = 0; codec < 2; ++codec) {
+        const char *name = codec == 0 ? "gdeflate_l3" : "zstd_l3";
+        double best_us = 1e18;
+        int64_t total_encoded = 0;
+        for (int rep = 0; rep < 3; ++rep) {
+            const auto start = std::chrono::steady_clock::now();
+            int64_t encoded_bytes = 0;
+            bool ok = true;
+            for (const godot::PackedByteArray &footprint : footprints) {
+                if (codec == 0) {
+                    const godot::PackedByteArray out = gdeflate->compress(footprint, 3);
+                    if (out.is_empty()) {
+                        ok = false;
+                        break;
+                    }
+                    encoded_bytes += out.size();
+                } else {
+#if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+                    godot::PackedByteArray out;
+                    const godot::Error err = godot::zstd_codec::compress(footprint.ptr(),
+                            static_cast<size_t>(footprint.size()), 3, out);
+                    if (err != godot::OK || out.is_empty()) {
+                        ok = false;
+                        break;
+                    }
+                    encoded_bytes += out.size();
+#else
+                    ok = false;
+                    break;
+#endif
+                }
+            }
+            const double us = std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - start).count();
+            if (ok) {
+                best_us = std::min(best_us, us);
+                total_encoded = encoded_bytes;
+            }
+        }
+        const double mib_s = best_us > 0 ? static_cast<double>(total_original) / best_us : 0.0;
+        const godot::String line = godot::String("[ENCODE_BENCH] ") + name +
+                " count=" + godot::String::num_int64(footprints.size()) +
+                " original=" + godot::String::num_int64(total_original) +
+                " encoded=" + godot::String::num_int64(total_encoded) +
+                " best_us=" + godot::String::num_int64(static_cast<int64_t>(best_us)) +
+                " MiB_s=" + godot::String::num_real(mib_s);
+        godot::UtilityFunctions::print(line);
+        report += line + godot::String("\n");
+    }
+    godot::Ref<godot::FileAccess> result = godot::FileAccess::open(
+            "<redacted-absolute-fixture-path>/encode_results.txt",
+            godot::FileAccess::WRITE);
+    if (result.is_valid()) {
+        result->store_string(report);
+        result->close();
+    }
+}

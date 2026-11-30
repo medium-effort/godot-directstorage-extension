@@ -159,7 +159,7 @@
 		</method>
 		<method name="get_repack_compression_format" qualifiers="const">
 			<return type="int" />
-			<description>Returns the configured repack codec, or 1 when the source codec is kept.</description>
+			<description>Returns the configured repack codec, or -1 when the source codec is kept.</description>
 		</method>
 	</methods>
 </class>

@@ -7,6 +7,7 @@
 
 #include "dspkg_format.h"
 #include "dstex_format.h"
+#include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_decompressor.h"
 #include "compression/zstd_codec.h"
 #include "core/ds_settings.h"
@@ -945,7 +946,8 @@ Error DSPkg::set_repack_compression_format(int p_format, int p_level) {
 		UtilityFunctions::push_error("DSPkg: Not in building state. Call create() first.");
 		return ERR_UNCONFIGURED;
 	}
-	if (p_format != static_cast<int>(DSCompressionFormat::NONE) &&
+	if (p_format != -1 &&
+			p_format != static_cast<int>(DSCompressionFormat::NONE) &&
 			p_format != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
 			p_format != static_cast<int>(DSCompressionFormat::ZSTD)) {
 		UtilityFunctions::push_error("DSPkg: Unsupported repack compression format: ", p_format);
@@ -957,16 +959,15 @@ Error DSPkg::set_repack_compression_format(int p_format, int p_level) {
 		return ERR_UNAVAILABLE;
 	}
 #endif
-	// GDEFLATE is the pass-through case: keep the source payload untouched.
-	repack_target = p_format == static_cast<int>(DSCompressionFormat::GDEFLATE)
-			? -1 : p_format;
+	// -1 keeps the source codec; 0/1/2 are real repack targets.
+	repack_target = p_format;
 	repack_uncompressed = repack_target == static_cast<int>(DSCompressionFormat::NONE);
 	repack_level = std::clamp(p_level, 1, 19);
 	return OK;
 }
 
 int DSPkg::get_repack_compression_format() const {
-	return repack_target < 0 ? static_cast<int>(DSCompressionFormat::GDEFLATE) : repack_target;
+	return repack_target;
 }
 
 Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata) {
@@ -1020,16 +1021,15 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 	}
 
 	// v4 archives store inline GDeflate mip payloads only. A NONE payload has a
-	// per-entry codec only in v5, so it forces v5; chunked GDeflate is staged
-	// with its chunk table and also forces v5. Zstd/GACL has no representation
-	// in either layout, so it fails closed here.
+	// Per-entry codecs are only representable in v5; chunked GDeflate is staged
+	// with its chunk table and also forces v5. Zstd sources are accepted and may
+	// be transcoded by the repack pre-pass. GACL still fails closed.
 	if (dstex_version == 3) {
 		const int src_compression = dstex_header.get("compression_format", 1);
 		const int src_gacl = dstex_header.get("gacl_transform", 0);
-		if ((src_compression != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
-					src_compression != static_cast<int>(DSCompressionFormat::NONE)) ||
+		if (!ds_compression_format_is_valid(static_cast<uint8_t>(src_compression)) ||
 				src_gacl != static_cast<int>(DSGaclTransform::NONE)) {
-			UtilityFunctions::push_error("DSPkg: v3 .dstex uses Zstd/GACL payloads that archives cannot represent: ", p_dstex_path);
+			UtilityFunctions::push_error("DSPkg: v3 .dstex uses an unsupported codec or GACL transform: ", p_dstex_path);
 			return ERR_UNAVAILABLE;
 		}
 		entry.compression_format = static_cast<uint8_t>(src_compression);
@@ -1274,8 +1274,11 @@ Error DSPkg::finalize() {
 	}
 
 	auto should_repack_entry = [&](const DSPkgStagedEntry &p_entry) -> bool {
+		// Explicit NONE sources are kept as-is: repacking must not override the
+		// importer's choice. GDeflate and Zstd sources may be transcoded.
 		return repack_target >= 0 &&
-				p_entry.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE);
+				(p_entry.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE) ||
+						p_entry.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD));
 	};
 
 	// A repacked entry is written as a v5 NONE texture, and DSPkg::open()
@@ -1290,26 +1293,39 @@ Error DSPkg::finalize() {
 		}
 	}
 
-	// Zstd repack needs frame sizes before the TOC layout loop, so decode and
-	// compress each eligible source up front. A file whose frames do not all
-	// shrink falls back to NONE for that entry.
-	std::vector<std::vector<PackedByteArray>> zstd_frames(count);
+	// Encoded repack targets need frame sizes before the TOC layout loop, so
+	// decode each eligible source to footprints and encode up front. A file
+	// whose frames do not all shrink falls back to NONE for that entry.
+	std::vector<std::vector<PackedByteArray>> repack_frames(count);
 	std::vector<int> repack_formats(count, repack_target);
-	if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD)) {
+	if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD) ||
+			repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
 		Ref<GDeflateDecompressor> repack_decoder;
 		repack_decoder.instantiate();
+		Ref<GDeflateCompressor> repack_encoder;
+		if (repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+			repack_encoder.instantiate();
+		}
+		struct RepackZstdGuard {
+			zstd_codec::DecodeContext *ctx = nullptr;
+			~RepackZstdGuard() {
+				if (ctx != nullptr) {
+					zstd_codec::free_decode_context(ctx);
+				}
+			}
+		} repack_zstd_guard;
 		for (uint32_t i = 0; i < count; ++i) {
 			const DSPkgStagedEntry &entry = *sorted_entries[i];
 			if (!should_repack_entry(entry)) {
 				continue;
 			}
 			if (entry.chunked) {
-				UtilityFunctions::push_error("DSPkg: Zstd repack of chunked sources is not supported yet: ", entry.resource_path);
+				UtilityFunctions::push_error("DSPkg: Compressed repack of chunked sources is not supported yet: ", entry.resource_path);
 				return ERR_UNAVAILABLE;
 			}
 			Ref<FileAccess> source = FileAccess::open(entry.dstex_path, FileAccess::READ);
 			if (source.is_null() || !source->is_open()) {
-				UtilityFunctions::push_error("DSPkg: Failed to open source for Zstd repack: ", entry.dstex_path);
+				UtilityFunctions::push_error("DSPkg: Failed to open source for repack: ", entry.dstex_path);
 				return ERR_CANT_OPEN;
 			}
 			bool all_shrink = true;
@@ -1323,14 +1339,44 @@ Error DSPkg::finalize() {
 					all_shrink = false;
 					break;
 				}
-				const PackedByteArray footprint = repack_decoder->decompress(compressed, static_cast<int>(uncomp_size));
-				if (footprint.size() != uncomp_size) {
-					all_shrink = false;
-					break;
+				PackedByteArray footprint;
+				const uint8_t source_format = entry.compression_format;
+				if (source_format == static_cast<uint8_t>(DSCompressionFormat::NONE)) {
+					if (comp_size != uncomp_size) {
+						all_shrink = false;
+						break;
+					}
+					footprint = compressed;
+				} else if (source_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+					if (repack_zstd_guard.ctx == nullptr) {
+						repack_zstd_guard.ctx = zstd_codec::create_decode_context();
+					}
+					footprint.resize(static_cast<int64_t>(uncomp_size));
+					const Error err = zstd_codec::decompress(repack_zstd_guard.ctx, compressed.ptr(),
+							static_cast<size_t>(compressed.size()), footprint.ptrw(), static_cast<size_t>(footprint.size()),
+							static_cast<uint64_t>(uncomp_size), nullptr);
+					if (err != OK || footprint.size() != uncomp_size) {
+						all_shrink = false;
+						break;
+					}
+				} else {
+					footprint = repack_decoder->decompress(compressed, static_cast<int>(uncomp_size));
+					if (footprint.size() != uncomp_size) {
+						all_shrink = false;
+						break;
+					}
 				}
 				PackedByteArray frame;
-				const Error err = zstd_codec::compress(footprint.ptr(), static_cast<size_t>(uncomp_size), repack_level, frame);
-				if (err != OK || frame.size() >= uncomp_size) {
+				if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD)) {
+					const Error err = zstd_codec::compress(footprint.ptr(), static_cast<size_t>(uncomp_size), repack_level, frame);
+					if (err != OK) {
+						all_shrink = false;
+						break;
+					}
+				} else {
+					frame = repack_encoder->compress(footprint, std::clamp(repack_level, 1, 12));
+				}
+				if (frame.size() <= 0 || frame.size() >= uncomp_size) {
 					all_shrink = false;
 					break;
 				}
@@ -1338,13 +1384,18 @@ Error DSPkg::finalize() {
 			}
 			source->close();
 			if (all_shrink) {
-				zstd_frames[i] = std::move(frames);
-				repack_formats[i] = static_cast<int>(DSCompressionFormat::ZSTD);
+				repack_frames[i] = std::move(frames);
+				repack_formats[i] = repack_target;
 			} else {
 				repack_formats[i] = static_cast<int>(DSCompressionFormat::NONE);
 			}
 		}
 	}
+
+	auto uses_stored_frames = [&](uint32_t p_i) -> bool {
+		return repack_formats[p_i] == static_cast<int>(DSCompressionFormat::ZSTD) ||
+				repack_formats[p_i] == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	};
 
 	// Deduplicate entries that stage the exact same .dstex source (e.g.
 	// res://...png and its res://.godot/imported/...dstex alias). Canonical
@@ -1529,16 +1580,16 @@ Error DSPkg::finalize() {
 		const uint8_t out_compression = repack_entry
 				? static_cast<uint8_t>(repack_formats[i])
 				: item.compression_format;
-		PackedInt32Array zstd_sizes;
-		if (repack_entry && repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD)) {
-			zstd_sizes.resize(static_cast<int64_t>(zstd_frames[i].size()));
-			for (int64_t f = 0; f < zstd_sizes.size(); ++f) {
-				zstd_sizes[f] = static_cast<int32_t>(zstd_frames[i][f].size());
+		PackedInt32Array encoded_sizes;
+		if (repack_entry && uses_stored_frames(i)) {
+			encoded_sizes.resize(static_cast<int64_t>(repack_frames[i].size()));
+			for (int64_t f = 0; f < encoded_sizes.size(); ++f) {
+				encoded_sizes[f] = static_cast<int32_t>(repack_frames[i][f].size());
 			}
 		}
 		const PackedInt32Array &out_mip_sizes =
-				(repack_entry && repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD))
-						? zstd_sizes
+				(repack_entry && uses_stored_frames(i))
+						? encoded_sizes
 						: (repack_entry ? item.mip_uncompressed_sizes : mip_sizes_entry);
 
 		const bool per_mip_payload = write_gpu_metadata && item.gpu_metadata && subresources > 1;
@@ -2193,13 +2244,13 @@ Error DSPkg::finalize() {
 					}
 					contiguous_cursor += mip_size;
 				}
-				const bool write_zstd = repack_entry && repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD);
-				const uint64_t out_size = write_zstd
-						? static_cast<uint64_t>(zstd_frames[i][mip].size())
+				const bool write_stored = repack_entry && uses_stored_frames(i);
+				const uint64_t out_size = write_stored
+						? static_cast<uint64_t>(repack_frames[i][mip].size())
 						: (repack_entry ? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])) : mip_size);
 				bool ok;
-				if (write_zstd) {
-					ok = write_bytes(zstd_frames[i][mip].ptr(), static_cast<uint64_t>(zstd_frames[i][mip].size()));
+				if (write_stored) {
+					ok = write_bytes(repack_frames[i][mip].ptr(), static_cast<uint64_t>(repack_frames[i][mip].size()));
 					if (!ok) {
 						write_failed = true;
 					}
@@ -2232,13 +2283,13 @@ Error DSPkg::finalize() {
 					slice_offset = static_cast<uint64_t>(item.source_mip_offsets[slice]);
 					slice_size = static_cast<uint64_t>(static_cast<uint32_t>(item.source_mip_sizes[slice]));
 				}
-				const bool write_zstd = repack_entry && repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD);
-				const uint64_t out_size = write_zstd
-						? static_cast<uint64_t>(zstd_frames[i][slice].size())
+				const bool write_stored = repack_entry && uses_stored_frames(i);
+				const uint64_t out_size = write_stored
+						? static_cast<uint64_t>(repack_frames[i][slice].size())
 						: (repack_entry ? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[slice])) : slice_size);
 				bool ok;
-				if (write_zstd) {
-					ok = write_bytes(zstd_frames[i][slice].ptr(), static_cast<uint64_t>(zstd_frames[i][slice].size()));
+				if (write_stored) {
+					ok = write_bytes(repack_frames[i][slice].ptr(), static_cast<uint64_t>(repack_frames[i][slice].size()));
 					if (!ok) {
 						write_failed = true;
 					}
