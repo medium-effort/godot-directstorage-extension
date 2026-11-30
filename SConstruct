@@ -884,14 +884,16 @@ def _assert_dll_naming_consistent():
         or any(t in skip_targets for t in SCons.Script.COMMAND_LINE_TARGETS)
     ):
         return
-    # Every platform in the manifest is validated, not just Windows: the stem
-    # and debug tag are shared, only the prefix/extension differ.
-    _posix = "lib" + ADDON_BINARY_NAME
+    # Every platform in the manifest is validated, not just the one being
+    # built. Each family has a fixed stem: the current build's ADDON_BINARY_NAME
+    # must not leak into the x86_64/Linux/macOS keys on a Windows ARM64 build.
+    _x64_binary = ADDON_BINARY_STEM + "_64"
     _arm64_binary = ADDON_BINARY_STEM + "_arm64"
+    _posix = "lib" + _x64_binary
     expected = {
-        "windows.editor.x86_64": ADDON_BINARY_NAME + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
-        "windows.debug.x86_64": ADDON_BINARY_NAME + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
-        "windows.release.x86_64": ADDON_BINARY_NAME + ".dll",
+        "windows.editor.x86_64": _x64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
+        "windows.debug.x86_64": _x64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
+        "windows.release.x86_64": _x64_binary + ".dll",
         "windows.editor.arm64": _arm64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
         "windows.debug.arm64": _arm64_binary + ADDON_BINARY_DEBUG_SUFFIX + ".dll",
         "windows.release.arm64": _arm64_binary + ".dll",

@@ -35,10 +35,13 @@ func test_gdextension_manifest_structure() -> void:
 	var target_name := "release" if OS.has_feature("template_release") else "debug"
 	var target_prefix := platform_name + "." + target_name + "."
 	var target_key := platform_name + "." + target_name
+	# Windows declares both x86_64 and arm64 libraries, but a given run only
+	# builds the host architecture. Filter the active entries accordingly.
+	var arch_name := Engine.get_architecture_name()
 	var active_count := 0
 	for k in lib_keys:
 		var ks := String(k)
-		if ks != target_key and not ks.begins_with(target_prefix):
+		if ks != target_key and not ks.begins_with(target_prefix + arch_name):
 			continue
 		active_count += 1
 		var rel := String(sections["libraries"][k]).strip_edges().trim_prefix("\"").trim_suffix("\"")
