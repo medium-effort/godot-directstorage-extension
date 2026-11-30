@@ -1,27 +1,27 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$LogPath,
+    [string]$StagingProofPath,
     [Parameter(Mandatory = $true)]
     [string]$ResultsPath
 )
 
 # Proves a D3D12 WARP smoke actually ran instead of silently skipping because
-# the DirectStorage runtime was not staged. The runner emits the "Staged N
-# DirectStorage runtime DLL(s)" line only through -Verbose.
+# the DirectStorage runtime was not staged. The runner writes its staging proof
+# to a dedicated file; Godot's redirected stdout does not contain runner lines.
 
 $ErrorActionPreference = 'Stop'
 
-if (-not (Test-Path -LiteralPath $LogPath)) {
-    Write-Host "ERROR: runner log not found: $LogPath" -ForegroundColor Red
+if (-not (Test-Path -LiteralPath $StagingProofPath)) {
+    Write-Host "ERROR: staging proof not found: $StagingProofPath" -ForegroundColor Red
     exit 1
 }
-$log = Get-Content -LiteralPath $LogPath -Raw
-if ($log -match 'no dstorage\*\.dll') {
+$proof = Get-Content -LiteralPath $StagingProofPath -Raw
+if ($proof -match 'no dstorage\*\.dll') {
     Write-Host "ERROR: the runner reported no dstorage*.dll; the smoke did not stage a runtime." -ForegroundColor Red
     exit 1
 }
-if ($log -notmatch 'Staged \d+ DirectStorage runtime DLL\(s\) into fixture') {
-    Write-Host "ERROR: the runner log has no 'Staged N DirectStorage runtime DLL(s)' line; rerun with -Verbose." -ForegroundColor Red
+if ($proof -notmatch 'Staged \d+ DirectStorage runtime DLL\(s\) into fixture') {
+    Write-Host "ERROR: the staging proof has no 'Staged N DirectStorage runtime DLL(s)' line." -ForegroundColor Red
     exit 1
 }
 
