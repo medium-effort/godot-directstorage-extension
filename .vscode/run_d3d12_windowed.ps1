@@ -279,18 +279,38 @@ Write-Host ("Test library: {0} ({1:yyyy-MM-dd HH:mm:ss}) -> {2}" -f $TestDll.Nam
 # dstorage*.dll the Win32Backend init fails and every GPU suite silently
 # skips (observed all-skip on D3D12 hardware). Refresh every run; a missing
 # local runtime warns once and keeps the old skip behavior.
-$RuntimeSrcDir = Join-Path $RepoRoot "project/addons/directstorage_accelerator/bin"
+# Win32Backend resolves res://addons/directstorage_accelerator/bin/<arch> on
+# Windows, so both the source and the fixture destination must match the
+# architecture of the Godot process. Never stage x64 runtime DLLs into an
+# ARM64 run: LoadLibraryExW would fail with ERROR_BAD_EXE_FORMAT and the GPU
+# suites would silently skip again.
+$HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$TargetArch = if ($HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+$AddonBin = Join-Path $RepoRoot "project/addons/directstorage_accelerator/bin"
+$ArchBin = Join-Path $AddonBin $TargetArch
+if (Test-Path -LiteralPath $ArchBin) {
+    $RuntimeSrcDir = $ArchBin
+}
+elseif ($TargetArch -eq "x64") {
+    $RuntimeSrcDir = $AddonBin # legacy flat layout in the primary checkout
+}
+else {
+    # No ARM64 fallback to the flat x64 layout: leave the path explicit so the
+    # missing-runtime warning names the directory the backend actually probes.
+    $RuntimeSrcDir = $ArchBin
+}
 $FixtureAddonBin = Join-Path $FixtureRoot "addons/directstorage_accelerator/bin"
-$RuntimeDlls = @(Get-ChildItem -Path $RuntimeSrcDir -Filter "dstorage*.dll" -File -ErrorAction SilentlyContinue)
+$FixtureRuntimeDir = Join-Path $FixtureAddonBin $TargetArch
+$RuntimeDlls = @(Get-ChildItem -LiteralPath $RuntimeSrcDir -Filter "dstorage*.dll" -File -ErrorAction SilentlyContinue)
 if ($RuntimeDlls.Count -eq 0) {
     Write-Host "Warning: no dstorage*.dll in $RuntimeSrcDir; D3D12 GPU suites will skip." -ForegroundColor Yellow
 }
 else {
-    if (-not (Test-Path -LiteralPath $FixtureAddonBin)) {
-        New-Item -ItemType Directory -Force -Path $FixtureAddonBin | Out-Null
+    if (-not (Test-Path -LiteralPath $FixtureRuntimeDir)) {
+        New-Item -ItemType Directory -Force -Path $FixtureRuntimeDir | Out-Null
     }
     foreach ($runtimeDll in $RuntimeDlls) {
-        Copy-Item -LiteralPath $runtimeDll.FullName -Destination (Join-Path $FixtureAddonBin $runtimeDll.Name) -Force
+        Copy-Item -LiteralPath $runtimeDll.FullName -Destination (Join-Path $FixtureRuntimeDir $runtimeDll.Name) -Force
     }
     Write-VerboseHost "Staged $($RuntimeDlls.Count) DirectStorage runtime DLL(s) into fixture." -ForegroundColor DarkGray
 }
