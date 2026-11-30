@@ -799,6 +799,13 @@ zstd_sources = (
 _zstd_asm_archs = ("x86_64", "universal")
 if env["arch"] in _zstd_asm_archs and "msvc" not in env["TOOLS"]:
     zstd_sources += ["thirdparty/zstd/decompress/huf_decompress_amd64.S"]
+    if env["platform"] == "macos":
+        # SCons' ASPP builder uses $ASPPFLAGS and does not inherit $CCFLAGS.
+        # godot-cpp puts -arch (plus SDK/deployment flags) in CCFLAGS; without
+        # them clang assembles the .S for the arm64 host slice only and ld64
+        # ignores that object when linking the x86_64 slice. The test env is
+        # cloned from this one, so this also fixes the gdextest library.
+        env["ASPPFLAGS"] = list(env["CCFLAGS"])
 if env["target"] != "template_release":
     env.Append(CPPDEFINES=["DSGD_ENABLE_ZSTD_COMPRESSOR"])
     zstd_sources += Glob("thirdparty/zstd/compress/*.c")
