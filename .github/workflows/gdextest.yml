@@ -506,7 +506,7 @@ jobs:
         if: matrix.os == 'windows-11-arm'
         shell: pwsh
         run: |
-          ./.github/scripts/verify_warp_smoke.ps1 -LogPath .vscode/d3d12_stdout.log -ResultsPath build/gdextest/project/d3d12_windowed.json
+          ./.github/scripts/verify_warp_smoke.ps1 -StagingProofPath build/gdextest/project/warp_staging.txt -ResultsPath build/gdextest/project/d3d12_windowed.json
 
       - name: Upload WARP smoke artifacts
         uses: actions/upload-artifact@v4
@@ -515,6 +515,7 @@ jobs:
           name: warp-smoke-windows-11-arm
           path: |
             build/gdextest/project/d3d12_windowed.json
+            build/gdextest/project/warp_staging.txt
             .vscode/d3d12_stdout.log
             .vscode/d3d12_stderr.log
           if-no-files-found: ignore

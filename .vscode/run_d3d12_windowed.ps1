@@ -301,8 +301,13 @@ else {
 }
 $FixtureAddonBin = Join-Path $FixtureRoot "addons/directstorage_accelerator/bin"
 $FixtureRuntimeDir = Join-Path $FixtureAddonBin $TargetArch
+# The verbose staging line goes to the CI step console, not to Godot's redirected
+# stdout. Write an explicit proof file so a CI step can verify staging without
+# scraping console output. Rewrite it every run to avoid a stale success.
+$StagingProofPath = Join-Path $FixtureRoot "warp_staging.txt"
 $RuntimeDlls = @(Get-ChildItem -LiteralPath $RuntimeSrcDir -Filter "dstorage*.dll" -File -ErrorAction SilentlyContinue)
 if ($RuntimeDlls.Count -eq 0) {
+    [System.IO.File]::WriteAllText($StagingProofPath, "no dstorage*.dll in $RuntimeSrcDir`n", [System.Text.UTF8Encoding]::new($false))
     Write-Host "Warning: no dstorage*.dll in $RuntimeSrcDir; D3D12 GPU suites will skip." -ForegroundColor Yellow
 }
 else {
@@ -312,6 +317,8 @@ else {
     foreach ($runtimeDll in $RuntimeDlls) {
         Copy-Item -LiteralPath $runtimeDll.FullName -Destination (Join-Path $FixtureRuntimeDir $runtimeDll.Name) -Force
     }
+    $stagingProof = "Staged $($RuntimeDlls.Count) DirectStorage runtime DLL(s) into fixture.`nSource: $RuntimeSrcDir`nDestination: $FixtureRuntimeDir`n"
+    [System.IO.File]::WriteAllText($StagingProofPath, $stagingProof, [System.Text.UTF8Encoding]::new($false))
     Write-VerboseHost "Staged $($RuntimeDlls.Count) DirectStorage runtime DLL(s) into fixture." -ForegroundColor DarkGray
 }
 
