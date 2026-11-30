@@ -25,6 +25,20 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 - **Texture Migration Tool**: Includes an editor dialog (**Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**) to batch-convert existing project textures to `.dstex`.
 - **LightmapGI Layered Streaming**: A `DirectStorage Texture2DArray` importer converts baked lightmap atlases into layered 2D_ARRAY `.dstex` assets that stream through DirectStorage. Re-bakes can restore the importer automatically, and existing `.ctexarray` sidecars can be migrated while keeping their slice grid and UID.
 
+## Who Is This For?
+
+`dsgd` is built primarily for **texture-heavy 3D desktop games** targeting Windows (D3D12) where loading or streaming hundreds of megabytes (or gigabytes) of VRAM textures is a measurable bottleneck.
+
+**Best fit:**
+- **Texture-heavy 3D games (PBR, high-res stylized, or large worlds)**: Projects shipping large S3TC/BPTC (`VRAM Compressed`) texture libraries that want faster cold boots, faster level swaps, and ~1.8x smaller exported texture footprints without switching to Basis Universal.
+- **Open-world and seamless zone-streaming games**: Games that stream textures during active gameplay and need paced background GPU uploads (`DSPreloader` + `DSTextureCache`) with much lower CPU overhead than multi-threaded CPU decompression.
+- **Cross-platform desktop games with a primary Windows D3D12 target**: Projects that want DirectStorage hardware acceleration on Windows while keeping the exact same asset pipeline running on Linux and macOS via `SoftwareFallback`.
+
+**Probably not worth it (use Godot's built-in `Texture2D` importer instead):**
+- **Pure 2D, pixel-art, or UI-heavy games**: Godot's built-in importer already supports Lossless/Lossy PNG and WebP `.ctex` compression (which is usually smaller for 2D art) and avoids `.dstex` GPU padding and compatibility caveats.
+- **Lightweight or low-asset 3D games**: If your project only ships tens of megabytes of textures, load times are already short enough that adding a separate `textures.dspkg` archive, D3D12 requirement, and runtime DLL deployment brings little practical gain. Even for disk size, GDeflate mainly shrinks large `VRAM Compressed` S3TC/BPTC or large uncompressed RGBA8 textures; savings on small textures are minimal, and on CPU-only/Linux/macOS targets GDeflate trades slower loads for smaller installs.
+- **Geometry- or shader-bound scenes**: `dsgd` accelerates texture I/O and upload, not `.res` mesh loading, node instantiation, or PSO/shader compilation.
+- **Non-D3D12, mobile, or web projects**: DirectStorage hardware DMA only runs on Windows D3D12 (x64); mobile and web are unsupported. Embed PCK exports are supported on desktop, but `textures.dspkg` must stay a standalone file beside the executable (embedding the archive inside the PCK disables DirectStorage DMA).
 
 ## Supported Platforms
 
