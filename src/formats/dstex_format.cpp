@@ -1021,7 +1021,7 @@ void DSTex::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("read_from_file", "path"), &DSTex::read_from_file);
 	ClassDB::bind_method(D_METHOD("get_file_info", "path"), &DSTex::get_file_info);
 	ClassDB::bind_method(D_METHOD("repack_uncompressed_to_buffer", "src_path"), &DSTex::repack_uncompressed_to_buffer);
-	ClassDB::bind_method(D_METHOD("repack_with_compression_to_buffer", "src_path", "format", "level"), &DSTex::repack_with_compression_to_buffer, DEFVAL(0), DEFVAL(3));
+	ClassDB::bind_method(D_METHOD("repack_with_compression_to_buffer", "src_path", "format", "level", "source_level"), &DSTex::repack_with_compression_to_buffer, DEFVAL(0), DEFVAL(3), DEFVAL(-1));
 
 	ClassDB::bind_static_method("DSTex", D_METHOD("is_format_supported", "image_format"), &DSTex::is_format_supported);
 	ClassDB::bind_static_method("DSTex", D_METHOD("godot_format_to_rd_format", "image_format", "is_srgb"), &DSTex::godot_format_to_rd_format, DEFVAL(false));
@@ -2528,7 +2528,7 @@ Dictionary DSTex::get_file_info(const String &p_path) {
 	return read_header(p_path);
 }
 
-PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_path, int p_format, int p_level) {
+PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_path, int p_format, int p_level, int p_source_level) {
 	Dictionary hdr = read_header(p_src_path);
 	if (hdr.is_empty()) {
 		return PackedByteArray();
@@ -2560,6 +2560,13 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 			!ds_compression_format_is_valid(static_cast<uint8_t>(comp_fmt))) {
 		UtilityFunctions::push_error("DSTex: Unsupported codec/transform for repack: ", p_src_path);
 		return PackedByteArray();
+	}
+	const int effective_target_level = p_format == static_cast<int>(DSCompressionFormat::GDEFLATE)
+			? std::clamp(p_level, 1, 12)
+			: std::clamp(p_level, 1, 19);
+	if (comp_fmt == p_format && p_source_level >= 0 && p_source_level == effective_target_level) {
+		// Same codec and level: the file already is the requested output.
+		return FileAccess::get_file_as_bytes(p_src_path);
 	}
 	if (version == 1) {
 		// v1 payloads store natural rows: their mip table carries no

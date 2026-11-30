@@ -28,6 +28,9 @@ public:
 	~GDeflateCompressor();
 
 	PackedByteArray compress(const PackedByteArray &p_input, int p_level = -1);
+	// C++-only: encode without dispatching to the worker pool. Used from inside
+	// repack jobs, where a nested pool wait would deadlock. Not bound to ClassDB.
+	PackedByteArray compress_serial(const PackedByteArray &p_input, int p_level = -1);
 	int compress_bound(int p_input_size) const;
 
 	void set_compression_level(int p_level);

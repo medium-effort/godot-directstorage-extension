@@ -55,7 +55,8 @@
 			<param index="0" name="src_path" type="String" />
 			<param index="1" name="format" type="int" default="0" />
 			<param index="2" name="level" type="int" default="3" />
-			<description>Repacks a GDeflate, NONE or Zstd [code].dstex[/code] file into a v3 container using [param format] (0 = NONE, 1 = GDeflate, 2 = Zstd). Zstd frames follow the single-frame contract with an explicit content size. If any encoded frame does not shrink its mip, the whole file falls back to NONE. Requires an editor/debug build for Zstd encoding; template_release game runtimes have no encoder.</description>
+			<param index="3" name="source_level" type="int" default="-1" />
+			<description>Repacks a GDeflate, NONE or Zstd [code].dstex[/code] file into a v3 container using [param format] (0 = NONE, 1 = GDeflate, 2 = Zstd). Zstd frames follow the single-frame contract with an explicit content size. If any encoded frame does not shrink its mip, the whole file falls back to NONE. Requires an editor/debug build for Zstd encoding; template_release game runtimes have no encoder. When [param source_level] matches the target level and the source already uses [param format], the file bytes are returned unchanged.</description>
 		</method>
 		<method name="normalize_image" qualifiers="static">
 			<return type="void" />

@@ -160,4 +160,26 @@ PackedByteArray GDeflateDecompressor::decompress(const PackedByteArray &p_compre
 	return output;
 }
 
+PackedByteArray GDeflateDecompressor::decompress_serial(const PackedByteArray &p_compressed, int p_original_size) {
+	if (p_compressed.size() == 0 || p_original_size <= 0) {
+		return PackedByteArray();
+	}
+	if (static_cast<uint64_t>(p_original_size) > DSTEX_MAX_TOTAL_BYTES) {
+		report_decompression_error("GDeflateDecompressor: Original size exceeds maximum allowed size (512 MiB).");
+		return PackedByteArray();
+	}
+	if (!validate_stream(p_compressed, p_original_size)) {
+		report_decompression_error("GDeflateDecompressor: Invalid stream, original size, or impossible expansion.");
+		return PackedByteArray();
+	}
+	PackedByteArray output;
+	output.resize(p_original_size);
+	if (!GDeflate::Decompress(output.ptrw(), static_cast<size_t>(p_original_size),
+			p_compressed.ptr(), p_compressed.size(), 1, nullptr)) {
+		report_decompression_error("GDeflateDecompressor: Serial decompression failed.");
+		return PackedByteArray();
+	}
+	return output;
+}
+
 } // namespace godot

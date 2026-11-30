@@ -584,7 +584,7 @@ func _apply_steampipe_alignment() -> void:
 ## v3 GDeflate-inline files share the v2 footprint layout. Chunked v3 files are
 ## staged with their chunk table into a v5 archive; only Zstd/GACL still has no
 ## archive representation, so those fall back to the header-only path.
-func _read_v2_footprint_metadata(dstex_path: String) -> Dictionary:
+func _read_v2_footprint_metadata(dstex_path: String, source_path: String = "") -> Dictionary:
 	if not ClassDB.class_exists("DSTex"):
 		return {}
 	var dstex: RefCounted = ClassDB.instantiate("DSTex")
@@ -597,8 +597,8 @@ func _read_v2_footprint_metadata(dstex_path: String) -> Dictionary:
 	if version == 3:
 		# NONE (0) is a payload the v5 archive can stage, so only Zstd/GACL
 		# (and any future codec) lacks an archive representation here.
-		if int(metadata.get("compression_format", 1)) not in [0, 1] or int(metadata.get("gacl_transform", 0)) != 0:
-			push_warning(LOG_PREFIX + "v3 payload in '" + dstex_path + "' needs Zstd/GACL support archives do not have; bundling without GPU mip metadata.")
+		if int(metadata.get("compression_format", 1)) not in [0, 1, 2] or int(metadata.get("gacl_transform", 0)) != 0:
+			push_warning(LOG_PREFIX + "v3 payload in '" + dstex_path + "' uses an unsupported codec or transform; bundling without GPU mip metadata.")
 			return {}
 	var mip_count := int(metadata.get("mip_count", 0))
 	var mip_sizes: PackedInt32Array = metadata.get("mip_sizes", PackedInt32Array())
@@ -607,6 +607,15 @@ func _read_v2_footprint_metadata(dstex_path: String) -> Dictionary:
 	if mip_count <= 0 or mip_sizes.size() != mip_count or mip_uncompressed_sizes.size() != mip_count or mip_row_pitches.size() != mip_count:
 		push_warning(LOG_PREFIX + "Invalid v2 footprint metadata in: " + dstex_path)
 		return {}
+	# The importer records its GDeflate level in the source .import sidecar, not
+	# in the .dstex container. Carry it through staging so repack can skip
+	# entries that already use the requested codec and level.
+	if source_path != "" and int(metadata.get("compression_format", 1)) == 1:
+		var import_path := source_path + ".import"
+		if FileAccess.file_exists(import_path):
+			var cfg := ConfigFile.new()
+			if cfg.load(import_path) == OK:
+				metadata["source_codec_level"] = int(cfg.get_value("params", "compression/gdeflate_level", -1))
 	return metadata
 
 ## Single writer for the four values the shipped game reads from
@@ -678,14 +687,18 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 			var target_level: int = _compression_level_for(target_format)
 			var tex_repacker := ClassDB.instantiate("DSTex")
 			if tex_repacker != null:
-				var source_format: int = int(tex_repacker.read_header(dstex_path).get("compression_format", 1))
+				var source_meta: Dictionary = _read_v2_footprint_metadata(dstex_path, path)
+				if source_meta.is_empty():
+					source_meta = tex_repacker.read_header(dstex_path)
+				var source_format: int = int(source_meta.get("compression_format", 1))
+				var source_level: int = int(source_meta.get("source_codec_level", -1))
 				# An explicitly uncompressed import stays uncompressed, matching
 				# the archive path's behavior.
 				if target_format != 0 and source_format == 0:
 					return
 				var repacked: PackedByteArray = PackedByteArray()
 				if tex_repacker.has_method("repack_with_compression_to_buffer"):
-					repacked = tex_repacker.call("repack_with_compression_to_buffer", dstex_path, target_format, target_level)
+					repacked = tex_repacker.call("repack_with_compression_to_buffer", dstex_path, target_format, target_level, source_level)
 				elif target_format == 0 and tex_repacker.has_method("repack_uncompressed_to_buffer"):
 					repacked = tex_repacker.call("repack_uncompressed_to_buffer", dstex_path)
 				if not repacked.is_empty():
@@ -706,7 +719,7 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 		_skip_payload(path)
 		return
 
-	var mip_metadata := _read_v2_footprint_metadata(dstex_path)
+	var mip_metadata := _read_v2_footprint_metadata(dstex_path, path)
 	var add_err: Error = _dspkg.add_texture(path, dstex_path, mip_metadata)
 	if add_err != OK:
 		_abort_archive("Failed to add texture to archive ('" + path + "' and remap target '" + dstex_path + "'): " + error_string(add_err) + ". DSPkg bundling was aborted.")

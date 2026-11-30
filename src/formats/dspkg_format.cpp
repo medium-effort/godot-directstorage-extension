@@ -11,6 +11,7 @@
 #include "compression/gdeflate_decompressor.h"
 #include "compression/zstd_codec.h"
 #include "core/ds_settings.h"
+#include "core/dsgd_parallel.h"
 #include "gen/dspkg_encryption_key.h"
 #include "monocypher.h"
 #include <godot_cpp/classes/dir_access.hpp>
@@ -20,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -1016,6 +1018,7 @@ Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_pa
 	}
 
 	Dictionary source_metadata = p_mip_metadata.is_empty() ? dstex_header : p_mip_metadata;
+	entry.source_codec_level = static_cast<int>(source_metadata.get("source_codec_level", -1));
 	if (p_mip_metadata.is_empty() && (dstex_version == 2 || dstex_version == 3)) {
 		source_metadata["version"] = dstex_version;
 	}
@@ -1295,38 +1298,85 @@ Error DSPkg::finalize() {
 
 	// Encoded repack targets need frame sizes before the TOC layout loop, so
 	// decode each eligible source to footprints and encode up front. A file
-	// whose frames do not all shrink falls back to NONE for that entry.
+	// whose frames do not all shrink falls back to NONE for that entry. Work is
+	// spread over Godot's pool with the codec-agnostic dsgd_parallel_for helper.
 	std::vector<std::vector<PackedByteArray>> repack_frames(count);
 	std::vector<int> repack_formats(count, repack_target);
 	if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD) ||
 			repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
-		Ref<GDeflateDecompressor> repack_decoder;
-		repack_decoder.instantiate();
-		Ref<GDeflateCompressor> repack_encoder;
-		if (repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
-			repack_encoder.instantiate();
-		}
-		struct RepackZstdGuard {
-			zstd_codec::DecodeContext *ctx = nullptr;
-			~RepackZstdGuard() {
-				if (ctx != nullptr) {
-					zstd_codec::free_decode_context(ctx);
-				}
-			}
-		} repack_zstd_guard;
-		for (uint32_t i = 0; i < count; ++i) {
+		struct RepackParallel {
+			std::atomic<uint32_t> next{ 0 };
+			uint32_t count = 0;
+			int error = OK;
+			String error_message;
+			std::mutex error_mutex;
+			std::function<void(uint32_t)> process;
+		} bridge;
+		bridge.count = count;
+		bridge.process = [&](uint32_t i) {
 			const DSPkgStagedEntry &entry = *sorted_entries[i];
 			if (!should_repack_entry(entry)) {
-				continue;
+				return;
 			}
+			const int effective_target_level = repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)
+					? std::clamp(repack_level, 1, 12)
+					: std::clamp(repack_level, 1, 19);
+			// Same codec and same level: the source payload already is the
+			// desired output. Copy it instead of decoding and re-encoding.
+			if (static_cast<int>(entry.compression_format) == repack_target &&
+					entry.source_codec_level == effective_target_level) {
+				Ref<FileAccess> source_copy = FileAccess::open(entry.dstex_path, FileAccess::READ);
+				if (source_copy.is_null() || !source_copy->is_open()) {
+					std::lock_guard<std::mutex> lock(bridge.error_mutex);
+					bridge.error = ERR_CANT_OPEN;
+					bridge.error_message = "DSPkg: Failed to open source for repack: " + entry.dstex_path;
+					return;
+				}
+				std::vector<PackedByteArray> frames;
+				frames.reserve(entry.source_mip_offsets.size());
+				for (int64_t m = 0; m < entry.source_mip_offsets.size(); ++m) {
+					const int64_t size = static_cast<int64_t>(static_cast<uint32_t>(entry.source_mip_sizes[m]));
+					source_copy->seek(static_cast<uint64_t>(entry.source_mip_offsets[m]));
+					const PackedByteArray payload = source_copy->get_buffer(size);
+					if (payload.size() != size) {
+						frames.clear();
+						break;
+					}
+					frames.push_back(payload);
+				}
+				source_copy->close();
+				if (static_cast<int64_t>(frames.size()) == entry.source_mip_offsets.size()) {
+					repack_frames[i] = std::move(frames);
+					repack_formats[i] = repack_target;
+					return;
+				}
+			}
+			Ref<GDeflateDecompressor> repack_decoder;
+			repack_decoder.instantiate();
+			Ref<GDeflateCompressor> repack_encoder;
+			if (repack_target == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+				repack_encoder.instantiate();
+			}
+			struct LocalZstdGuard {
+				zstd_codec::DecodeContext *ctx = nullptr;
+				~LocalZstdGuard() {
+					if (ctx != nullptr) {
+						zstd_codec::free_decode_context(ctx);
+					}
+				}
+			} local_zstd_guard;
 			if (entry.chunked) {
-				UtilityFunctions::push_error("DSPkg: Compressed repack of chunked sources is not supported yet: ", entry.resource_path);
-				return ERR_UNAVAILABLE;
+				std::lock_guard<std::mutex> lock(bridge.error_mutex);
+				bridge.error = ERR_UNAVAILABLE;
+				bridge.error_message = "DSPkg: Compressed repack of chunked sources is not supported yet: " + entry.resource_path;
+				return;
 			}
 			Ref<FileAccess> source = FileAccess::open(entry.dstex_path, FileAccess::READ);
 			if (source.is_null() || !source->is_open()) {
-				UtilityFunctions::push_error("DSPkg: Failed to open source for repack: ", entry.dstex_path);
-				return ERR_CANT_OPEN;
+				std::lock_guard<std::mutex> lock(bridge.error_mutex);
+				bridge.error = ERR_CANT_OPEN;
+				bridge.error_message = "DSPkg: Failed to open source for repack: " + entry.dstex_path;
+				return;
 			}
 			bool all_shrink = true;
 			std::vector<PackedByteArray> frames;
@@ -1348,11 +1398,11 @@ Error DSPkg::finalize() {
 					}
 					footprint = compressed;
 				} else if (source_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
-					if (repack_zstd_guard.ctx == nullptr) {
-						repack_zstd_guard.ctx = zstd_codec::create_decode_context();
+					if (local_zstd_guard.ctx == nullptr) {
+						local_zstd_guard.ctx = zstd_codec::create_decode_context();
 					}
 					footprint.resize(static_cast<int64_t>(uncomp_size));
-					const Error err = zstd_codec::decompress(repack_zstd_guard.ctx, compressed.ptr(),
+					const Error err = zstd_codec::decompress(local_zstd_guard.ctx, compressed.ptr(),
 							static_cast<size_t>(compressed.size()), footprint.ptrw(), static_cast<size_t>(footprint.size()),
 							static_cast<uint64_t>(uncomp_size), nullptr);
 					if (err != OK || footprint.size() != uncomp_size) {
@@ -1360,7 +1410,7 @@ Error DSPkg::finalize() {
 						break;
 					}
 				} else {
-					footprint = repack_decoder->decompress(compressed, static_cast<int>(uncomp_size));
+					footprint = repack_decoder->decompress_serial(compressed, static_cast<int>(uncomp_size));
 					if (footprint.size() != uncomp_size) {
 						all_shrink = false;
 						break;
@@ -1374,7 +1424,7 @@ Error DSPkg::finalize() {
 						break;
 					}
 				} else {
-					frame = repack_encoder->compress(footprint, std::clamp(repack_level, 1, 12));
+					frame = repack_encoder->compress_serial(footprint, std::clamp(repack_level, 1, 12));
 				}
 				if (frame.size() <= 0 || frame.size() >= uncomp_size) {
 					all_shrink = false;
@@ -1389,6 +1439,24 @@ Error DSPkg::finalize() {
 			} else {
 				repack_formats[i] = static_cast<int>(DSCompressionFormat::NONE);
 			}
+		};
+		auto repack_job = [](void *p_user, uint32_t) {
+			RepackParallel *state = static_cast<RepackParallel *>(p_user);
+			while (true) {
+				const uint32_t i = state->next.fetch_add(1);
+				if (i >= state->count) {
+					break;
+				}
+				state->process(i);
+			}
+		};
+		const uint32_t workers = std::min<uint32_t>(dsgd_get_pool_capacity(), std::max<uint32_t>(1, count));
+		dsgd_parallel_for(&bridge, repack_job, workers);
+		if (bridge.error != OK) {
+			if (!bridge.error_message.is_empty()) {
+				UtilityFunctions::push_error(bridge.error_message);
+			}
+			return static_cast<Error>(bridge.error);
 		}
 	}
 

@@ -87,6 +87,27 @@ int GDeflateCompressor::get_compression_level() const {
 	return compression_level;
 }
 
+PackedByteArray GDeflateCompressor::compress_serial(const PackedByteArray &p_input, int p_level) {
+	if (p_input.size() == 0) {
+		return PackedByteArray();
+	}
+	int level = p_level;
+	if (level < 1 || level > 12) {
+		level = compression_level;
+	}
+	size_t bound = GDeflate::CompressBound(p_input.size());
+	PackedByteArray output;
+	output.resize(static_cast<int64_t>(bound));
+	size_t out_size = bound;
+	if (!GDeflate::Compress(output.ptrw(), &out_size, p_input.ptr(), p_input.size(),
+			static_cast<uint32_t>(level), 0, nullptr, 1)) {
+		report_compression_error("GDeflateCompressor: Serial compression failed.");
+		return PackedByteArray();
+	}
+	output.resize(static_cast<int64_t>(out_size));
+	return output;
+}
+
 int GDeflateCompressor::compress_bound(int p_input_size) const {
 	if (p_input_size <= 0) {
 		return 0;

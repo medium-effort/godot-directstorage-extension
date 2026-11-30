@@ -30,6 +30,9 @@ public:
 	~GDeflateDecompressor();
 
 	PackedByteArray decompress(const PackedByteArray &p_compressed, int p_original_size);
+	// C++-only: decode without dispatching to the worker pool, for use inside
+	// repack jobs. Not bound to ClassDB.
+	PackedByteArray decompress_serial(const PackedByteArray &p_compressed, int p_original_size);
 
 	// Pre-allocation predicate shared with the fallback backend: a stream is
 	// acceptable only when its TileStream header is well formed, its declared
