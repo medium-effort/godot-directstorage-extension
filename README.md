@@ -19,7 +19,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 - **Hardware-Accelerated Texture Streaming**: Streams D3D12-aligned `.dstex` textures directly into VRAM on Windows D3D12 with minimal CPU overhead.
 - **GDeflate Texture Compression**: Uses Godot's import pipeline to encode `.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, and `.dds` textures into GDeflate-compressed `.dstex` payloads (instead of `.ctex`, leaving source files untouched) for a smaller footprint and fast decompression.
 - **Automatic Export Packaging**: Packs `.dstex` assets into a single `textures.dspkg` archive for low-overhead DirectStorage offset streaming (with optional basic TOC encryption), and deploys DirectStorage DLLs and license notices beside exported binaries.
-- **Cross-Platform Software Fallback**: Runs the exact same `.dstex` and `.dspkg` assets on Linux, macOS, and non-D3D12 Windows via `SoftwareFallback` (multi-threaded CPU GDeflate decompression).
+- **Cross-Platform Software Fallback**: Runs the exact same `.dstex` and `.dspkg` assets on Linux, macOS, and non-D3D12 Windows via `SoftwareFallback` (multi-threaded CPU Zstd/GDeflate decompression).
 - **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes.
 - **Async Texture Prewarming**: Provides `DSTextureCache` and `DSPreloader` for tagged, stutter-free background texture streaming and VRAM budget management.
 - **Texture Migration Tool**: Includes an editor dialog (**Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**) to batch-convert existing project textures to `.dstex`.
@@ -36,7 +36,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 
 **Probably not worth it (use Godot's built-in `Texture2D` importer instead):**
 - **Pure 2D, pixel-art, or UI-heavy games**: Godot's built-in importer already supports Lossless/Lossy PNG and WebP `.ctex` compression (which is usually smaller for 2D art) and avoids `.dstex` GPU padding and compatibility caveats.
-- **Lightweight or low-asset 3D games**: If your project only ships tens of megabytes of textures, load times are already short enough that adding a separate `textures.dspkg` archive, D3D12 requirement, and runtime DLL deployment brings little practical gain. Even for disk size, GDeflate mainly shrinks large `VRAM Compressed` S3TC/BPTC or large uncompressed RGBA8 textures; savings on small textures are minimal, and on CPU-only/Linux/macOS targets GDeflate trades slower loads for smaller installs.
+- **Lightweight or low-asset 3D games**: If your project only ships tens of megabytes of textures, load times are already short enough that adding a separate `textures.dspkg` archive, D3D12 requirement, and runtime DLL deployment brings little practical gain. Even for disk size, GDeflate/Zstd mainly shrink large `VRAM Compressed` S3TC/BPTC or large uncompressed RGBA8 textures; savings on small textures are minimal.
 - **Geometry- or shader-bound scenes**: `dsgd` accelerates texture I/O and upload, not `.res` mesh loading, node instantiation, or PSO/shader compilation.
 - **Non-D3D12, mobile, or web projects**: DirectStorage hardware DMA only runs on Windows D3D12 (x64); mobile and web are unsupported. Embed PCK exports are supported on desktop, but `textures.dspkg` must stay a standalone file beside the executable (embedding the archive inside the PCK disables DirectStorage DMA).
 
@@ -46,8 +46,8 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 | :--- | :--- | :--- | :--- |
 | Windows 10/11 | `x86_64` | DirectStorage + GPU GDeflate (D3D12) | BypassIO on NVMe + NTFS; standard I/O on other local volumes. Falls back to `SoftwareFallback` on non-D3D12 renderers. |
 | Windows 10/11 | `arm64` | DirectStorage + GPU GDeflate (D3D12) | Supported but hardware-untested: native ARM64 builds, per-architecture runtime DLL staging, and D3D12/Win32DirectStorage backend initialization are CI-smoked under WARP. GPU GDeflate decompression and real NVMe/BypassIO behavior have not been verified on ARM64 hardware; `SoftwareFallback` remains available on non-D3D12 renderers. |
-| Linux | `x86_64` | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
-| macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU GDeflate) | Repacks `.dspkg` uncompressed by default to preserve performance. |
+| Linux | `x86_64` | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs. |
+| macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs. |
 
 Requires **Godot 4.7** (tested on Godot 4.7.2).
 
@@ -107,7 +107,7 @@ The DirectStorage runtime DLLs are installed under `bin/x64/` or `bin/arm64/` to
 ## Roadmap
 - [ ] Windows on ARM support (build, CI, and a WARP backend-init smoke are in place; GPU decompression and hardware behavior on ARM64 remain untested)
 - [ ] Support Embed PCK binary format
-- [ ] Zstd asset compression export for MacOS/Linux for faster CPU decompression
+- [x] Zstd asset compression export for MacOS/Linux for faster CPU decompression
 - [ ] Full on GPU Zstd decompression support (DirectStorage 1.4)
 
 ## Contributing
@@ -166,7 +166,7 @@ List of models used:
 ---
 
 <a id="note-1"></a>
-\* Based on median 5-iteration benchmarks (arena_v2 and bistro presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (FILE_FLAG_NO_BUFFERING) on Windows 11. Texture footprint compares .dspkg (GDeflate) against uncompressed S3TC .ctex payloads. See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
+\* Based on median 5-iteration benchmarks (arena_v2 and bistro presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (FILE_FLAG_NO_BUFFERING) on Windows 11. Texture footprint compares .dspkg (GDeflate) against uncompressed S3TC .ctex payloads. Benchmark was done on dsgd v1.0.0. See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
 
 <a id="note-2"></a>
 \*\* Full DirectStorage DMA and GPU GDeflate decompression require Windows 10/11 (x64) with Godot's D3D12 renderer. The same sources and `.dspkg`/`.dstex` assets also run cross-platform on desktop (Linux, macOS, and non-D3D12 Windows) via the `SoftwareFallback` backend (multi-threaded CPU decompression). Export-time texture codec is selected per export with `dsgd_extension/export_texture_compression` (Keep Source, Recompress to GDeflate, Recompress to Zstd, Uncompressed), defaulting to Keep Source on Windows and Recompress to Zstd on Linux/macOS. Zstd is the fastest CPU-decoding option on non-DirectStorage targets; Windows exports keep source until a DirectStorage 1.4 runtime path exists.
