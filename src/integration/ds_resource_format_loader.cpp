@@ -11,6 +11,7 @@
 #include "ds_texture_owner.h"
 #include "ds_texture_pipeline_common.h"
 #include "../compression/gdeflate_decompressor.h"
+#include "../compression/zstd_codec.h"
 #include "../core/ds_context.h"
 #include "../core/ds_log.h"
 #include "../core/ds_request.h"
@@ -476,8 +477,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	// writer that loses to its own compression stores NONE payloads, and those
 	// must not be handed to DirectStorage as GDeflate.
 	const bool is_gdeflate = p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
-	if (p_compression_format != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
-			p_compression_format != static_cast<int>(DSCompressionFormat::NONE)) {
+	const bool is_zstd = p_compression_format == static_cast<int>(DSCompressionFormat::ZSTD);
+	if (!ds_compression_format_is_valid(static_cast<uint8_t>(p_compression_format))) {
 		UtilityFunctions::push_error("DSResourceFormatLoader: Unsupported payload compression format ", p_compression_format, " for '", p_cache_key, "'.");
 		return Variant();
 	}
@@ -858,6 +859,36 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 
 			Ref<GDeflateDecompressor> gdeflate_decompressor;
 			gdeflate_decompressor.instantiate();
+			// One Zstd context per load, reused across mips and chunks and freed
+			// on every return path by the guard's destructor.
+			struct ZstdCtxGuard {
+				zstd_codec::DecodeContext *ctx = nullptr;
+				~ZstdCtxGuard() {
+					if (ctx != nullptr) {
+						zstd_codec::free_decode_context(ctx);
+					}
+				}
+			} zstd_ctx_guard;
+			auto decode_payload = [&](const PackedByteArray &p_compressed, int64_t p_expected) -> PackedByteArray {
+				if (p_expected <= 0 || p_expected > DSTEX_MAX_TOTAL_BYTES) {
+					return PackedByteArray();
+				}
+				if (is_gdeflate) {
+					return gdeflate_decompressor->decompress(p_compressed, static_cast<int>(p_expected));
+				}
+				if (is_zstd) {
+					if (zstd_ctx_guard.ctx == nullptr) {
+						zstd_ctx_guard.ctx = zstd_codec::create_decode_context();
+					}
+					PackedByteArray out;
+					out.resize(static_cast<int64_t>(p_expected));
+					const Error err = zstd_codec::decompress(zstd_ctx_guard.ctx, p_compressed.ptr(),
+							static_cast<size_t>(p_compressed.size()), out.ptrw(), static_cast<size_t>(out.size()),
+							static_cast<uint64_t>(p_expected), nullptr);
+					return err == OK ? out : PackedByteArray();
+				}
+				return p_compressed.size() == p_expected ? p_compressed : PackedByteArray();
+			};
 			Ref<FileAccess> file;
 			// Chunk arrays are flat and only contain mips with chunk_count > 1.
 			int64_t chunk_cursor = 0;
@@ -906,13 +937,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 									chunk_ok = false;
 									break;
 								}
-								PackedByteArray decoded;
-								if (is_gdeflate) {
-									decoded = gdeflate_decompressor->decompress(compressed_chunk, chunk_uncompressed_size);
-								} else if (chunk_compressed_size == chunk_uncompressed_size) {
-									// NONE chunk: the raw row slice is the payload.
-									decoded = compressed_chunk;
-								}
+								const PackedByteArray decoded = decode_payload(compressed_chunk, static_cast<int64_t>(chunk_uncompressed_size));
 								if (decoded.size() != static_cast<int64_t>(chunk_uncompressed_size) ||
 										rows_written * static_cast<uint64_t>(pitch) + chunk_uncompressed_size > static_cast<uint64_t>(expected_footprint_size)) {
 									chunk_ok = false;
@@ -928,12 +953,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 							file->seek(static_cast<uint64_t>(p_mip_offsets[i]));
 							PackedByteArray compressed_mip = file->get_buffer(static_cast<int64_t>(p_mip_sizes[i]));
 							if (compressed_mip.size() == static_cast<int64_t>(p_mip_sizes[i])) {
-								if (is_gdeflate) {
-									mip_decompressed = gdeflate_decompressor->decompress(compressed_mip, expected_footprint_size);
-								} else if (compressed_mip.size() == static_cast<int64_t>(expected_footprint_size)) {
-									// NONE: the file already holds the footprint bytes.
-									mip_decompressed = compressed_mip;
-								}
+								mip_decompressed = decode_payload(compressed_mip, static_cast<int64_t>(expected_footprint_size));
 							}
 						}
 					}
@@ -1131,7 +1151,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		return Variant();
 	}
 	const bool is_gdeflate = p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
-	if (!is_gdeflate && p_compression_format != static_cast<int>(DSCompressionFormat::NONE)) {
+	const bool is_zstd = p_compression_format == static_cast<int>(DSCompressionFormat::ZSTD);
+	if (!ds_compression_format_is_valid(static_cast<uint8_t>(p_compression_format))) {
 		UtilityFunctions::push_error("DSResourceFormatLoader: Unsupported layered payload codec ", p_compression_format, " for '", p_cache_key, "'.");
 		return Variant();
 	}
@@ -1255,6 +1276,34 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	}
 	Ref<GDeflateDecompressor> decompressor;
 	decompressor.instantiate();
+	struct LayeredZstdCtxGuard {
+		zstd_codec::DecodeContext *ctx = nullptr;
+		~LayeredZstdCtxGuard() {
+			if (ctx != nullptr) {
+				zstd_codec::free_decode_context(ctx);
+			}
+		}
+	} layered_zstd_ctx_guard;
+	auto decode_layered_payload = [&](const PackedByteArray &p_compressed, int64_t p_expected) -> PackedByteArray {
+		if (p_expected <= 0 || p_expected > DSTEX_MAX_TOTAL_BYTES) {
+			return PackedByteArray();
+		}
+		if (is_gdeflate) {
+			return decompressor->decompress(p_compressed, static_cast<int>(p_expected));
+		}
+		if (is_zstd) {
+			if (layered_zstd_ctx_guard.ctx == nullptr) {
+				layered_zstd_ctx_guard.ctx = zstd_codec::create_decode_context();
+			}
+			PackedByteArray out;
+			out.resize(static_cast<int64_t>(p_expected));
+			const Error err = zstd_codec::decompress(layered_zstd_ctx_guard.ctx, p_compressed.ptr(),
+					static_cast<size_t>(p_compressed.size()), out.ptrw(), static_cast<size_t>(out.size()),
+					static_cast<uint64_t>(p_expected), nullptr);
+			return err == OK ? out : PackedByteArray();
+		}
+		return p_compressed.size() == p_expected ? p_compressed : PackedByteArray();
+	};
 	Ref<FileAccess> file = FileAccess::open(p_file_path, FileAccess::READ);
 	if (file.is_null() || !file->is_open()) {
 		UtilityFunctions::push_error("DSResourceFormatLoader: Could not open layered payload for '", p_cache_key, "'.");
@@ -1308,9 +1357,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 						break;
 					}
 					const int64_t expected = p_chunk_uncompressed_sizes[chunk_cursor];
-					const PackedByteArray decoded = is_gdeflate
-							? decompressor->decompress(compressed, static_cast<int64_t>(expected))
-							: compressed;
+					const PackedByteArray decoded = decode_layered_payload(compressed, static_cast<int64_t>(expected));
 					if (decoded.size() != expected || expected % pitch != 0 ||
 							rows_written * pitch + expected > static_cast<uint64_t>(footprint.size())) {
 						layer_ok = false;
@@ -1332,8 +1379,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 					break;
 				}
 				const int64_t expected = static_cast<int64_t>(p_mip_uncompressed_sizes[sub]);
-				footprint = is_gdeflate ? decompressor->decompress(compressed, expected)
-						: compressed;
+				footprint = decode_layered_payload(compressed, static_cast<int64_t>(expected));
 				// The row-strided unpad below reads up to layout.footprint_size
 				// bytes from footprint; a short declared size must not become an
 				// out-of-bounds read.
@@ -1518,13 +1564,12 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 				UtilityFunctions::push_error("DSResourceFormatLoader: DSPkg entry is not a texture: ", target_path);
 				return Variant();
 			}
-			// The CPU/ImageTexture and GPU paths decode GDeflate and raw NONE
-			// payloads only. Chunked payloads are supported when the entry carries
-			// its chunk table; Zstd/GACL still fail closed.
-			if ((compression_format != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
-						compression_format != static_cast<int>(DSCompressionFormat::NONE)) ||
+			// The CPU/ImageTexture path decodes GDeflate, Zstd and raw NONE
+			// payloads. Chunked payloads are supported when the entry carries
+			// its chunk table; GACL still fails closed.
+			if (!ds_compression_format_is_valid(static_cast<uint8_t>(compression_format)) ||
 					gacl_transform != static_cast<int>(DSGaclTransform::NONE)) {
-				UtilityFunctions::push_error("DSResourceFormatLoader: DSPkg entry uses Zstd/GACL payloads that require the GPU path or Step 5 CPU support: ", target_path);
+				UtilityFunctions::push_error("DSResourceFormatLoader: DSPkg entry uses an unsupported codec or GACL transform: ", target_path);
 				return Variant();
 			}
 			PackedInt64Array mip_offsets = entry_info.has("mip_offsets") ? (PackedInt64Array)entry_info["mip_offsets"] : PackedInt64Array();
@@ -1583,10 +1628,9 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 		if (header_version == 3) {
 			const int gacl_transform = header.has("gacl_transform") ? (int)header["gacl_transform"] : 0;
 			chunked = header.has("chunked") ? (bool)header["chunked"] : false;
-			if ((compression_format != static_cast<int>(DSCompressionFormat::GDEFLATE) &&
-						compression_format != static_cast<int>(DSCompressionFormat::NONE)) ||
+			if (!ds_compression_format_is_valid(static_cast<uint8_t>(compression_format)) ||
 					gacl_transform != static_cast<int>(DSGaclTransform::NONE)) {
-				UtilityFunctions::push_error("DSResourceFormatLoader: DSTex v3 uses Zstd/GACL payloads that require the GPU path or Step 5 CPU support: ", p_path);
+				UtilityFunctions::push_error("DSResourceFormatLoader: DSTex v3 uses an unsupported codec or GACL transform: ", p_path);
 				return Variant();
 			}
 		}
