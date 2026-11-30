@@ -47,7 +47,9 @@ param(
     [string]$WorktreePath = '',
 
     # Hours to retain landed-commit keys in _handover.json before expiry.
-    [int]$HandoverHours = 24,
+    # Short enough that the always-run sweep reclaims a landed worktree's
+    # entries when primary never materialized that build variant.
+    [int]$HandoverHours = 4,
 
     # Prune target. 0 = use the soft limit (for Prune) or no cap (for TrimOrphans).
     [int]$MaxMiB = 0,
@@ -61,6 +63,10 @@ param(
 
     # If a build is active during TrimWorktree/TrimOrphans, exit 0 quietly instead of exit 3.
     [switch]$QuietIfBusy,
+
+    # For TrimOrphans: cap at the configured soft limit without duplicating
+    # the limit constant in callers.
+    [switch]$CapAtLimit,
 
     [switch]$Json,
     [switch]$Force
@@ -604,6 +610,8 @@ if ($HardMiB -gt 0) {
 }
 
 if ($hardMiB -lt $softMiB) { $hardMiB = $softMiB }
+
+if ($CapAtLimit -and $MaxMiB -le 0) { $MaxMiB = $softMiB }
 
 $state = 'ok'
 if ($stats.MiB -ge $hardMiB) {
@@ -1244,7 +1252,11 @@ switch ($Action) {
             Save-HandoverState -HandoverPath $handover.Path -Pins $handover.ActivePins
         }
 
-        # Optional LRU cap enforcement (unlinked entries first, then oldest overall).
+        # Optional LRU cap enforcement (unused entries first, then oldest overall).
+        # Pass 1 ignores hardlinks: a payload no live ledger or handover pin claims
+        # is reclaimable even if a stale tree still links it, and deleting the
+        # cache name never breaks that tree's object file. Pass 2 is the fallback
+        # for live entries when pressure is still above the cap.
         if ($MaxMiB -gt 0) {
             $afterSweep = Measure-CacheDirectory -Path $cacheDir
             $targetBytes = [long]$MaxMiB * 1MB
@@ -1255,7 +1267,7 @@ switch ($Action) {
                     foreach ($entry in $ordered) {
                         if ($remaining -le $targetBytes) { break }
                         if (-not (Test-Path -LiteralPath $entry.FullName -PathType Leaf)) { continue }
-                        if ($pass -eq 1 -and (Get-FileHardLinkCount -Path $entry.FullName) -gt 1) { continue }
+                        if ($pass -eq 1 -and $liveKeys.Contains($entry.Name)) { continue }
                         if ($PSCmdlet.ShouldProcess($entry.FullName, 'Prune cache entry to fit MaxMiB')) {
                             try {
                                 $length = $entry.Length

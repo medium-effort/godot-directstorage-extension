@@ -161,8 +161,11 @@ def _git_state(root):
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
+        # Untracked build artifacts must not mark the ledger dirty: that would
+        # disable landed-commit handover and strand cache entries in the
+        # skipped-hardlinked retry state. Tracked modifications still count.
         status_out = subprocess.check_output(
-            ["git", "-C", root, "status", "--porcelain"],
+            ["git", "-C", root, "status", "--porcelain", "--untracked-files=no"],
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip()
