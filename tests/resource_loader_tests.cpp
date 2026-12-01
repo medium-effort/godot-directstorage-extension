@@ -216,57 +216,121 @@ bool stage_textures_dspkg(::gdextest::TestContext &ctx, const char *p_dstex_path
 		}
 	}
 
-	for (int attempt = 0; attempt < 2; ++attempt) {
-		godot::Error remove_err = godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
-		godot::Error copy_err = godot::DirAccess::copy_absolute(godot::String(p_dspkg_path), godot::String("res://textures.dspkg"));
-		bool exists = godot::FileAccess::file_exists(godot::String("res://textures.dspkg"));
-
-		int64_t staged_len = -1;
+	auto verify_staged = [&](int64_t &r_staged_len, godot::Error &r_open_err,
+			int64_t &r_entries, bool &r_has_texture) -> bool {
+		r_staged_len = -1;
+		r_open_err = godot::ERR_CANT_OPEN;
+		r_entries = -1;
+		r_has_texture = false;
+		if (!godot::FileAccess::file_exists(godot::String("res://textures.dspkg"))) {
+			return false;
+		}
 		godot::Ref<godot::FileAccess> staged = godot::FileAccess::open(godot::String("res://textures.dspkg"), godot::FileAccess::READ);
 		if (staged.is_valid()) {
-			staged_len = staged->get_length();
+			r_staged_len = staged->get_length();
 			staged->close();
 		}
-
-		godot::Error open_err = godot::ERR_CANT_OPEN;
-		int64_t entries = -1;
-		bool has_texture = false;
 		godot::Ref<godot::DSPkg> verify;
 		verify.instantiate();
 		if (verify.is_valid()) {
-			open_err = verify->open(godot::String("res://textures.dspkg"));
-			entries = verify->get_entry_count();
-			has_texture = verify->has_texture(godot::String(p_virtual_path));
+			r_open_err = verify->open(godot::String("res://textures.dspkg"));
+			r_entries = verify->get_entry_count();
+			r_has_texture = verify->has_texture(godot::String(p_virtual_path));
 		}
+		// Godot's safe-save commit rolls back when the destination is briefly
+		// locked but still reports a successful copy. The byte count is the only
+		// cheap proof that the file on disk is the archive we just built.
+		return r_open_err == godot::OK && r_has_texture && r_staged_len == built_len;
+	};
 
-		if (exists && open_err == godot::OK && has_texture) {
-			ctx.add_teardown([]() {
-				shutdown_ds_singleton();
-				godot::Error err = godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
-				(void)err;
-			});
-			return true;
-		}
+	auto install_teardown = [&ctx]() {
+		ctx.add_teardown([]() {
+			shutdown_ds_singleton();
+			(void)godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
+			(void)godot::DirAccess::remove_absolute(godot::String("res://.gdextest_textures_stage.dspkg"));
+		});
+	};
 
-		godot::UtilityFunctions::push_warning(
-				"stage_textures_dspkg attempt ", attempt,
-				": remove=", static_cast<int64_t>(remove_err),
-				" copy=", static_cast<int64_t>(copy_err),
-				" exists=", exists,
-				" built_len=", built_len,
-				" staged_len=", staged_len,
-				" open=", static_cast<int64_t>(open_err),
-				" entries=", entries,
-				" has_texture=", has_texture);
+	const char *tmp_path = "res://.gdextest_textures_stage.dspkg";
+	godot::OS *os = godot::OS::get_singleton();
+	auto try_stage = [&]() -> bool {
+		for (int attempt = 0; attempt < 3; ++attempt) {
+			int64_t staged_len = -1;
+			godot::Error open_err = godot::ERR_CANT_OPEN;
+			int64_t entries = -1;
+			bool has_texture = false;
 
-		if (attempt == 0) {
-			godot::OS *os = godot::OS::get_singleton();
+			godot::Error remove_err = godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
+			godot::Error copy_err = godot::DirAccess::copy_absolute(godot::String(p_dspkg_path), godot::String("res://textures.dspkg"));
+			if (verify_staged(staged_len, open_err, entries, has_texture)) {
+				return true;
+			}
+			godot::UtilityFunctions::push_warning(
+					"stage_textures_dspkg remove+copy attempt ", attempt,
+					": remove=", static_cast<int64_t>(remove_err),
+					" copy=", static_cast<int64_t>(copy_err),
+					" built_len=", built_len,
+					" staged_len=", staged_len,
+					" open=", static_cast<int64_t>(open_err),
+					" entries=", entries,
+					" has_texture=", has_texture);
+
+			// Retry through a different kernel operation: stage a fresh file and
+			// rename it over the destination. An AV/editor scan can block the
+			// safe-save replacement of an existing file while leaving the rename
+			// of a newly created file unaffected.
+			(void)godot::DirAccess::remove_absolute(godot::String(tmp_path));
+			godot::Error tmp_err = godot::DirAccess::copy_absolute(godot::String(p_dspkg_path), godot::String(tmp_path));
+			godot::Error rename_err = godot::DirAccess::rename_absolute(godot::String(tmp_path), godot::String("res://textures.dspkg"));
+			if (verify_staged(staged_len, open_err, entries, has_texture)) {
+				(void)godot::DirAccess::remove_absolute(godot::String(tmp_path));
+				return true;
+			}
+			godot::UtilityFunctions::push_warning(
+					"stage_textures_dspkg temp+rename attempt ", attempt,
+					": temp_copy=", static_cast<int64_t>(tmp_err),
+					" rename=", static_cast<int64_t>(rename_err),
+					" built_len=", built_len,
+					" staged_len=", staged_len,
+					" open=", static_cast<int64_t>(open_err),
+					" entries=", entries,
+					" has_texture=", has_texture);
+			(void)godot::DirAccess::remove_absolute(godot::String(tmp_path));
 			if (os != nullptr) {
-				os->delay_msec(500);
+				os->delay_msec(250 * (attempt + 1));
 			}
 		}
+		return false;
+	};
+
+	if (try_stage()) {
+		install_teardown();
+		return true;
 	}
-	return false;
+
+	// A live cached handle can outlive the batch completion that the no-release
+	// contract relies on, and an AV scan can hold the file past the retry window.
+	// Release the context once to force every handle closed, then restore it so
+	// the caller's loader keeps working. The TOC-refresh assertion still uses a
+	// single loader instance across the replacement.
+	godot::Engine *engine = godot::Engine::get_singleton();
+	godot::Object *ds_obj = (engine != nullptr && engine->has_singleton(godot::StringName("DSContext")))
+			? engine->get_singleton(godot::StringName("DSContext")) : nullptr;
+	const bool restore_context = ds_obj != nullptr &&
+			static_cast<bool>(ds_obj->call(godot::StringName("is_initialized")));
+	godot::UtilityFunctions::push_warning("stage_textures_dspkg: no-release staging failed; releasing DSContext to drop live handles.");
+	shutdown_ds_singleton();
+	if (os != nullptr) {
+		os->delay_msec(250);
+	}
+	if (!try_stage()) {
+		return false;
+	}
+	if (restore_context) {
+		ds_obj->call(godot::StringName("initialize_ds"));
+	}
+	install_teardown();
+	return true;
 }
 
 bool wait_for_flag(const std::atomic<bool> &p_flag, int p_timeout_ms) {

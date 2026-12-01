@@ -18,6 +18,7 @@
 
 #include "core/ds_context.h"
 #include "core/ds_request.h"
+#include "core/ds_request_budget.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -136,9 +137,12 @@ GDEX_TEST_T(stream_classification, refusal_outcome_does_not_read_message_text, T
     godot::Win32Backend::_set_capacity_reject_text_for_testing(
             godot::String("DirectStorage: staging budget busy, retry after the batch retires."));
 
-    // Fill one slot to its admission limit (capacity - 2 operations) with
-    // pre-staged synchronous requests, so every stream request is refused.
-    const int admission_limit = static_cast<int>(kCapacity) - 2;
+    // Fill one slot to its admission ceiling with pre-staged synchronous
+    // requests, so every stream request is refused. The shared budget helper is
+    // the authority: the slot gets capacity/2 queue operations, two of which are
+    // reserved for EnqueueSignal + EnqueueSetEvent. Using capacity - 2 here
+    // double-counts the whole queue as one slot and overfills by 64 requests.
+    const int admission_limit = static_cast<int>(dsgd_budget::per_slot_request_ceiling(kCapacity));
     std::vector<godot::Ref<godot::DSRequest>> staged;
     staged.reserve(static_cast<size_t>(admission_limit));
     for (int i = 0; i < admission_limit; ++i) {
