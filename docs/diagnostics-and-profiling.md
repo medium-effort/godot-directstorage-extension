@@ -123,6 +123,23 @@ On `/root/DSRuntime`:
 - `reset_slice_stats()` - clears the per-batch `warm`/`mild`/`heavy` counters while preserving the learned idle frame-time baseline.
 - `get_slice_stats()` - returns `{"warm": int, "mild": int, "heavy": int, "label": String}`.
 
+### In-Editor and Runtime Diagnostics UI
+
+Open **Tools > dsgd Tools... (DirectStorage) > Diagnostics...** for a point-in-time, read-only snapshot. It captures the current process state when the window opens and on each Refresh click; it does not poll continuously. Four status chips show the backend, GPU decompression, `res://` I/O mode, and texture-cache byte residency at a glance. Green means the expected accelerated configuration; amber means a fallback, a disabled path, or a cache nearing its limit. A warnings line below the chips lists the specific actionable findings, or "No issues detected".
+
+The **Overview** tab shows two gauges: cached bytes against `dsgd_extension/texture_cache_max_vram_mb` (labelled "no byte budget" when the setting is 0) and cached entries against the effective `max_entries`. The **Details** tab keeps the full six-section plain-text report:
+
+1. Backend and runtime (SDK version versus the installed `dstoragecore.dll`, init status, GPU decompression tier and queue type).
+2. Adapter, UMA and `res://` drive status (`bypassio_supported`, `force_file_buffering`, bus type and filesystem).
+3. Texture cache and auto-tune (configured versus effective `max_entries`, `max_vram_mb`, `get_cached_count()` and `get_cached_bytes()` from item 1.1).
+4. Queues and pacing (staging size, queue depth, frame-window means in milliseconds and `DSRuntime.get_slice_stats()` when available).
+5. Loader outcome counters. These are process-lifetime, so take two snapshots around a scene load and diff them.
+6. The last `DSErrorHandler` error. Only the last error is retained; the Clear error button acknowledges it.
+
+The dialog has Refresh and Copy report buttons. The Details tab text is read-only but selectable with the mouse, and right-clicking a selection offers Copy. Copy report puts the whole plain-text snapshot on the clipboard for bug reports. It never changes engine state other than acknowledging an error on an explicit button press. There is no automatic refresh.
+
+For an in-game HUD, instance `res://addons/directstorage_accelerator/tools/ds_debug_overlay.tscn` into a scene. It is opt-in by instantiation and refreshes on a 1 second Timer, not per frame. It uses the same snapshot builder as the editor dialog and emits no log spam. Runtime tuning knobs and streaming-pressure signals are not part of this UI; they are separate APIs.
+
 ---
 
 ## 4. Benchmarking & A/B Mode-Switching Patterns

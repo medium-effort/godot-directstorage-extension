@@ -1,0 +1,339 @@
+# SPDX-FileCopyrightText: 2026 MediumEffort
+# SPDX-License-Identifier: MPL-2.0
+#
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+extends RefCounted
+class_name DSDiagnosticsSnapshot
+
+## Builds diagnostics for the editor dialog and the runtime overlay. Only bound
+## Engine singletons are used, so --check-only works before the extension has
+## been imported into a fresh project. build_report() stays the plain-text form
+## used by Copy report; build_data() adds the structured view used by the UI.
+
+const _DSRUNTIME_PATH: String = "/root/DSRuntime"
+const _MIB: float = 1048576.0
+const _SINGLETON_NAMES: Array[String] = ["DSContext", "DSProfiler", "DSTextureCache", "DSErrorHandler"]
+
+
+static func build_data(node: Node = null) -> Dictionary:
+	var report := build_report(node)
+	var sections: Array[Dictionary] = []
+	var current_title := ""
+	var current_lines := PackedStringArray()
+	for line in report.split("\n"):
+		if line.begins_with("["):
+			if current_title != "":
+				sections.append({"title": current_title, "lines": current_lines})
+			current_title = line.trim_prefix("[").trim_suffix("]")
+			current_lines = PackedStringArray()
+		elif current_title != "":
+			current_lines.append(line)
+	if current_title != "":
+		sections.append({"title": current_title, "lines": current_lines})
+
+	var singletons := _get_singletons()
+	var ctx: Object = singletons.get("DSContext", null)
+	var cache: Object = singletons.get("DSTextureCache", null)
+	var errors: Object = singletons.get("DSErrorHandler", null)
+	var cap: Dictionary = {}
+	var cap_variant: Variant = _call(ctx, "get_capability_report", {})
+	if cap_variant is Dictionary:
+		cap = cap_variant
+	var drive: Dictionary = {}
+	if ctx != null and ctx.has_method("get_drive_info"):
+		var drive_variant: Variant = ctx.call("get_drive_info", "res://")
+		if drive_variant is Dictionary:
+			drive = drive_variant
+
+	var warnings := PackedStringArray()
+	var status := int(_call(ctx, "get_init_status", -1))
+	var backend := str(cap.get("active_backend", "None"))
+	var backend_ok := status == 1
+	if status == 0:
+		warnings.append("DirectStorage is not initialized")
+	elif status == 3:
+		warnings.append("DirectStorage initialization failed")
+
+	var gpu_available := bool(cap.get("gpu_decompression_available", false))
+	var gpu_enabled := bool(cap.get("gpu_decompression_enabled", false))
+	var gpu_tier := int(cap.get("gpu_decompression_tier", 0))
+	var gpu_label := "CPU"
+	var gpu_ok := false
+	if gpu_available and gpu_enabled:
+		# Tier 2 is DirectStorage's optimized GPU path; tier 1 is the shader
+		# path. The Details tab keeps the raw tier and queue type.
+		if gpu_tier >= 2:
+			gpu_label = "GPU optimized"
+		elif gpu_tier == 1:
+			gpu_label = "GPU (shader path)"
+		else:
+			gpu_label = "GPU active"
+		gpu_ok = true
+	elif gpu_available:
+		gpu_label = "GPU off"
+		warnings.append("GPU decompression is available but disabled")
+
+	var is_windows := OS.has_feature("windows")
+	var bypass := bool(drive.get("bypassio_supported", false))
+	var forced := bool(drive.get("force_file_buffering", false))
+	var ds_supported := bool(drive.get("directstorage_supported", false))
+	var io_label := "Non-Windows"
+	var io_ok := not is_windows
+	if is_windows:
+		io_ok = bypass and not forced
+		if forced:
+			io_label = "Buffered"
+			warnings.append("Forced file buffering disables unbuffered DMA on res://")
+		elif bypass:
+			io_label = "BypassIO"
+		elif ds_supported:
+			io_label = "No BypassIO"
+			warnings.append("DirectStorage is supported but BypassIO is unavailable")
+		else:
+			io_label = "Standard I/O"
+
+	var max_vram_mb := int(_call(cache, "get_max_vram_mb", 0))
+	var max_vram_bytes := max_vram_mb * 1024 * 1024
+	var cached_bytes := int(_call(cache, "get_cached_bytes", 0))
+	var max_entries := int(_call(cache, "get_max_entries", 0))
+	var cached_count := int(_call(cache, "get_cached_count", 0))
+	var cache_label := "no byte budget"
+	var cache_ok := true
+	if max_vram_bytes > 0:
+		cache_label = "%.0f / %.0f MiB" % [float(cached_bytes) / _MIB, float(max_vram_bytes) / _MIB]
+		cache_ok = float(cached_bytes) < float(max_vram_bytes) * 0.9
+		if not cache_ok:
+			warnings.append("Texture cache byte budget is nearly full")
+	if max_entries > 0 and float(cached_count) >= float(max_entries) * 0.9:
+		warnings.append("Texture cache entry limit is nearly full")
+
+	if bool(_call(errors, "has_error", false)):
+		warnings.append("DirectStorage error pending: " + str(_call(errors, "get_last_error", "")))
+	var fallbacks: Variant = cap.get("loader_cpu_fallbacks", {})
+	if fallbacks is Dictionary:
+		var fallback_total := 0
+		for key in fallbacks.keys():
+			fallback_total += int(fallbacks[key])
+		if fallback_total > 0:
+			warnings.append("%d CPU fallback load(s) recorded since start" % fallback_total)
+
+	var status_data := {
+		"backend": backend,
+		"backend_ok": backend_ok,
+		"gpu": gpu_label,
+		"gpu_ok": gpu_ok,
+		"io": io_label,
+		"io_ok": io_ok,
+		"cache": cache_label,
+		"cache_ok": cache_ok,
+	}
+	var gauges := {
+		"cache_bytes": cached_bytes,
+		"max_vram_bytes": max_vram_bytes,
+		"cached_count": cached_count,
+		"max_entries": max_entries,
+	}
+	return {
+		"report": report,
+		"status": status_data,
+		"warnings": warnings,
+		"gauges": gauges,
+		"sections": sections,
+	}
+
+
+static func _get_singletons() -> Dictionary:
+	var found := {}
+	for singleton_name in _SINGLETON_NAMES:
+		if Engine.has_singleton(singleton_name):
+			found[singleton_name] = Engine.get_singleton(singleton_name)
+		else:
+			found[singleton_name] = null
+	return found
+
+
+static func _fmt_bytes(value: int) -> String:
+	if value <= 0:
+		return "0 B (0.00 MiB)"
+	return "%d B (%.2f MiB)" % [value, float(value) / _MIB]
+
+
+static func _fmt_msec(usec: float) -> String:
+	return "%.2f ms" % (usec / 1000.0)
+
+
+static func build_report(node: Node = null) -> String:
+	var lines := PackedStringArray()
+	var singletons := _get_singletons()
+	var ctx: Object = singletons.get("DSContext", null)
+	var profiler: Object = singletons.get("DSProfiler", null)
+	var cache: Object = singletons.get("DSTextureCache", null)
+	var errors: Object = singletons.get("DSErrorHandler", null)
+	var runtime_node := _runtime_node(node)
+
+	_section(lines, "1. Backend and runtime")
+	if ctx == null:
+		_add(lines, "DSContext singleton unavailable")
+	else:
+		var report: Variant = _call(ctx, "get_capability_report", {})
+		if report is Dictionary:
+			_add(lines, "active_backend: %s" % str(report.get("active_backend", "unavailable")))
+			var status := int(_call(ctx, "get_init_status", -1))
+			_add(lines, "init_status: %s (%d)" % [_init_status_name(status), status])
+			_add(lines, "sdk_version (built against): %s" % str(report.get("directstorage_version", "unavailable")))
+			_add(lines, "runtime_version (installed): %s" % str(report.get("runtime_version", "unavailable")))
+			_add(lines, "runtime_loaded: %s" % str(report.get("runtime_loaded", false)))
+			_add(lines, "gpu_decompression_available: %s" % str(report.get("gpu_decompression_available", false)))
+			_add(lines, "gpu_decompression_enabled: %s" % str(report.get("gpu_decompression_enabled", false)))
+			_add(lines, "gpu_decompression_tier: %s" % str(report.get("gpu_decompression_tier", 0)))
+			_add(lines, "gpu_decompression_queue_type: %s" % str(report.get("gpu_decompression_queue_type", "none")))
+			_add(lines, "cpu_decompression_fallback_available: %s" % str(report.get("cpu_decompression_fallback_available", false)))
+			_add(lines, "supported_destination_types: %s" % str(report.get("supported_destination_types", [])))
+			if report.has("destination_handoff"):
+				_add(lines, "destination_handoff: %s" % str(report.get("destination_handoff", {})))
+		else:
+			_add(lines, "capability report unavailable")
+		_add(lines, "setting force_software_fallback: %s" % str(_setting("dsgd_extension/force_software_fallback", false)))
+		_add(lines, "setting disable_gpu_decompression: %s" % str(_setting("dsgd_extension/disable_gpu_decompression", false)))
+
+	_section(lines, "2. Adapter, UMA and drives")
+	if ctx == null:
+		_add(lines, "DSContext singleton unavailable")
+	else:
+		var report: Variant = _call(ctx, "get_capability_report", {})
+		if report is Dictionary:
+			_add(lines, "adapter: %s (%s)" % [str(report.get("adapter_name", "unavailable")), str(report.get("adapter_vendor", "unavailable"))])
+			_add(lines, "dedicated_vram: %s" % _fmt_bytes(int(report.get("dedicated_vram_mb", 0)) * 1024 * 1024))
+			_add(lines, "shared_system: %s" % _fmt_bytes(int(report.get("shared_system_mb", 0)) * 1024 * 1024))
+			_add(lines, "is_uma: %s" % str(report.get("is_uma", false)))
+			_add(lines, "is_cache_coherent_uma: %s" % str(report.get("is_cache_coherent_uma", false)))
+			_add(lines, "integrated_gpu_guess: %s" % str(report.get("integrated_gpu_guess", false)))
+			_add(lines, "software_adapter: %s" % str(report.get("software_adapter", false)))
+		var drive: Variant = {}
+		if ctx.has_method("get_drive_info"):
+			drive = ctx.call("get_drive_info", "res://")
+		if drive is Dictionary:
+			_add(lines, "res:// drive: %s (%s, %s)" % [str(drive.get("drive", "")), str(drive.get("bus_type", "unknown")), str(drive.get("file_system", "unknown"))])
+			_add(lines, "directstorage_supported: %s" % str(drive.get("directstorage_supported", false)))
+			_add(lines, "bypassio_supported: %s" % str(drive.get("bypassio_supported", false)))
+			_add(lines, "force_file_buffering: %s" % str(drive.get("force_file_buffering", false)))
+			if bool(drive.get("force_file_buffering", false)):
+				_add(lines, "  note: buffered I/O is forced; unbuffered DMA is unavailable on this path")
+			if not bool(drive.get("bypassio_supported", false)) and bool(drive.get("directstorage_supported", false)):
+				_add(lines, "  note: DirectStorage is supported but BypassIO is not")
+			if drive.has("reason"):
+				_add(lines, "  reason: %s" % str(drive.get("reason", "")))
+
+	_section(lines, "3. Texture cache and auto-tune")
+	_add(lines, "setting auto_tune_for_integrated_gpu: %s" % str(_setting("dsgd_extension/auto_tune_for_integrated_gpu", true)))
+	_add(lines, "setting auto_tune_for_low_vram_gpu: %s" % str(_setting("dsgd_extension/auto_tune_for_low_vram_gpu", true)))
+	_add(lines, "setting texture_cache_max_entries: %s" % str(_setting("dsgd_extension/texture_cache_max_entries", 512)))
+	_add(lines, "setting texture_cache_max_vram_mb (0 = disabled): %s" % str(_setting("dsgd_extension/texture_cache_max_vram_mb", 0)))
+	if cache == null:
+		_add(lines, "DSTextureCache singleton unavailable")
+	else:
+		_add(lines, "effective max_entries: %s" % str(_call(cache, "get_max_entries", -1)))
+		_add(lines, "effective max_vram_mb: %s" % str(_call(cache, "get_max_vram_mb", 0)))
+		_add(lines, "cached_count: %s" % str(_call(cache, "get_cached_count", 0)))
+		_add(lines, "cached_bytes: %s" % _fmt_bytes(int(_call(cache, "get_cached_bytes", 0))))
+	if profiler != null:
+		_add(lines, "DSProfiler cached_texture_bytes: %s" % _fmt_bytes(int(_call(profiler, "get_cached_texture_bytes", 0))))
+	_add(lines, "note: the byte budget uses the same unheld LRU rule as max_entries")
+	_add(lines, "note: startup auto-tune clamps only max_entries, never max_vram_mb")
+
+	_section(lines, "4. Queues and pacing")
+	if ctx != null:
+		_add(lines, "effective staging_buffer_size_mb: %s" % str(_call(ctx, "get_staging_buffer_size_mb", 0)))
+	_add(lines, "setting queue_capacity: %s" % str(_setting("dsgd_extension/queue_capacity", 0)))
+	if profiler != null:
+		_add(lines, "queue_depth: %s" % str(_call(profiler, "get_queue_depth", 0)))
+		_add(lines, "last_throughput_mbps: %s" % str(_call(profiler, "get_last_throughput_mbps", 0.0)))
+		var frame: Variant = _call(profiler, "get_frame_window_stats", {})
+		if frame is Dictionary:
+			_add(lines, "frame_window.active: %s" % str(frame.get("active", false)))
+			_add(lines, "frame_window.mean_before: %s" % _fmt_msec(float(frame.get("mean_frame_before_usec", 0.0))))
+			_add(lines, "frame_window.mean_during: %s" % _fmt_msec(float(frame.get("mean_frame_during_usec", 0.0))))
+			_add(lines, "frame_window.frame_count: %s" % str(frame.get("frame_count", 0)))
+			_add(lines, "frame_window.completed_windows: %s" % str(frame.get("completed_windows", 0)))
+	if runtime_node != null and runtime_node.has_method("get_slice_stats"):
+		_add(lines, "DSRuntime slice_stats: %s" % str(runtime_node.call("get_slice_stats")))
+	else:
+		_add(lines, "DSRuntime slice_stats: unavailable")
+
+	_section(lines, "5. Loader outcomes")
+	if ctx == null:
+		_add(lines, "DSContext singleton unavailable")
+	else:
+		var report: Variant = _call(ctx, "get_capability_report", {})
+		if report is Dictionary:
+			_add(lines, "loader_gpu_loads: %s" % str(report.get("loader_gpu_loads", 0)))
+			_add(lines, "loader_cache_hits: %s" % str(report.get("loader_cache_hits", 0)))
+			_add(lines, "loader_cpu_fallbacks: %s" % str(report.get("loader_cpu_fallbacks", {})))
+			var fallbacks: Variant = report.get("loader_cpu_fallbacks", {})
+			if fallbacks is Dictionary:
+				var keys: Array = fallbacks.keys()
+				keys.sort()
+				for key in keys:
+					if int(fallbacks[key]) > 0:
+						_add(lines, "  %s: %d" % [str(key), int(fallbacks[key])])
+			_add(lines, "note: these counters are process-lifetime; diff them around a scene load")
+		else:
+			_add(lines, "capability report unavailable")
+
+	_section(lines, "6. DirectStorage errors")
+	if errors == null:
+		_add(lines, "DSErrorHandler singleton unavailable")
+	else:
+		# process_queue_errors() is bound only on Windows.
+		if errors.has_method("process_queue_errors"):
+			errors.call("process_queue_errors")
+		_add(lines, "has_error: %s" % str(_call(errors, "has_error", false)))
+		_add(lines, "last_error: %s" % str(_call(errors, "get_last_error", "")))
+		_add(lines, "note: only the last error is retained; use the Clear error button to acknowledge")
+
+	var out := ""
+	for line in lines:
+		out += line + "\n"
+	return out
+
+
+static func _call(obj: Object, method: String, fallback: Variant) -> Variant:
+	if obj != null and obj.has_method(method):
+		return obj.call(method)
+	return fallback
+
+
+static func _setting(key: String, fallback: Variant) -> Variant:
+	return ProjectSettings.get_setting(key, fallback)
+
+
+static func _runtime_node(node: Node) -> Node:
+	if node == null:
+		return null
+	return node.get_node_or_null(_DSRUNTIME_PATH) as Node
+
+
+static func _add(lines: PackedStringArray, text: String) -> void:
+	lines.append(text)
+
+
+static func _section(lines: PackedStringArray, title: String) -> void:
+	lines.append("")
+	lines.append("[" + title + "]")
+
+
+static func _init_status_name(status: int) -> String:
+	match status:
+		0:
+			return "UNINITIALIZED"
+		1:
+			return "DIRECTSTORAGE_D3D12"
+		2:
+			return "SOFTWARE_FALLBACK"
+		3:
+			return "FAILED"
+		_:
+			return "UNKNOWN"

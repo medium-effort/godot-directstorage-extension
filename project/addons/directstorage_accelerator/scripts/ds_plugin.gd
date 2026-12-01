@@ -28,11 +28,14 @@ const MIGRATION_MENU_ITEM: String = "Migrate textures to DirectStorage..."
 const MIGRATION_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_migration_dialog.tscn"
 const REBUILD_MANIFEST_MENU_ITEM: String = "Rebuild DirectStorage import manifest..."
 const RESTORE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_restore_dialog.tscn"
+const DIAGNOSTICS_MENU_ITEM: String = "Diagnostics..."
+const DIAGNOSTICS_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_dialog.tscn"
 const TOOLS_SUBMENU_NAME: String = "dsgd Tools... (DirectStorage)"
 const TOOLS_SUBMENU_VERIFY_ID: int = 0
 const TOOLS_SUBMENU_RUNTIME_ID: int = 1
 const TOOLS_SUBMENU_MIGRATION_ID: int = 2
 const TOOLS_SUBMENU_REBUILD_MANIFEST_ID: int = 3
+const TOOLS_SUBMENU_DIAGNOSTICS_ID: int = 4
 const TRACK_IMPORTS_SETTING: String = "dsgd_extension/track_imports"
 const AUTO_RESTORE_SETTING: String = "dsgd_extension/auto_restore_imports_on_enable"
 const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd")
@@ -63,6 +66,7 @@ var _checked_scenes: Dictionary = {}
 var _verify_dialog: Window = null
 var _runtime_dialog: Window = null
 var _migration_dialog: Window = null
+var _diagnostics_dialog: Window = null
 var _tools_submenu: PopupMenu = null
 ## One deferred re-initialization at a time: `extension_loaded` and
 ## `extensions_reloaded` can both fire for the same reload.
@@ -219,6 +223,9 @@ func _exit_tree() -> void:
 	if is_instance_valid(_migration_dialog):
 		_migration_dialog.queue_free()
 		_migration_dialog = null
+	if is_instance_valid(_diagnostics_dialog):
+		_diagnostics_dialog.queue_free()
+		_diagnostics_dialog = null
 	if is_instance_valid(_restore_dialog):
 		_restore_dialog.queue_free()
 		_restore_dialog = null
@@ -945,6 +952,26 @@ func _on_runtime_menu() -> void:
 		_runtime_dialog.call("open")
 
 
+## Opens the read-only diagnostics window. Rebuilt on every open like the runtime
+## manager so a hot-reloaded script never meets a stale dialog node tree.
+func _on_diagnostics_menu() -> void:
+	if is_instance_valid(_diagnostics_dialog):
+		_diagnostics_dialog.queue_free()
+		_diagnostics_dialog = null
+	var dialog_scene := ResourceLoader.load(DIAGNOSTICS_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if dialog_scene == null:
+		push_error(LOG_PREFIX + "Diagnostics dialog missing at " + DIAGNOSTICS_DIALOG_SCENE_PATH)
+		return
+	_diagnostics_dialog = dialog_scene.instantiate() as Window
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		EditorInterface.popup_dialog_centered(_diagnostics_dialog)
+		return
+	base.add_child(_diagnostics_dialog)
+	if _diagnostics_dialog.has_method("open"):
+		_diagnostics_dialog.call("open")
+
+
 ## Opens the migration tool dialog, rebuilt on every open so a hot-reloaded script
 ## never meets a stale node tree (same as runtime menu).
 func _on_migration_menu() -> void:
@@ -976,6 +1003,7 @@ func _add_tools_submenu() -> void:
 	_tools_submenu.add_item(RUNTIME_MENU_ITEM, TOOLS_SUBMENU_RUNTIME_ID)
 	_tools_submenu.add_item(MIGRATION_MENU_ITEM, TOOLS_SUBMENU_MIGRATION_ID)
 	_tools_submenu.add_item(REBUILD_MANIFEST_MENU_ITEM, TOOLS_SUBMENU_REBUILD_MANIFEST_ID)
+	_tools_submenu.add_item(DIAGNOSTICS_MENU_ITEM, TOOLS_SUBMENU_DIAGNOSTICS_ID)
 	_tools_submenu.id_pressed.connect(_on_tools_submenu_pressed)
 	add_tool_submenu_item(TOOLS_SUBMENU_NAME, _tools_submenu)
 
@@ -990,6 +1018,8 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_migration_menu()
 		TOOLS_SUBMENU_REBUILD_MANIFEST_ID:
 			_on_rebuild_manifest_menu()
+		TOOLS_SUBMENU_DIAGNOSTICS_ID:
+			_on_diagnostics_menu()
 
 
 ## LightmapGI writes a 2d_array_texture sidecar and then calls

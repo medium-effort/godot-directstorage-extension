@@ -1,0 +1,181 @@
+[gd_scene format=4]
+
+[ext_resource type="Script" path="res://addons/directstorage_accelerator/tools/ds_diagnostics_dialog.gd" id="1_diag"]
+
+[sub_resource type="StyleBoxFlat" id="StyleChip"]
+bg_color = Color(0.14, 0.15, 0.17, 0.95)
+corner_radius = 5
+content_margin_left = 8.0
+content_margin_top = 4.0
+content_margin_right = 8.0
+content_margin_bottom = 4.0
+
+[sub_resource type="StyleBoxFlat" id="StylePanel"]
+bg_color = Color(0.10, 0.11, 0.13, 0.95)
+corner_radius = 6
+content_margin_left = 8.0
+content_margin_top = 6.0
+content_margin_right = 8.0
+content_margin_bottom = 6.0
+
+[node name="DSDiagnosticsDialog" type="Window"]
+title = "DirectStorage Diagnostics"
+size = Vector2i(760, 560)
+min_size = Vector2i(640, 420)
+visible = false
+transient = true
+script = ExtResource("1_diag")
+
+[node name="Background" type="Panel" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Layout" type="VBoxContainer" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+offset_left = 9.0
+offset_top = 9.0
+offset_right = -9.0
+offset_bottom = -9.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="HeaderLabel" type="Label" parent="Layout"]
+layout_mode = 2
+text = "DirectStorage diagnostics (point-in-time read-only snapshot)"
+
+[node name="ButtonRow" type="HBoxContainer" parent="Layout"]
+layout_mode = 2
+
+[node name="RefreshButton" type="Button" parent="Layout/ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Refresh"
+
+[node name="CopyButton" type="Button" parent="Layout/ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Copy report"
+
+[node name="ClearErrorButton" type="Button" parent="Layout/ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Acknowledge the current DirectStorage error. Error history is not retained."
+text = "Clear error"
+
+[node name="CloseButton" type="Button" parent="Layout/ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Close"
+
+[node name="StatusStrip" type="HBoxContainer" parent="Layout"]
+layout_mode = 2
+
+[node name="BackendChip" type="PanelContainer" parent="Layout/StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(120, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="BackendLabel" type="Label" parent="Layout/StatusStrip/BackendChip"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "backend"
+
+[node name="GpuChip" type="PanelContainer" parent="Layout/StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(120, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="GpuLabel" type="Label" parent="Layout/StatusStrip/GpuChip"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "GPU"
+
+[node name="IoChip" type="PanelContainer" parent="Layout/StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(120, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="IoLabel" type="Label" parent="Layout/StatusStrip/IoChip"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "I/O"
+
+[node name="CacheChip" type="PanelContainer" parent="Layout/StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(120, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="CacheLabel" type="Label" parent="Layout/StatusStrip/CacheChip"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "cache"
+
+[node name="WarningsPanel" type="PanelContainer" parent="Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_styles/panel = SubResource("StylePanel")
+
+[node name="WarningsLabel" type="Label" parent="Layout/WarningsPanel"]
+unique_name_in_owner = true
+layout_mode = 2
+autowrap_mode = 3
+text = "No issues detected"
+
+[node name="DetailsTabs" type="TabContainer" parent="Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="Overview" type="VBoxContainer" parent="Layout/DetailsTabs"]
+layout_mode = 2
+
+[node name="CacheBytesLabel" type="Label" parent="Layout/DetailsTabs/Overview"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Cache bytes"
+
+[node name="CacheBytesBar" type="ProgressBar" parent="Layout/DetailsTabs/Overview"]
+unique_name_in_owner = true
+layout_mode = 2
+min_value = 0.0
+max_value = 1.0
+value = 0.0
+show_percentage = false
+
+[node name="EntryCountLabel" type="Label" parent="Layout/DetailsTabs/Overview"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Cache entries"
+
+[node name="EntryCountBar" type="ProgressBar" parent="Layout/DetailsTabs/Overview"]
+unique_name_in_owner = true
+layout_mode = 2
+min_value = 0.0
+max_value = 1.0
+value = 0.0
+show_percentage = false
+
+[node name="Details" type="VBoxContainer" parent="Layout/DetailsTabs"]
+layout_mode = 2
+
+[node name="ReportLabel" type="RichTextLabel" parent="Layout/DetailsTabs/Details"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+bbcode_enabled = false
+selection_enabled = true
+context_menu_enabled = true
+autowrap_mode = 3
