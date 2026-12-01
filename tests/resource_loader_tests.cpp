@@ -717,6 +717,111 @@ GDEX_TEST_T(loader, load_layered_dstex_returns_texture2darray, TAG_INTEGRATION) 
 	remove_user_file(dstex_path);
 }
 
+// The layered loader must apply the same source gate as the 2D loader: a
+// sub-thread contract keeps the load on the CPU path (never a device texture)
+// and the CPU outcome records the thread reason instead of a GPU failure.
+GDEX_TEST_T(loader, layered_gpu_source_gate_parity, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	if (rs == nullptr || !rs->is_on_render_thread() ||
+			rs->get_current_rendering_driver_name().to_lower() != "d3d12" ||
+			!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled() ||
+			rs->get_rendering_device() == nullptr) {
+		GDEX_SKIP("Layered source-gate case requires a live D3D12 RenderingDevice on the render thread.");
+	}
+
+	const char *dstex_path = "user://gdextest_loader_source_gate.dstex";
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	ctx.add_teardown([cache, ds, dstex_path]() {
+		cache->clear();
+		memdelete(cache);
+		// The control leg's GPU load leaves an IDStorageFile handle a batch may
+		// still own, and a file DirectStorage holds cannot be removed. Release
+		// the context first so the delete is real, then bring it back for the
+		// suites that run after this one.
+		ds->shutdown_ds();
+		remove_user_file(dstex_path);
+		ds->initialize_ds();
+	});
+
+	GDEX_ASSERT_TRUE(write_layered_loader_dstex(dstex_path));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	auto gpu_loads = [ds]() -> int64_t {
+		return static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]);
+	};
+	auto reason_count = [ds](const char *p_reason) -> int64_t {
+		const godot::Dictionary counts = ds->get_loader_stats()["loader_cpu_fallbacks"];
+		const godot::String key(p_reason);
+		return counts.has(key) ? static_cast<int64_t>(counts[key]) : static_cast<int64_t>(0);
+	};
+
+	const godot::String path(dstex_path);
+
+	// Control: a physical source with no sub-thread contract reaches the GPU, so
+	// every "unchanged" assertion below has a baseline that is known to move.
+	const int64_t gpu_before = gpu_loads();
+	const int64_t sub_before = reason_count("sub_threads");
+	const int64_t embedded_before = reason_count("embedded_in_pck");
+	const int64_t gpu_failed_before = reason_count("gpu_failed");
+
+	godot::Ref<godot::TextureLayered> control(
+			loader->_load(path, godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(control.is_valid());
+	GDEX_EXPECT_EQ(gpu_loads(), gpu_before + 1);
+	GDEX_EXPECT_EQ(reason_count("gpu_failed"), gpu_failed_before);
+	GDEX_EXPECT_EQ(reason_count("sub_threads"), sub_before);
+	GDEX_EXPECT_EQ(reason_count("embedded_in_pck"), embedded_before);
+
+	// Same bytes with a sub-thread contract: the source gate must reject the
+	// GPU attempt before texture_create, so the outcome is the thread reason
+	// and never a GPU failure.
+	const int64_t gpu_before_gated = gpu_loads();
+	const int64_t sub_before_gated = reason_count("sub_threads");
+	const int64_t embedded_before_gated = reason_count("embedded_in_pck");
+	const int64_t gpu_failed_before_gated = reason_count("gpu_failed");
+	const int64_t gpu_disabled_before_gated = reason_count("gpu_disabled");
+
+	godot::Ref<godot::DSResourceFormatLoader> gated_loader;
+	gated_loader.instantiate();
+	GDEX_ASSERT_TRUE(gated_loader.is_valid());
+
+	godot::Ref<godot::TextureLayered> gated(
+			gated_loader->_load(path, godot::String(""), true, godot::ResourceFormatLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(gated.is_valid());
+	GDEX_EXPECT_EQ(reason_count("sub_threads"), sub_before_gated + 1);
+	GDEX_EXPECT_EQ(reason_count("gpu_failed"), gpu_failed_before_gated);
+	GDEX_EXPECT_EQ(reason_count("embedded_in_pck"), embedded_before_gated);
+	GDEX_EXPECT_EQ(reason_count("gpu_disabled"), gpu_disabled_before_gated);
+	GDEX_EXPECT_EQ(gpu_loads(), gpu_before_gated);
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	// No device texture was created: this observation seam is only written
+	// inside the can_attempt_gpu block, which the gated load never entered.
+	GDEX_EXPECT_FALSE(gated_loader->_debug_last_failed_gpu_rid_for_testing().is_valid());
+#endif
+
+	// The gated load still produced a complete CPU array.
+	GDEX_EXPECT_EQ(gated->get_layers(), 2);
+	GDEX_EXPECT_EQ(gated->get_width(), LOADER_TEX_WIDTH);
+	GDEX_EXPECT_EQ(gated->get_height(), LOADER_TEX_HEIGHT);
+	godot::Ref<godot::Texture2DArray> cpu_array = gated;
+	godot::Ref<godot::Texture2DArrayRD> rd_array = gated;
+	GDEX_EXPECT_TRUE(cpu_array.is_valid() || rd_array.is_valid());
+}
+
 GDEX_TEST_T(loader, archived_layered_entry_loads_as_texture2darray, TAG_INTEGRATION) {
 	const char *dstex_path = "user://gdextest_loader_archived_layered.dstex";
 	const char *dspkg_path = "user://gdextest_loader_archived_layered.dspkg";

@@ -92,6 +92,17 @@ private:
 	// takes the CPU path instead of publishing the software fallback.
 	bool _maybe_initialize_context(DSContext *p_ctx) const;
 
+	// Shared GPU source gate for 2D and layered loads. `is_physical_source`
+	// rejects PCK-embedded sources; `use_sub_threads` preserves the caller's
+	// thread contract. `ok()` is source-only; other GPU gates are checked
+	// separately by each loader.
+	struct GpuSourceGate {
+		bool is_physical_source = true;
+		bool use_sub_threads = false;
+		bool ok() const { return is_physical_source && !use_sub_threads; }
+	};
+	static GpuSourceGate _check_gpu_source(const String &p_file_path, bool p_use_sub_threads);
+
 	Variant _load_texture_payload(
 			const String &p_file_path,
 			uint64_t p_offset,
@@ -148,6 +159,7 @@ private:
 			const String &p_cache_key,
 			const String &p_original_cache_key,
 			int32_t p_cache_mode,
+			bool p_use_sub_threads,
 			int p_compression_format,
 			bool p_as_image_texture) const;
 

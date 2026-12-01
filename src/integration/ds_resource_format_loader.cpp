@@ -433,6 +433,27 @@ bool DSResourceFormatLoader::_debug_archive_mutex_is_free_for_testing() const {
 }
 #endif
 
+DSResourceFormatLoader::GpuSourceGate DSResourceFormatLoader::_check_gpu_source(const String &p_file_path, bool p_use_sub_threads) {
+	GpuSourceGate gate;
+	gate.use_sub_threads = p_use_sub_threads;
+
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	OS *os = OS::get_singleton();
+	if (p_file_path.begins_with("res://")) {
+		if (os && !os->has_feature("editor") && !static_cast<bool>(dsgd_settings::get_setting("bundle_dspkg", "export/bundle_dspkg", false))) {
+			gate.is_physical_source = false;
+		} else {
+			String global_path = ps ? ps->globalize_path(p_file_path) : p_file_path;
+			gate.is_physical_source = FileAccess::file_exists(global_path);
+		}
+	} else if (p_file_path.begins_with("user://")) {
+		String global_path = ps ? ps->globalize_path(p_file_path) : p_file_path;
+		gate.is_physical_source = FileAccess::file_exists(global_path);
+	}
+
+	return gate;
+}
+
 Variant DSResourceFormatLoader::_load_texture_payload(
 		const String &p_file_path,
 		uint64_t p_offset,
@@ -470,8 +491,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				p_width, p_height, p_pixel_format, p_array_layers, p_mip_count, p_is_v2,
 				p_mip_offsets, p_mip_sizes, p_mip_uncompressed_sizes, p_mip_row_pitches,
 				p_mip_chunk_counts, p_chunk_offsets, p_chunk_compressed_sizes, p_chunk_uncompressed_sizes,
-				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_compression_format,
-				p_as_image_texture);
+				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_use_sub_threads,
+				p_compression_format, p_as_image_texture);
 	}
 	// The codec comes from the container header, never from the extension: a
 	// writer that loses to its own compression stores NONE payloads, and those
@@ -543,20 +564,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	// CPU fallback below unpads rows to natural image data via DSTex::get_mip_layout().
 	// ResourceLoader sub-thread loads stay on the CPU path because GPU texture
 	// resources are render-thread-affine.
-	bool is_physical_source = true;
-	ProjectSettings *ps = ProjectSettings::get_singleton();
-	OS *os = OS::get_singleton();
-	if (p_file_path.begins_with("res://")) {
-		if (os && !os->has_feature("editor") && !static_cast<bool>(dsgd_settings::get_setting("bundle_dspkg", "export/bundle_dspkg", false))) {
-			is_physical_source = false;
-		} else {
-			String global_path = ps ? ps->globalize_path(p_file_path) : p_file_path;
-			is_physical_source = FileAccess::file_exists(global_path);
-		}
-	} else if (p_file_path.begins_with("user://")) {
-		String global_path = ps ? ps->globalize_path(p_file_path) : p_file_path;
-		is_physical_source = FileAccess::file_exists(global_path);
-	}
+	const GpuSourceGate source_gate = _check_gpu_source(p_file_path, p_use_sub_threads);
+	const bool is_physical_source = source_gate.is_physical_source;
 
 	// GPU RID ownership (#0126). A Texture2DRD is a non-owning wrapper, so the
 	// device RID created below must leave this function with an owner: either
@@ -1129,7 +1138,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		const PackedInt64Array &p_chunk_offsets, const PackedInt32Array &p_chunk_compressed_sizes,
 		const PackedInt32Array &p_chunk_uncompressed_sizes, bool p_chunked,
 		const String &p_cache_key, const String &p_original_cache_key,
-		int32_t p_cache_mode, int p_compression_format, bool p_as_image_texture) const {
+		int32_t p_cache_mode, bool p_use_sub_threads, int p_compression_format,
+		bool p_as_image_texture) const {
 	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
 	if (p_array_layers < 1 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
 			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
@@ -1174,8 +1184,9 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	// path instead, even though the container is explicitly a 2D_ARRAY.
 	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
 			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	const GpuSourceGate source_gate = _check_gpu_source(p_file_path, p_use_sub_threads);
 	const bool can_attempt_gpu = gpu_active && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
-			rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
+			source_gate.ok() && rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
 			rs->get_current_rendering_driver_name().to_lower() == "d3d12" && gpu_codec_ok;
 
 	if (can_attempt_gpu) {
@@ -1273,6 +1284,10 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			reason = DSContext::LOADER_FALLBACK_SINGLE_LAYER_ARRAY;
 		} else if (p_as_image_texture) {
 			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
+		} else if (!source_gate.is_physical_source) {
+			reason = DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK;
+		} else if (source_gate.use_sub_threads) {
+			reason = DSContext::LOADER_FALLBACK_SUB_THREADS;
 		} else if (!gpu_codec_ok) {
 			reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
 		} else if (!gpu_active) {
