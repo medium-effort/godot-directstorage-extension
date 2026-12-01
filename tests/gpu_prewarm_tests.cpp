@@ -19,6 +19,9 @@
 //   proves both now take the GPU path: the cached resident is a
 //   Texture2DRD whose RD format/mip count match, and whose mip bytes equal
 //   the natural payload that was written (tight or row-padded readback).
+// - gpu_prewarm.bc6h_layered_fill_vram_texture stages a layered BC6H
+//   HDR lightmap fixture and proves the widened format gate delivers a
+//   Texture2DArrayRD with the authored bytes on every layer.
 //
 // Linkage: extension sources compile into the test library
 // (.gdextest.toml [gdextest.tests] sources), so direct includes are used.
@@ -51,8 +54,10 @@
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource_format_loader.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/callable.hpp>
@@ -1075,6 +1080,117 @@ GDEX_TEST_T(gpu_prewarm, bc7_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!readback_matches_natural(readback, expected, godot::Image::FORMAT_BPTC_RGBA,
                 kLinearTexWidth, kLinearTexHeight, kLinearMipCount, detail)) {
         GDEX_FAIL("BC7 GPU readback mismatch (readback=" + std::to_string(readback.size()) + "): " + detail);
+    }
+}
+
+GDEX_TEST_T(gpu_prewarm, bc6h_layered_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
+    if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
+        GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    godot::DSContext *ds = require_singleton_context(ctx);
+    if (!ds->initialize_ds() || !ds->is_initialized()) {
+        GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
+    }
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    if (!godot::DSPreloader::is_gpu_prewarm_available()) {
+        GDEX_SKIP("GPU prewarm unavailable (no live D3D12 RenderingDevice)");
+    }
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+    if (rd == nullptr) {
+        GDEX_SKIP("no RenderingDevice for the readback check");
+    }
+    godot::DSTextureCache *cache = new_test_cache(ctx);
+    godot::DSPreloader::shutdown();
+
+    const char *path = "user://gdextest_gpu_prewarm_bc6h_array.dstex";
+    ctx.add_teardown([ds, path]() {
+        ds->shutdown_ds();
+        remove_abs(path);
+        godot::DSPreloader::shutdown();
+    });
+
+    // HDR lightmap atlases are layered BC6H 2D_ARRAYs. Arbitrary block bytes
+    // are valid BC6H data; a per-layer XOR makes a swapped or misplaced layer
+    // visible in the readback proof.
+    constexpr int kLayers = 2;
+    godot::TypedArray<godot::PackedByteArray> layers;
+    godot::PackedByteArray expected[kLayers];
+    for (int layer = 0; layer < kLayers; ++layer) {
+        expected[layer] = make_linear_raw(godot::Image::FORMAT_BPTC_RGBF,
+                kLinearTexWidth, kLinearTexHeight, 1);
+        uint8_t *bytes = expected[layer].ptrw();
+        for (int64_t i = 0; i < expected[layer].size(); ++i) {
+            bytes[i] = static_cast<uint8_t>(bytes[i] ^ (layer * 0x5A));
+        }
+        layers.push_back(expected[layer]);
+    }
+
+    godot::Ref<godot::DSTex> writer;
+    writer.instantiate();
+    GDEX_ASSERT_EQ(static_cast<int64_t>(writer->write_layered_to_file(
+            godot::String(path), layers, kLinearTexWidth, kLinearTexHeight,
+            godot::Image::FORMAT_BPTC_RGBF, 1, 1)),
+            static_cast<int64_t>(godot::OK));
+
+    godot::PackedStringArray paths;
+    paths.push_back(godot::String(path));
+    uint64_t tag = 0;
+    try {
+        tag = cache->prewarm_gpu_async(paths, 16, true);
+    } catch (const std::exception &e) {
+        GDEX_FAIL(std::string("prewarm_gpu_async threw: ") + e.what());
+    } catch (...) {
+        GDEX_FAIL("prewarm_gpu_async threw an unknown exception.");
+    }
+    GDEX_ASSERT_TRUE(tag != 0);
+    const godot::Vector2i initial_progress = ds->get_prewarm_progress(tag);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(initial_progress.y), static_cast<int64_t>(1));
+
+    const uint64_t deadline = godot::Time::get_singleton()->get_ticks_msec() + 20000;
+    if (!drive_prewarm_to_settled(ds, cache, tag, deadline)) {
+        godot::Vector2i progress = ds->get_prewarm_progress(tag);
+        GDEX_FAIL(std::string("BC6H layered prewarm tag did not settle (done=") +
+                std::to_string(progress.x) + ", total=" + std::to_string(progress.y) + ").");
+    }
+    const godot::Vector2i settled_progress = ds->get_prewarm_progress(tag);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(settled_progress.x), static_cast<int64_t>(1));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DSPreloader::get_unbuilt_prewarm_count(tag)), static_cast<int64_t>(0));
+
+    // Layered fixtures are TextureLayered, not Texture2D, so the Texture-typed
+    // accessor is required here.
+    godot::Ref<godot::Texture> tex = cache->get_cached_texture(godot::String(path), godot::DSTextureCache::CACHE_MODE_REUSE);
+    GDEX_ASSERT_TRUE(tex.is_valid());
+
+    // The widened gate must put this entry on the GPU path, not ImageTexture.
+    godot::Ref<godot::Texture2DArrayRD> gpu = tex;
+    GDEX_EXPECT_TRUE(gpu.is_valid());
+    if (gpu.is_null()) {
+        return;
+    }
+    const godot::RID texture_rid = gpu->get_texture_rd_rid();
+    GDEX_EXPECT_TRUE(texture_rid.is_valid());
+    if (!texture_rid.is_valid()) {
+        return;
+    }
+    godot::Ref<godot::RDTextureFormat> rd_format = rd->texture_get_format(texture_rid);
+    GDEX_EXPECT_TRUE(rd_format.is_valid());
+    if (rd_format.is_valid()) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(rd_format->get_format()),
+                static_cast<int64_t>(godot::DSTex::godot_format_to_rd_format(
+                        static_cast<int>(godot::Image::FORMAT_BPTC_RGBF))));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(rd_format->get_array_layers()), static_cast<int64_t>(kLayers));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(rd_format->get_mipmaps()), static_cast<int64_t>(1));
+    }
+    for (int layer = 0; layer < kLayers; ++layer) {
+        const godot::PackedByteArray readback = rd->texture_get_data(texture_rid, static_cast<uint32_t>(layer));
+        std::string detail;
+        if (!readback_matches_natural(readback, expected[layer], godot::Image::FORMAT_BPTC_RGBF,
+                    kLinearTexWidth, kLinearTexHeight, 1, detail)) {
+            GDEX_FAIL("BC6H layer " + std::to_string(layer) + " GPU readback mismatch: " + detail);
+        }
     }
 }
 

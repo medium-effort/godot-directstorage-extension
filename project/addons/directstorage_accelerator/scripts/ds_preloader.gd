@@ -345,10 +345,11 @@ static func is_gpu_prewarm_available() -> bool:
 ##
 ## A texture is eligible when its payload carries v2 per-mip footprint metadata, it was not
 ## imported with [code]compatibility/as_image_texture[/code], and its format is a color format
-## with an sRGB counterpart (BC1, BC2, BC3, BC7, the RGBA8/BGRA8 family) or one of the linear
-## block formats used by 3D material data (BC4, BC5 - normal, roughness, AO and height maps).
-## Uncompressed and float data formats (R8, RG8, RGB8, the R16 family, float formats, BC6H)
-## always stay on the memory path, so those arrive as [ImageTexture] even when GPU prewarm is
+## with an sRGB counterpart (BC1, BC2, BC3, BC7, the RGBA8/BGRA8 family), one of the linear
+## block formats used by 3D material data (BC4, BC5 - normal, roughness, AO and height maps),
+## or BC6H on a layered multi-slice 2D_ARRAY (HDR lightmap atlases). Other uncompressed and
+## float data formats (R8, RG8, RGB8, the R16 family, float formats) and single-slice or 2D
+## BC6H stay on the memory path, so those arrive as [ImageTexture] even when GPU prewarm is
 ## active.
 ##
 ## Non-multiple-of-4 textures are GPU-eligible, but the resulting [Texture2DRD] reports the

@@ -275,6 +275,51 @@ GDEX_TEST(preloader_gpu, eligibility_matrix) {
 	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(short_tables));
 }
 
+GDEX_TEST(preloader_gpu, eligibility_layered_bc6h) {
+	// HDR lightmap atlases are layered BC6H 2D_ARRAYs that only ever get
+	// sampled on the GPU, so a multi-layer payload takes the GPU path.
+	godot::DSPreloader::Payload layered;
+	layered.engine_path = "res://test_gpu_bc6h_array.dstex";
+	layered.width = 64;
+	layered.height = 64;
+	layered.mip_count = 2;
+	layered.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_BPTC_RGBF);
+	layered.is_v2 = true;
+	layered.layered = true;
+	layered.array_layers = 2;
+	const int entries = static_cast<int>(layered.mip_count) * static_cast<int>(layered.array_layers);
+	layered.mip_offsets.resize(entries);
+	layered.mip_sizes.resize(entries);
+	layered.mip_uncompressed_sizes.resize(entries);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(layered));
+
+	// Unsigned-float BC6H is the same HDR lightmap shape.
+	godot::DSPreloader::Payload unsigned_float = layered;
+	unsigned_float.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_BPTC_RGBFU);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(unsigned_float));
+
+	// A plain 2D BC6H texture (DDS passthrough) is not a layered lightmap atlas.
+	godot::DSPreloader::Payload plain_2d = layered;
+	plain_2d.layered = false;
+	plain_2d.array_layers = 1;
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain_2d));
+
+	// One-slice 2D_ARRAY still has no valid TextureLayeredRD wrapper.
+	godot::DSPreloader::Payload one_slice = layered;
+	one_slice.array_layers = 1;
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(one_slice));
+
+	// CPU pixel access still wins over the layered BC6H exception.
+	godot::DSPreloader::Payload image_tex = layered;
+	image_tex.as_image_texture = true;
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(image_tex));
+
+	// Other float data formats remain on the memory path.
+	godot::DSPreloader::Payload rgba16f = layered;
+	rgba16f.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_RGBAF);
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(rgba16f));
+}
+
 GDEX_TEST(preloader_gpu, eligibility_accepts_npot) {
 	// Contract lock-in: a non-multiple-of-4 payload is deliberately GPU-eligible.
 	// The wrap is a Texture2DRD at the padded storage size (GODOT_QUIRKS.md Q79

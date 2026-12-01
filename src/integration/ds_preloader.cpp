@@ -1673,11 +1673,15 @@ bool DSPreloader::main_or_render_thread() {
 // at all, so both paths declare no shareable list - which Q44 explicitly
 // allows for exactly these formats. They are worth the GPU path because their
 // CPU route is the expensive one: a 4K BC5 normal map is ~21 MiB of CPU
-// GDeflate + unpad + engine upload per texture. Uncompressed and float data
-// formats (R8/RG8/RGB8, the R16 family, floats, BC6H) stay on the memory path:
+// GDeflate + unpad + engine upload per texture. Most uncompressed and float
+// data formats (R8/RG8/RGB8, the R16 family, floats) stay on the memory path:
 // they are cheap to move, are plausible 2D/UI data, and 2D DRD sampling is not
 // re-verified yet (.agents/plans/finished_plans/prewarm_owned_gpu_path_plan.md,
-// "2D vs 3D asset policy").
+// "2D vs 3D asset policy"). BC6H is the one exception: HDR lightmap atlases are
+// layered 2D_ARRAYs that are only sampled on the GPU, and the layered probe
+// verifies real D3D12 allocation for BC6H_SFLOAT (tests/layered_probe_tests.cpp).
+// Multi-layer BC6H therefore takes the GPU path; single-slice and 2D BC6H stay
+// on ImageTexture.
 static bool ds_prewarm_format_eligible(int p_rd_format) {
 	if (DSTex::is_rd_format_srgb(p_rd_format)) {
 		return true;
@@ -1709,7 +1713,11 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 	if (p_payload.pixel_format >= (uint32_t)RenderingDevice::DATA_FORMAT_MAX) {
 		return false;
 	}
-	if (!ds_prewarm_format_eligible(static_cast<int>(p_payload.pixel_format))) {
+	const int rd_format = static_cast<int>(p_payload.pixel_format);
+	const bool layered_bc6h = p_payload.layered && p_payload.array_layers > 1 &&
+			(rd_format == RenderingDevice::DATA_FORMAT_BC6H_SFLOAT_BLOCK ||
+			 rd_format == RenderingDevice::DATA_FORMAT_BC6H_UFLOAT_BLOCK);
+	if (!ds_prewarm_format_eligible(rd_format) && !layered_bc6h) {
 		return false;
 	}
 	const int64_t mips = static_cast<int64_t>(p_payload.mip_count) * p_payload.array_layers;
