@@ -13,7 +13,7 @@ This guide covers standard project exports with `dsgd`: how `.dstex` textures ar
 Make sure the following are in place before exporting:
 
 1. **Plugin enabled (`DSRuntime` autoload):** Keep the **dsgd - Unofficial DirectStorage binding** plugin enabled in **Project Settings > Plugins** so the `DSRuntime` autoload remains registered in `project.godot`. Exported builds depend on `DSRuntime` to locate and open `textures.dspkg` at startup and drive asynchronous prewarm.
-2. **DirectStorage runtime installed (Windows):** On Windows, install `dstorage.dll` and `dstoragecore.dll` via **Project > Tools > dsgd Tools... (DirectStorage) > Manage DirectStorage Runtime...** before exporting. These DLLs and their license texts are not bundled in the repository; Godot's GDExtension exporter copies them from `addons/directstorage_accelerator/bin/` into the export directory automatically.
+2. **DirectStorage runtime installed (Windows):** On Windows, install `dstorage.dll` and `dstoragecore.dll` via **Project > Tools > dsgd Tools... (DirectStorage) > Manage DirectStorage Runtime...** before exporting. These DLLs and their license texts are not bundled in the repository; the exporter copies them from `addons/directstorage_accelerator/bin/` into the export directory (see [Runtime DLL deployment](#runtime-dll-deployment)).
 3. **Pack layout:** A standard separate `.pck` export works as before. **Binary Format > Embed PCK** is also supported on desktop: Godot merges the executable and pack into one binary, while `textures.dspkg` must still ship as a separate physical file beside the executable. Do not put the `.dspkg` inside `res://`; it would break the Win32 DirectStorage file handle and DMA path. Both plaintext and protected embedded packs are scanned on export when `verify_pack_on_export` is on, and the editor scan dialog accepts the executable directly.
 
 ---
@@ -32,7 +32,7 @@ During export, the exporter automatically:
 - Builds `textures.dspkg` via a staging file (`textures.dspkg.tmp`) directly in the target export directory (not `user://`), removes any previous `textures.dspkg` up front so a failed export never leaves a stale archive behind, and renames the staging file on completion.
 - Removes bundled `.dstex` payloads from the `.pck` while preserving `.import` remap metadata so `ResourceLoader.load()` continues to resolve logical texture paths.
 - Skips archive creation and marks the build self-contained from the `.pck` if no `.dstex` textures are exported.
-- Copies the native library and (on Windows) the DirectStorage runtime DLLs beside the executable via `.gdextension`, and writes the selected license files.
+- Copies the native library and (on Windows) the DirectStorage runtime DLLs beside the executable, either through the `.gdextension` `[dependencies]` section or through the exporter's fallback (see [Runtime DLL deployment](#runtime-dll-deployment)), and writes the selected license files.
 
 ---
 
@@ -65,6 +65,19 @@ During export, the exporter automatically:
 
 > [!IMPORTANT]
 > **`game.pck` and `textures.dspkg` are a matched pair.** By default (`dsgd_extension/enforce_archive_pairing = true`), each export generates a fresh random 64-bit archive ID embedded in both `project.binary` and `textures.dspkg`. Always ship the executable, `.pck`, and `textures.dspkg` from the **same** export run; mixing files from different exports causes startup to fail with `archive_pairing_mismatch`.
+
+### Runtime DLL deployment
+
+`dstorage.dll` and `dstoragecore.dll` must sit flat next to the exported executable. Two mechanisms deliver them, and only one of them runs for a given install:
+
+- **`[dependencies]` in `directstorage_accelerator.gdextension` (default).** Godot's built-in GDExtension exporter copies the entry for the exported platform and architecture into the export root. The exporter does nothing extra.
+- **Exporter fallback (manifest without `[dependencies]`).** Some distribution channels require every dependency to be bundled while their terms do not allow Microsoft's redistributables to be bundled in the add-on itself, so that build of the manifest has no `[dependencies]` section. Godot then copies nothing, and the `dsgd Extension` export plugin copies the missing DLLs itself from `addons/directstorage_accelerator/bin/<arch>/` (`x64` or `arm64`).
+
+The fallback runs at the end of every Windows executable export and copies only files that are not already in the export directory. It is skipped for ZIP exports, which contain their shared objects inside the archive and are not runnable on their own. It never touches a file Godot deployed, so a code-signed copy keeps its signature. It needs no configuration and has no project setting.
+
+If a runtime DLL is missing from `addons/directstorage_accelerator/bin/<arch>/`, the export prints a warning, not an error: the build still runs and falls back to software decompression. Install the runtime through **Project > Tools > dsgd Tools... (DirectStorage) > Manage DirectStorage Runtime...** to ship the DirectStorage path. A copy that fails (for example because the target file is locked by a running build) is reported as an error in the export log and leaves that DLL absent.
+
+For the license reminder and the export preset's runtime validation, the runtime counts as installed only when both `dstorage.dll` and `dstoragecore.dll` are present. They load as a pair, so a half install is treated as not installed rather than as a usable but incomplete runtime.
 
 ---
 
