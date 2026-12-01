@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "ds_profiler.h"
+#include "../integration/ds_texture_cache.h"
 #include <godot_cpp/classes/performance.hpp>
 #include <godot_cpp/variant/callable.hpp>
 
@@ -293,6 +294,11 @@ int DSProfiler::get_queue_depth() const {
 	return last_queue_depth;
 }
 
+int64_t DSProfiler::get_cached_texture_bytes() const {
+	DSTextureCache *cache = DSTextureCache::get_singleton();
+	return cache == nullptr ? 0 : cache->get_cached_bytes();
+}
+
 double DSProfiler::get_last_throughput_mbps() const {
 	std::lock_guard<std::mutex> lock(profiler_mutex);
 	return last_throughput_mbps;
@@ -435,6 +441,7 @@ void DSProfiler::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_frame_window_stats"), &DSProfiler::get_frame_window_stats);
 	ClassDB::bind_method(D_METHOD("set_queue_depth", "depth"), &DSProfiler::set_queue_depth);
 	ClassDB::bind_method(D_METHOD("get_queue_depth"), &DSProfiler::get_queue_depth);
+	ClassDB::bind_method(D_METHOD("get_cached_texture_bytes"), &DSProfiler::get_cached_texture_bytes);
 	ClassDB::bind_method(D_METHOD("register_performance_monitors"), &DSProfiler::register_performance_monitors);
 	ClassDB::bind_method(D_METHOD("unregister_performance_monitors"), &DSProfiler::unregister_performance_monitors);
 	ClassDB::bind_method(D_METHOD("_get_throughput_monitor"), &DSProfiler::_get_throughput_monitor);

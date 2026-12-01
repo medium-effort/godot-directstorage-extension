@@ -729,7 +729,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 					// leave this store on a stale instance. The CPU path below
 					// re-fetches for the same reason.
 					DSTextureCache *store_cache = DSTextureCache::get_singleton();
-					if (store_cache == nullptr || !store_cache->store(p_cache_key, tex_rd, p_cache_mode, alias)) {
+					if (store_cache == nullptr || !store_cache->store(p_cache_key, tex_rd, p_cache_mode, alias, false, p_original_size)) {
 						DSTextureOwner::attach(tex_rd, tex_rid);
 					}
 					result_texture = tex_rd;
@@ -1118,7 +1118,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 			DSTextureCache *cache = DSTextureCache::get_singleton();
 			if (cache) {
 				String alias = (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key) ? p_original_cache_key : String();
-				cache->store(p_cache_key, result_texture, p_cache_mode, alias);
+				cache->store(p_cache_key, result_texture, p_cache_mode, alias, false, p_original_size);
 			}
 		}
 		return result_texture;
@@ -1163,6 +1163,10 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			p_mip_chunk_counts.size() < static_cast<int64_t>(subresources)) {
 		UtilityFunctions::push_error("DSResourceFormatLoader: Layered mip table is shorter than the subresource count for '", p_cache_key, "'.");
 		return Variant();
+	}
+	uint64_t footprint_bytes = 0;
+	for (int i = 0; i < p_mip_uncompressed_sizes.size(); ++i) {
+		footprint_bytes += static_cast<uint64_t>(p_mip_uncompressed_sizes[i]);
 	}
 	const bool is_gdeflate = p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
 	const bool is_zstd = p_compression_format == static_cast<int>(DSCompressionFormat::ZSTD);
@@ -1252,7 +1256,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 								? p_original_cache_key : String();
 						DSTextureCache *cache = DSTextureCache::get_singleton();
 						if (cache == nullptr || !cache->store_texture(p_cache_key, tex_rd,
-									p_cache_mode, alias)) {
+									p_cache_mode, alias, false, footprint_bytes)) {
 							DSTextureOwner::attach(tex_rd, tex_rid);
 						}
 						if (ds_ctx != nullptr) {
@@ -1450,7 +1454,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	if (cache != nullptr) {
 		const String alias = (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key)
 				? p_original_cache_key : String();
-		cache->store_texture(p_cache_key, array_texture, p_cache_mode, alias);
+		cache->store_texture(p_cache_key, array_texture, p_cache_mode, alias, false, footprint_bytes);
 	}
 	return array_texture;
 }

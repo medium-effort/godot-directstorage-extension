@@ -50,12 +50,17 @@ private:
 	// shared flag before the hard loop can be reached, so reusing it there makes
 	// "all entries externally held at hard cap" unobservable.
 	bool warned_prewarm_hard_cap = false;
+	// Byte/VRAM budget. 0 disables the byte cap; guarded by cache_mutex.
+	uint64_t total_cached_bytes = 0;
+	int64_t max_vram_bytes = 0;
+	bool warned_vram_over_budget = false;
 
 	struct CacheEntry {
 		Ref<Texture> texture;
 		List<String>::Element *lru_element = nullptr;
 		Vector<String> aliases;
 		bool prewarm_origin = false;
+		uint64_t estimated_bytes = 0;
 	};
 
 	HashMap<String, CacheEntry> cache_map;
@@ -65,6 +70,9 @@ private:
 
 	bool _is_entry_evictable_locked(const String &p_path, const Ref<Texture> &p_texture) const;
 	bool _evict_oldest(std::vector<Ref<Texture>> &r_evicted, bool p_skip_prewarm = false);
+	// Evicts oldest unheld entries until the byte total fits p_target_bytes.
+	// p_skip_prewarm keeps waiting prewarm entries as victims until the hard pass.
+	void _evict_to_byte_budget_locked(std::vector<Ref<Texture>> &r_evicted, uint64_t p_target_bytes, bool p_skip_prewarm);
 	void _remove_entry(const String &p_canonical_path);
 	void _bind_alias_locked(const String &p_canonical_path, const String &p_alias_path);
 	void _unbind_alias_locked(const String &p_alias_path);
@@ -81,8 +89,8 @@ protected:
 	static void _bind_methods();
 
 	// Binding shim at the documented 4-argument shape. store() itself carries
-	// a 5th C++-only parameter (p_prewarm); binding that overload directly
-	// makes the MethodBind advertise 5 arguments while D_METHOD names only 4,
+	// C++-only parameters (p_prewarm, p_estimated_bytes); binding that overload
+	// directly makes the MethodBind advertise more arguments than D_METHOD names,
 	// so GDScript calls with 2-4 arguments error or crash (#0313).
 	bool store_bound(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path);
 
@@ -113,9 +121,9 @@ public:
 	// succeeded (#0126).
 	// p_prewarm marks entries stored by a prewarm batch; evicting one before
 	// its batch finishes is counted/warned once (C++-only, not a new binding).
-	bool store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false);
+	bool store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false, uint64_t p_estimated_bytes = 0);
 	// Base-texture variant for layered textures. C++ callers only (not bound).
-	bool store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false);
+	bool store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false, uint64_t p_estimated_bytes = 0);
 	void add_alias(const String &p_canonical_path, const String &p_alias_path);
 	void remove_alias(const String &p_alias_path);
 	bool has_alias(const String &p_alias_path) const;
@@ -123,6 +131,11 @@ public:
 	void evict(const String &p_path);
 	void clear();
 	int clear_unused();
+
+	// Optional VRAM byte budget. 0 disables it; values are MiB.
+	void set_max_vram_mb(int64_t p_mb);
+	int64_t get_max_vram_mb() const;
+	int64_t get_cached_bytes() const;
 
 	// Async prewarm entry points. DSPreloader does the work; these thin
 	// delegates are the GDScript-visible surface (this class is already

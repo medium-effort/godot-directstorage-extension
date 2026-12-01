@@ -44,6 +44,10 @@
 			<param index="0" name="path" type="String" />
 			<description>Returns the canonical path for [param path]. If [param path] is an alias, returns the canonical primary path it points to; if it is already canonical, returns [param path]; otherwise returns an empty string.</description>
 		</method>
+		<method name="get_cached_bytes" qualifiers="const">
+			<return type="int" />
+			<description>Returns the estimated total resident VRAM footprint of all cached textures, in bytes. This is a live gauge of cache residency, not a per-load measurement. Textures whose size is unknown are not charged.</description>
+		</method>
 		<method name="get_cached_count" qualifiers="const">
 			<return type="int" />
 			<description>Returns the number of textures currently cached.</description>
@@ -61,6 +65,10 @@
 		<method name="get_max_entries" qualifiers="const">
 			<return type="int" />
 			<description>Returns the maximum number of entries retained by the cache.</description>
+		</method>
+		<method name="get_max_vram_mb" qualifiers="const">
+			<return type="int" />
+			<description>Returns the VRAM byte budget in MiB, or [code]0[/code] when the byte budget is disabled.</description>
 		</method>
 		<method name="get_pending_prewarm_count" qualifiers="const">
 			<return type="int" />
@@ -170,6 +178,11 @@
 			<param index="0" name="max" type="int" />
 			<description>Sets the cache capacity. Values less than [code]1[/code] are clamped to [code]1[/code]; excess oldest entries are evicted immediately. Entries still held outside the cache are skipped during eviction, so the cache can temporarily exceed capacity rather than freeing a texture that is still in use. A prewarm batch may temporarily hold up to 25% more entries than this value (at least one extra) while its textures are waiting to be consumed; beyond that bounded cap the oldest waiting prewarm entry is evicted instead of growing the cache further.</description>
 		</method>
+		<method name="set_max_vram_mb">
+			<return type="void" />
+			<param index="0" name="mb" type="int" />
+			<description>Sets the VRAM byte budget in MiB. [code]0[/code] disables the byte budget; negative values are treated as [code]0[/code]. Lowering the budget evicts the oldest unheld entries immediately. Entries still held outside the cache are skipped, so the cache can temporarily exceed the budget rather than freeing a live texture; a one-time warning is emitted in that case. The budget works together with [member max_entries], and each entry is charged its padded VRAM footprint including all mips and layers.</description>
+		</method>
 		<method name="store">
 			<return type="bool" />
 			<param index="0" name="path" type="String" />
@@ -186,6 +199,9 @@
 		</member>
 		<member name="max_entries" type="int" setter="set_max_entries" getter="get_max_entries" default="512">
 			Maximum number of textures retained by the least-recently-used cache. The singleton initializes this from the [code]dsgd_extension/texture_cache_max_entries[/code] project setting (default [code]512[/code], range [code]16[/code]-[code]2048[/code]). Auto-tune lowers the effective value to [code]128[/code] on integrated GPUs and discrete GPUs under 4 GiB, and to [code]256[/code] on 4-8 GiB discrete GPUs. A prewarm batch may temporarily hold up to 25% more entries than this value (at least one extra) so it does not evict its own waiting textures; beyond that bounded cap the oldest unconsumed prewarm entry is evicted. Evicting a prewarmed entry before its batch finishes emits a one-time warning, as does reaching the bounded prewarm cap. Values below [code]1[/code] are clamped to [code]1[/code].
+		</member>
+		<member name="max_vram_mb" type="int" setter="set_max_vram_mb" getter="get_max_vram_mb" default="0">
+			Optional VRAM byte budget in MiB. The singleton initializes this from the [code]dsgd_extension/texture_cache_max_vram_mb[/code] project setting, which defaults to [code]0[/code] (disabled). Each cached texture is charged its padded VRAM footprint; the budget is enforced alongside [member max_entries] with the same unheld-only LRU eviction rule. An explicit value is never overwritten by startup auto-tune.
 		</member>
 	</members>
 	<constants>

@@ -11,8 +11,11 @@
 #include "ds_texture_pipeline_common.h"
 #include "../core/ds_context.h"
 #include "../core/ds_log.h"
+#include "../formats/dstex_format.h"
 #include "core/ds_settings.h"
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
@@ -29,6 +32,42 @@
 #include <vector>
 
 namespace godot {
+
+// Fallback for callers that do not supply an exact byte count (for example the
+// GDScript store() binding). Internal loader/prewarm callers always pass the
+// metadata-derived footprint, which is authoritative.
+static uint64_t ds_texture_cache_estimate_texture_bytes(const Ref<Texture> &p_texture) {
+	Ref<Texture2D> tex2d = p_texture;
+	if (tex2d.is_null() || !tex2d.is_valid()) {
+		return 0;
+	}
+	const int width = tex2d->get_width();
+	const int height = tex2d->get_height();
+	const int format = static_cast<int>(tex2d->get_format());
+	if (width <= 0 || height <= 0 || !DSTex::is_format_supported(format)) {
+		return 0;
+	}
+	// Use the full chain as a conservative upper bound. Querying the image via
+	// ImageTexture::get_image() would call into RenderingServer while the caller
+	// holds cache_mutex, which deadlocks with concurrent cache access (#0355).
+	int mips = 1;
+	int largest = std::max(width, height);
+	while (largest > 1 && mips < DSTEX_MAX_MIP_COUNT) {
+		largest >>= 1;
+		++mips;
+	}
+	uint64_t bytes = 0;
+	for (int mip = 0; mip < mips; ++mip) {
+		const uint32_t mip_width = static_cast<uint32_t>(std::max(1, width >> mip));
+		const uint32_t mip_height = static_cast<uint32_t>(std::max(1, height >> mip));
+		const DSTexMipLayout layout = DSTex::get_mip_layout(mip_width, mip_height, format);
+		if (layout.footprint_size > UINT64_MAX - bytes) {
+			return UINT64_MAX;
+		}
+		bytes += layout.footprint_size;
+	}
+	return bytes;
+}
 
 // Evict-path GPU resource ownership.
 //
@@ -386,6 +425,9 @@ void DSTextureCache::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_max_entries", "max"), &DSTextureCache::set_max_entries);
 	ClassDB::bind_method(D_METHOD("get_max_entries"), &DSTextureCache::get_max_entries);
 	ClassDB::bind_method(D_METHOD("get_cached_count"), &DSTextureCache::get_cached_count);
+	ClassDB::bind_method(D_METHOD("set_max_vram_mb", "mb"), &DSTextureCache::set_max_vram_mb);
+	ClassDB::bind_method(D_METHOD("get_max_vram_mb"), &DSTextureCache::get_max_vram_mb);
+	ClassDB::bind_method(D_METHOD("get_cached_bytes"), &DSTextureCache::get_cached_bytes);
 
 	ClassDB::bind_method(D_METHOD("prewarm_async", "paths"), &DSTextureCache::prewarm_async);
 	ClassDB::bind_method(D_METHOD("prewarm_cpu_paced_async", "paths"), &DSTextureCache::prewarm_cpu_paced_async);
@@ -407,6 +449,7 @@ void DSTextureCache::_bind_methods() {
 
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "enabled"), "set_enabled", "is_enabled");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_entries"), "set_max_entries", "get_max_entries");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_vram_mb"), "set_max_vram_mb", "get_max_vram_mb");
 }
 
 DSTextureCache::DSTextureCache() {
@@ -423,6 +466,10 @@ DSTextureCache::DSTextureCache() {
 		if (max_entries < 1) {
 			max_entries = 512;
 		}
+	}
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	if (ps != nullptr && ps->has_setting(dsgd_settings::key("texture_cache_max_vram_mb"))) {
+		set_max_vram_mb(static_cast<int64_t>(ps->get_setting(dsgd_settings::key("texture_cache_max_vram_mb"))));
 	}
 	// DSTextureCache is constructed at MODULE_INITIALIZATION_LEVEL_SCENE before
 	// RenderingServer is registered; querying get_gpu_adapter_info() before
@@ -558,6 +605,17 @@ bool DSTextureCache::_evict_oldest(std::vector<Ref<Texture>> &r_evicted, bool p_
 	return false;
 }
 
+void DSTextureCache::_evict_to_byte_budget_locked(std::vector<Ref<Texture>> &r_evicted, uint64_t p_target_bytes, bool p_skip_prewarm) {
+	if (max_vram_bytes <= 0) {
+		return;
+	}
+	while (total_cached_bytes > p_target_bytes) {
+		if (!_evict_oldest(r_evicted, p_skip_prewarm)) {
+			return;
+		}
+	}
+}
+
 int DSTextureCache::prewarm_hard_cap(int p_max_entries) {
 	const int64_t cap = std::max<int64_t>(1, p_max_entries);
 	// 25% headroom (at least one entry) keeps a batch from evicting its own
@@ -574,6 +632,11 @@ void DSTextureCache::_remove_entry(const String &p_canonical_path) {
 	}
 
 	CacheEntry entry = cache_map[p_canonical_path];
+	if (entry.estimated_bytes >= total_cached_bytes) {
+		total_cached_bytes = 0;
+	} else {
+		total_cached_bytes -= entry.estimated_bytes;
+	}
 	for (int i = 0; i < entry.aliases.size(); ++i) {
 		alias_map.erase(entry.aliases[i]);
 	}
@@ -766,22 +829,39 @@ bool DSTextureCache::store_bound(const String &p_path, const Ref<Texture2D> &p_t
 	return store(p_path, p_texture, p_cache_mode, p_alias_path);
 }
 
-bool DSTextureCache::store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm) {
-	return store_texture(p_path, p_texture, p_cache_mode, p_alias_path, p_prewarm);
+bool DSTextureCache::store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm, uint64_t p_estimated_bytes) {
+	return store_texture(p_path, p_texture, p_cache_mode, p_alias_path, p_prewarm, p_estimated_bytes);
 }
 
-bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm) {
+bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode, const String &p_alias_path, bool p_prewarm, uint64_t p_estimated_bytes) {
 	Ref<Texture> resident;
 	bool make_resident = false;
 	// Refs of replaced/evicted textures: held until their owned RIDs are
 	// released below (Ref held until terminal), outside cache_mutex.
 	std::vector<Ref<Texture>> evicted;
+	// Estimate outside cache_mutex: this can call into Godot texture accessors,
+	// and engine locks must never be nested under ours (#0355).
+	uint64_t bytes = p_estimated_bytes;
+	if (bytes == 0) {
+		bytes = ds_texture_cache_estimate_texture_bytes(p_texture);
+	}
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
 
 		if (!_can_own_locked(p_cache_mode) || p_texture.is_null() || !p_texture.is_valid() || p_path.is_empty()) {
 			return false;
 		}
+
+		const bool byte_cap_enabled = max_vram_bytes > 0;
+		const uint64_t byte_cap = byte_cap_enabled ? static_cast<uint64_t>(max_vram_bytes) : 0;
+		auto warn_vram_over_budget = [&]() {
+			if (!warned_vram_over_budget) {
+				warned_vram_over_budget = true;
+				UtilityFunctions::push_warning("DSTextureCache: byte budget (",
+						static_cast<int64_t>(byte_cap / (1024ULL * 1024ULL)),
+						" MiB) reached with no evictable entry; keeping '", p_path, "' over budget instead of freeing a live RID.");
+			}
+		};
 
 		// If p_path was previously an alias, unbind it so it becomes its own canonical entry.
 		if (alias_map.has(p_path)) {
@@ -793,13 +873,30 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 			// Capacity-replace of an owned texture: the previous Ref loses
 			// its cache owner here, so its Texture2DRD RID must be released
 			// (same ownership as evict/clear).
+			const uint64_t old_bytes = entry.estimated_bytes;
+			if (old_bytes >= total_cached_bytes) {
+				total_cached_bytes = 0;
+			} else {
+				total_cached_bytes -= old_bytes;
+			}
 			if (entry.texture.is_valid() && entry.texture.ptr() != p_texture.ptr()) {
 				evicted.push_back(entry.texture);
 			}
 			entry.texture = p_texture;
 			entry.prewarm_origin = p_prewarm;
+			entry.estimated_bytes = bytes;
+			if (bytes > UINT64_MAX - total_cached_bytes) {
+				total_cached_bytes = UINT64_MAX;
+			} else {
+				total_cached_bytes += bytes;
+			}
 			if (entry.lru_element && entry.lru_element != lru_list.front()) {
 				lru_list.move_to_front(entry.lru_element);
+			}
+			// Never evict the entry just replaced; a larger replacement simply
+			// goes temporarily over budget with a one-shot warning.
+			if (byte_cap_enabled && total_cached_bytes > byte_cap) {
+				warn_vram_over_budget();
 			}
 		} else {
 			// _evict_oldest() scans pristine counts and retains the victim's
@@ -849,12 +946,37 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 				}
 			}
 
+			// Make room before inserting so the new entry is never selected as
+			// a victim. Prewarm keeps waiting entries until the hard pass, then
+			// allows a bounded overshoot of one texture (or a quarter of the cap).
+			if (byte_cap_enabled) {
+				const uint64_t target = bytes >= byte_cap ? 0 : byte_cap - bytes;
+				_evict_to_byte_budget_locked(evicted, target, p_prewarm);
+				if (p_prewarm && total_cached_bytes > target) {
+					const uint64_t headroom = std::max<uint64_t>(bytes, byte_cap / 4ULL);
+					const uint64_t hard_limit = byte_cap > UINT64_MAX - headroom ? UINT64_MAX : byte_cap + headroom;
+					const uint64_t hard_target = hard_limit > bytes ? hard_limit - bytes : 0;
+					_evict_to_byte_budget_locked(evicted, hard_target, false);
+					if (total_cached_bytes > hard_target) {
+						warn_vram_over_budget();
+					}
+				} else if (total_cached_bytes > target) {
+					warn_vram_over_budget();
+				}
+			}
+
 			lru_list.push_front(p_path);
 			CacheEntry new_entry;
 			new_entry.texture = p_texture;
 			new_entry.lru_element = lru_list.front();
 			new_entry.prewarm_origin = p_prewarm;
+			new_entry.estimated_bytes = bytes;
 			cache_map[p_path] = new_entry;
+			if (bytes > UINT64_MAX - total_cached_bytes) {
+				total_cached_bytes = UINT64_MAX;
+			} else {
+				total_cached_bytes += bytes;
+			}
 		}
 
 		if (!p_alias_path.is_empty() && p_alias_path != p_path) {
@@ -1070,6 +1192,8 @@ void DSTextureCache::clear() {
 		cache_map.clear();
 		alias_map.clear();
 		lru_list.clear();
+		total_cached_bytes = 0;
+		warned_vram_over_budget = false;
 		// Map is empty: no twin can remain; filter is a no-op kept for
 		// symmetry with the other owner-loss paths.
 		std::vector<const Texture *> live_refs;
@@ -1198,6 +1322,59 @@ int DSTextureCache::get_max_entries() const {
 int DSTextureCache::get_cached_count() const {
 	std::lock_guard<std::mutex> lock(cache_mutex);
 	return static_cast<int>(cache_map.size());
+}
+
+void DSTextureCache::set_max_vram_mb(int64_t p_mb) {
+	std::vector<Ref<Texture>> evicted;
+	{
+		std::lock_guard<std::mutex> lock(cache_mutex);
+		if (p_mb <= 0) {
+			max_vram_bytes = 0;
+			warned_vram_over_budget = false;
+			return;
+		}
+		const uint64_t mib = 1024ULL * 1024ULL;
+		const uint64_t wanted = static_cast<uint64_t>(p_mb) > UINT64_MAX / mib
+				? UINT64_MAX : static_cast<uint64_t>(p_mb) * mib;
+		max_vram_bytes = wanted > static_cast<uint64_t>(INT64_MAX)
+				? INT64_MAX : static_cast<int64_t>(wanted);
+		warned_vram_over_budget = false;
+
+		const uint64_t cap = static_cast<uint64_t>(max_vram_bytes);
+		_evict_to_byte_budget_locked(evicted, cap, false);
+		if (total_cached_bytes > cap) {
+			warned_vram_over_budget = true;
+			UtilityFunctions::push_warning("DSTextureCache: byte budget (",
+					static_cast<int64_t>(cap / mib),
+					" MiB) reached with no evictable entry; keeping temporary over-budget residency instead of freeing a live RID.");
+		}
+
+		std::vector<const Texture *> live_refs;
+		live_refs.reserve(cache_map.size());
+		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
+			if (kv.value.texture.is_valid()) {
+				live_refs.push_back(kv.value.texture.ptr());
+			}
+		}
+		ds_texture_cache_drop_live_refs(evicted, live_refs);
+	}
+	ds_texture_cache_release_evicted(evicted);
+}
+
+int64_t DSTextureCache::get_max_vram_mb() const {
+	std::lock_guard<std::mutex> lock(cache_mutex);
+	if (max_vram_bytes <= 0) {
+		return 0;
+	}
+	return static_cast<int64_t>(static_cast<uint64_t>(max_vram_bytes) / (1024ULL * 1024ULL));
+}
+
+int64_t DSTextureCache::get_cached_bytes() const {
+	std::lock_guard<std::mutex> lock(cache_mutex);
+	if (total_cached_bytes > static_cast<uint64_t>(INT64_MAX)) {
+		return INT64_MAX;
+	}
+	return static_cast<int64_t>(total_cached_bytes);
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)

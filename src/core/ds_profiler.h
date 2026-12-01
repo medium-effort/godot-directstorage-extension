@@ -136,6 +136,8 @@ public:
 	uint64_t get_last_duration_us() const;
 	void set_queue_depth(int p_depth);
 	int get_queue_depth() const;
+	// Live gauge: current DSTextureCache byte residency, not a per-batch result.
+	int64_t get_cached_texture_bytes() const;
 
 	void register_performance_monitors();
 	void unregister_performance_monitors();

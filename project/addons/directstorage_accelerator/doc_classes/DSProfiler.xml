@@ -57,6 +57,12 @@
 				Returns the current DirectStorage pending request queue depth.
 			</description>
 		</method>
+		<method name="get_cached_texture_bytes" qualifiers="const">
+			<return type="int" />
+			<description>
+				Returns the current DSTextureCache byte residency as a live gauge. This is not a per-batch result and is not stored in profiling history.
+			</description>
+		</method>
 		<method name="get_result_history" qualifiers="const">
 			<return type="Array" />
 			<description>
