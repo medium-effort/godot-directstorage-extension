@@ -2589,17 +2589,34 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 		return PackedByteArray();
 	}
 
+	// Resolve the source layered state. A layered 2D_ARRAY source keeps its
+	// capability bit and depth in the repacked header and contributes
+	// mip_count * source_layers subresources (D3D12 layer * mip_count + mip).
+	const uint64_t source_capabilities = static_cast<uint64_t>(static_cast<int64_t>(hdr.get("capabilities", 0)));
+	const bool source_layered =
+			(static_cast<int>(static_cast<int64_t>(hdr.get("texture_type", DSTEX_TEXTURE_TYPE_2D))) == static_cast<int>(DSTEX_TEXTURE_TYPE_2D_ARRAY)) ||
+			((source_capabilities & DSTEX_CAP_LAYERED) != 0);
+	const uint32_t source_layers = source_layered ? static_cast<uint32_t>(static_cast<int64_t>(hdr.get("depth_or_layers", 1))) : 1U;
+	const uint32_t output_layers = source_layered ? source_layers : 1U;
+	if (source_layered && source_layers < 1U) {
+		UtilityFunctions::push_error("DSTex: Invalid layered depth_or_layers for repack: ", p_src_path);
+		return PackedByteArray();
+	}
+	const uint64_t total_subresources_64 = static_cast<uint64_t>(mip_count) * static_cast<uint64_t>(output_layers);
+	const int64_t total_subresources = static_cast<int64_t>(total_subresources_64);
+	const uint32_t total_subresources_u32 = static_cast<uint32_t>(total_subresources_64);
+
 	const PackedInt64Array src_mip_offsets = hdr.get("mip_offsets", PackedInt64Array());
 	const PackedInt32Array src_mip_sizes = hdr.get("mip_sizes", PackedInt32Array());
 	const PackedInt32Array src_mip_uncomp = hdr.get("mip_uncompressed_sizes", PackedInt32Array());
 	const PackedInt32Array src_mip_pitches = hdr.get("mip_row_pitches", PackedInt32Array());
-	if (src_mip_offsets.size() != static_cast<int64_t>(mip_count) ||
-			src_mip_sizes.size() != static_cast<int64_t>(mip_count)) {
+	if (src_mip_offsets.size() != total_subresources ||
+			src_mip_sizes.size() != total_subresources) {
 		UtilityFunctions::push_error("DSTex: Incomplete mip table for uncompressed repack: ", p_src_path);
 		return PackedByteArray();
 	}
-	if (src_mip_uncomp.size() != static_cast<int64_t>(mip_count) ||
-			src_mip_pitches.size() != static_cast<int64_t>(mip_count)) {
+	if (src_mip_uncomp.size() != total_subresources ||
+			src_mip_pitches.size() != total_subresources) {
 		UtilityFunctions::push_error("DSTex: Missing GPU mip metadata for uncompressed repack: ", p_src_path);
 		return PackedByteArray();
 	}
@@ -2632,11 +2649,11 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	if (zstd_source) {
 		source_zstd_guard.ctx = zstd_codec::create_decode_context();
 	}
-	std::vector<PackedByteArray> mip_footprints(mip_count);
+	std::vector<PackedByteArray> mip_footprints(total_subresources_u32);
 	uint64_t footprint_total = 0;
 	int64_t chunk_cursor = 0;
 
-	for (uint32_t m = 0; m < mip_count; ++m) {
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 		const uint32_t expected_mip_bytes = static_cast<uint32_t>(src_mip_uncomp[m]);
 		if (expected_mip_bytes == 0 || expected_mip_bytes > DSTEX_MAX_TOTAL_BYTES ||
 				footprint_total > DSTEX_MAX_TOTAL_BYTES - expected_mip_bytes) {
@@ -2754,7 +2771,7 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	if (target_zstd) {
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 		bool all_shrink = true;
-		for (uint32_t m = 0; m < mip_count; ++m) {
+		for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 			PackedByteArray frame;
 			const Error err = zstd_codec::compress(mip_footprints[m].ptr(),
 					static_cast<size_t>(mip_footprints[m].size()), p_level, frame);
@@ -2779,7 +2796,7 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 		encoder.instantiate();
 		const int level = std::clamp(p_level, 1, 12);
 		bool all_shrink = true;
-		for (uint32_t m = 0; m < mip_count; ++m) {
+		for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 			const PackedByteArray frame = encoder->compress(mip_footprints[m], level);
 			if (frame.size() <= 0 || frame.size() >= mip_footprints[m].size()) {
 				all_shrink = false;
@@ -2794,7 +2811,7 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 			payloads = mip_footprints;
 		}
 	}
-	for (uint32_t m = 0; m < mip_count; ++m) {
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 		const uint64_t payload_size = static_cast<uint64_t>(payloads[m].size());
 		if (payload_size > DSTEX_MAX_TOTAL_BYTES - total_compressed) {
 			UtilityFunctions::push_error("DSTex: Repacked payload exceeds the container limit: ", p_src_path);
@@ -2803,13 +2820,13 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 		total_compressed += payload_size;
 	}
 
-	uint64_t data_offset = sizeof(DSTexHeaderV3) + (sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(mip_count));
+	uint64_t data_offset = sizeof(DSTexHeaderV3) + (sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(total_subresources_u32));
 	if (!align_up(data_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, data_offset)) {
 		return PackedByteArray();
 	}
-	std::vector<DSTexMipEntryV2> mip_entries(mip_count);
+	std::vector<DSTexMipEntryV2> mip_entries(total_subresources_u32);
 	uint64_t running_offset = data_offset;
-	for (uint32_t m = 0; m < mip_count; ++m) {
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 		if (!align_up(running_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, running_offset)) {
 			return PackedByteArray();
 		}
@@ -2831,12 +2848,12 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	out_hdr.mip_count = mip_count;
 	out_hdr.original_size = footprint_total;
 	out_hdr.compressed_size = total_compressed;
-	out_hdr.reserved = static_cast<uint64_t>(out_format);
+	out_hdr.reserved = static_cast<uint64_t>(out_format) | (source_layered ? DSTEX_CAP_LAYERED : 0ULL);
 
 	DSTexHeaderV3Ext out_ext{};
 	out_ext.logical_width = (logical_width != width || logical_height != height) ? logical_width : 0;
 	out_ext.logical_height = (logical_width != width || logical_height != height) ? logical_height : 0;
-	out_ext.depth_or_layers = 0;
+	out_ext.depth_or_layers = source_layered ? source_layers : 0;
 	out_ext.reserved0 = 0;
 
 	PackedByteArray out_buf;
@@ -2845,8 +2862,8 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	uint8_t *dst = out_buf.ptrw();
 	memcpy(dst, &out_hdr, sizeof(DSTexHeader));
 	memcpy(dst + sizeof(DSTexHeader), &out_ext, sizeof(DSTexHeaderV3Ext));
-	memcpy(dst + sizeof(DSTexHeaderV3), mip_entries.data(), sizeof(DSTexMipEntryV2) * mip_count);
-	for (uint32_t m = 0; m < mip_count; ++m) {
+	memcpy(dst + sizeof(DSTexHeaderV3), mip_entries.data(), sizeof(DSTexMipEntryV2) * total_subresources_u32);
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 		memcpy(dst + mip_entries[m].offset, payloads[m].ptr(), static_cast<size_t>(payloads[m].size()));
 	}
 	return out_buf;

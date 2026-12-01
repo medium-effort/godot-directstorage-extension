@@ -9,6 +9,7 @@
 #include <godot_cpp/variant/color.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -484,6 +485,111 @@ GDEX_TEST_T(dstex, repack_uncompressed_to_buffer_roundtrip, TAG_INTEGRATION) {
 
     godot::DirAccess::remove_absolute(godot::String(src_path));
     godot::DirAccess::remove_absolute(godot::String(out_path));
+}
+
+GDEX_TEST_T(dstex, repack_layered_one_slice_two_d_array, TAG_INTEGRATION) {
+    // A one-slice explicit 2D_ARRAY source must stay a layered 2D_ARRAY after
+    // repack: capability bit set, depth_or_layers preserved, mip table sized
+    // to mip_count * depth. Plain 2D control stays plain 2D.
+    const char *layered_src_path = "user://gdextest_dstex_repack_layered_src.dstex";
+    const char *layered_out_path = "user://gdextest_dstex_repack_layered_out.dstex";
+    const char *plain_src_path = "user://gdextest_dstex_repack_plain_src.dstex";
+    const char *plain_out_path = "user://gdextest_dstex_repack_plain_out.dstex";
+    godot::DirAccess::remove_absolute(godot::String(layered_src_path));
+    godot::DirAccess::remove_absolute(godot::String(layered_out_path));
+    godot::DirAccess::remove_absolute(godot::String(plain_src_path));
+    godot::DirAccess::remove_absolute(godot::String(plain_out_path));
+
+    const int w = 64;
+    const int h = 64;
+    godot::PackedByteArray layer_payload;
+    layer_payload.resize(w * h * 4);
+    for (int i = 0; i < w * h * 4; ++i) {
+        layer_payload[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    }
+
+    godot::Ref<godot::DSTex> dstex;
+    dstex.instantiate();
+    GDEX_ASSERT_TRUE(dstex.is_valid());
+
+    // 1. One-slice layered fixture: write a single layer as a GDeflate 2D_ARRAY.
+    godot::TypedArray<godot::PackedByteArray> layers;
+    layers.append(layer_payload);
+    GDEX_ASSERT_EQ(static_cast<int64_t>(dstex->write_layered_to_file(
+                           godot::String(layered_src_path), layers, w, h, godot::Image::FORMAT_RGBA8, 1, 1)),
+            static_cast<int64_t>(godot::OK));
+
+    // 2. Source header: version 3, one slice, 2D_ARRAY, subresource_count == mip_count.
+    godot::Dictionary src_hdr = dstex->read_header(godot::String(layered_src_path));
+    GDEX_ASSERT_TRUE(!src_hdr.is_empty());
+    GDEX_EXPECT_EQ((int)src_hdr["version"], 3);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(src_hdr["depth_or_layers"]), 1);
+    GDEX_EXPECT_EQ((int)src_hdr["texture_type"], (int)godot::DSTEX_TEXTURE_TYPE_2D_ARRAY);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(src_hdr["subresource_count"]), static_cast<int64_t>(src_hdr["mip_count"]));
+    GDEX_EXPECT_TRUE(((static_cast<uint64_t>(static_cast<int64_t>(src_hdr["capabilities"])) & godot::DSTEX_CAP_LAYERED) != 0));
+
+    // 3. Repacked bytes non-empty and re-readable.
+    godot::PackedByteArray repacked = dstex->repack_with_compression_to_buffer(
+            godot::String(layered_src_path), static_cast<int>(godot::DSCompressionFormat::NONE), 3);
+    GDEX_ASSERT_TRUE(repacked.size() > 0);
+    godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(layered_out_path), godot::FileAccess::WRITE);
+    GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+    out->store_buffer(repacked);
+    out->close();
+
+    godot::Dictionary out_hdr = dstex->read_header(godot::String(layered_out_path));
+    GDEX_ASSERT_TRUE(!out_hdr.is_empty());
+    // 4. The flip: still a layered 2D_ARRAY with a full subresource table.
+    GDEX_EXPECT_EQ((int)out_hdr["version"], 3);
+    GDEX_EXPECT_EQ((int)out_hdr["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
+    GDEX_EXPECT_TRUE(!static_cast<bool>(out_hdr["chunked"]));
+    GDEX_EXPECT_TRUE(((static_cast<uint64_t>(static_cast<int64_t>(out_hdr["capabilities"])) & godot::DSTEX_CAP_LAYERED) != 0));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(out_hdr["depth_or_layers"]), 1);
+    GDEX_EXPECT_EQ((int)out_hdr["texture_type"], (int)godot::DSTEX_TEXTURE_TYPE_2D_ARRAY);
+    const int64_t out_subresources = static_cast<int64_t>(out_hdr["subresource_count"]);
+    GDEX_EXPECT_EQ(out_subresources, static_cast<int64_t>(out_hdr["mip_count"]) * static_cast<int64_t>(out_hdr["depth_or_layers"]));
+    godot::PackedInt32Array out_mip_sizes = out_hdr["mip_sizes"];
+    godot::PackedInt32Array out_mip_uncomp = out_hdr["mip_uncompressed_sizes"];
+    GDEX_EXPECT_EQ(out_mip_sizes.size(), out_subresources);
+    GDEX_EXPECT_EQ(out_mip_uncomp.size(), out_subresources);
+
+    // 5. Control: plain 2D source stays plain 2D, mip payload preserved.
+    GDEX_ASSERT_EQ(static_cast<int64_t>(dstex->write_to_file(
+                           godot::String(plain_src_path), layer_payload, w, h, godot::Image::FORMAT_RGBA8, 1, 1, false, false, 0, 0, 0, 0)),
+            static_cast<int64_t>(godot::OK));
+    godot::PackedByteArray plain_repacked = dstex->repack_with_compression_to_buffer(
+            godot::String(plain_src_path), static_cast<int>(godot::DSCompressionFormat::NONE), 3);
+    GDEX_ASSERT_TRUE(plain_repacked.size() > 0);
+    godot::Ref<godot::FileAccess> plain_out = godot::FileAccess::open(godot::String(plain_out_path), godot::FileAccess::WRITE);
+    GDEX_ASSERT_TRUE(plain_out.is_valid() && plain_out->is_open());
+    plain_out->store_buffer(plain_repacked);
+    plain_out->close();
+
+    godot::Dictionary plain_hdr = dstex->read_header(godot::String(plain_out_path));
+    GDEX_ASSERT_TRUE(!plain_hdr.is_empty());
+    GDEX_EXPECT_EQ((int)plain_hdr["texture_type"], (int)godot::DSTEX_TEXTURE_TYPE_2D);
+    GDEX_EXPECT_TRUE(((static_cast<uint64_t>(static_cast<int64_t>(plain_hdr["capabilities"])) & godot::DSTEX_CAP_LAYERED) == 0));
+    // Plain 2D keeps subresource_count == mip_count (read_header normalizes depth to 1).
+    GDEX_EXPECT_EQ(static_cast<int64_t>(plain_hdr["subresource_count"]), static_cast<int64_t>(plain_hdr["mip_count"]));
+    // On disk the plain 2D v3 extension carries depth_or_layers == 0 (read_header normalizes it to 1).
+    godot::Ref<godot::FileAccess> plain_raw = godot::FileAccess::open(godot::String(plain_out_path), godot::FileAccess::READ);
+    GDEX_ASSERT_TRUE(plain_raw.is_valid() && plain_raw->is_open());
+    plain_raw->seek(static_cast<int64_t>(sizeof(godot::DSTexHeader)) + static_cast<int64_t>(offsetof(godot::DSTexHeaderV3Ext, depth_or_layers)));
+    const uint32_t plain_raw_depth = plain_raw->get_32();
+    plain_raw->close();
+    GDEX_EXPECT_EQ(plain_raw_depth, 0u);
+    godot::Dictionary plain_decoded = dstex->read_from_file(godot::String(plain_out_path));
+    GDEX_ASSERT_TRUE(plain_decoded.size() > 0);
+    godot::Array plain_mip_data = plain_decoded["mip_data"];
+    GDEX_ASSERT_EQ(plain_mip_data.size(), 1);
+    godot::PackedByteArray plain_mip0 = plain_mip_data[0];
+    GDEX_ASSERT_EQ(plain_mip0.size(), w * h * 4);
+    GDEX_EXPECT_EQ(memcmp(plain_mip0.ptr(), layer_payload.ptr(), w * h * 4), 0);
+
+    godot::DirAccess::remove_absolute(godot::String(layered_src_path));
+    godot::DirAccess::remove_absolute(godot::String(layered_out_path));
+    godot::DirAccess::remove_absolute(godot::String(plain_src_path));
+    godot::DirAccess::remove_absolute(godot::String(plain_out_path));
 }
 
 GDEX_TEST_T(dstex, repack_uncompressed_chunked_none_roundtrip, TAG_INTEGRATION) {
