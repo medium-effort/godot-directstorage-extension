@@ -209,6 +209,57 @@ GDEX_TEST_T(texture_pipeline_common, build_gpu_upload_requests_plain_and_chunked
 	GDEX_EXPECT_FALSE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(plain, dummy_rid, 28, uploads));
 }
 
+GDEX_TEST_T(texture_pipeline_common, build_gpu_upload_requests_zstd_maps_to_request_zstd, TAG_UNIT) {
+	(void)ctx;
+	const godot::String file_path("res://fixture.dstex");
+	const godot::String label("res://fixture.png");
+	const godot::RID dummy_rid;
+
+	godot::PackedInt64Array mip_offsets;
+	mip_offsets.push_back(128);
+	mip_offsets.push_back(384);
+	godot::PackedInt32Array mip_sizes;
+	mip_sizes.push_back(256);
+	mip_sizes.push_back(64);
+	godot::PackedInt32Array mip_uncomp;
+	mip_uncomp.push_back(1024);
+	mip_uncomp.push_back(256);
+
+	godot::dsgd_texture_pipeline::GpuUploadPlanInput plan;
+	plan.file_path = &file_path;
+	plan.debug_label = &label;
+	plan.width = 8;
+	plan.height = 8;
+	plan.pixel_format = static_cast<uint32_t>(godot::RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+	plan.mip_count = 2;
+	plan.chunked = false;
+	plan.mip_offsets = &mip_offsets;
+	plan.mip_sizes = &mip_sizes;
+	plan.mip_uncompressed_sizes = &mip_uncomp;
+	plan.original_size = 1280;
+	plan.compressed_size = 320;
+
+	godot::Vector<godot::Ref<godot::DSRequest>> uploads;
+
+	plan.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(plan, dummy_rid, 28, uploads));
+	GDEX_ASSERT_EQ(uploads.size(), 1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(uploads[0]->get_compression_format()), static_cast<int64_t>(godot::DSRequest::COMPRESSION_ZSTD));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(uploads[0]->get_destination_type()), static_cast<int64_t>(godot::DSRequest::DESTINATION_GPU_TEXTURE));
+
+	plan.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::NONE);
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(plan, dummy_rid, 28, uploads));
+	GDEX_ASSERT_EQ(uploads.size(), 1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(uploads[0]->get_compression_format()), static_cast<int64_t>(godot::DSRequest::COMPRESSION_NONE));
+
+	plan.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::GDEFLATE);
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(plan, dummy_rid, 28, uploads));
+	GDEX_ASSERT_EQ(uploads.size(), 1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(uploads[0]->get_compression_format()), static_cast<int64_t>(godot::DSRequest::COMPRESSION_GDEFLATE));
+
+	GDEX_EXPECT_EQ(static_cast<int64_t>(godot::dsgd_texture_pipeline::ds_compression_to_request_format(godot::DSCompressionFormat::ZSTD)), static_cast<int64_t>(godot::DSRequest::COMPRESSION_ZSTD));
+}
+
 GDEX_TEST_T(texture_pipeline_common, build_gpu_destination_texture_format_srgb_shareable, TAG_UNIT) {
 	(void)ctx;
 	godot::Ref<godot::RDTextureFormat> rgba8 = godot::dsgd_texture_pipeline::build_gpu_destination_texture_format(

@@ -567,6 +567,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	// set_enabled(false).
 
 	bool can_attempt_gpu = false;
+	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
+			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
 	// Every outcome is recorded. The availability flags in
 	// get_capability_report() cannot tell "GPU path configured" from "GPU path
 	// taken", and a threaded load falls back with print_verbose only.
@@ -610,6 +612,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	} else if (p_mip_count == 0) {
 		UtilityFunctions::print_verbose("DSResourceFormatLoader: GPU decompression requires at least one mip for '" + p_cache_key + "'; using CPU memory decompression.");
 		note_fallback(DSContext::LOADER_FALLBACK_NO_MIPS);
+	} else if (!gpu_codec_ok) {
+		note_fallback(DSContext::LOADER_FALLBACK_GPU_FAILED);
 	} else {
 		can_attempt_gpu = true;
 	}
@@ -1168,9 +1172,11 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	// (texture_rd.cpp: ERR_FAIL_COND(tf.array_layers <= 1)), and silently returns
 	// a wrapper with no RID. One-slice atlases must take the CPU Texture2DArray
 	// path instead, even though the container is explicitly a 2D_ARRAY.
+	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
+			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
 	const bool can_attempt_gpu = gpu_active && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
 			rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
-			rs->get_current_rendering_driver_name().to_lower() == "d3d12";
+			rs->get_current_rendering_driver_name().to_lower() == "d3d12" && gpu_codec_ok;
 
 	if (can_attempt_gpu) {
 		Ref<RDTextureFormat> rd_fmt = dsgd_texture_pipeline::build_gpu_destination_texture_format(
@@ -1263,6 +1269,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			reason = DSContext::LOADER_FALLBACK_SINGLE_LAYER_ARRAY;
 		} else if (p_as_image_texture) {
 			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
+		} else if (!gpu_codec_ok) {
+			reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
 		} else if (!gpu_active) {
 			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
 		} else if (rd == nullptr) {

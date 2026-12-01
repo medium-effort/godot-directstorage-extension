@@ -285,7 +285,7 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		req->set_offset(p_upload_offset);
 		req->set_size(p_size);
 		req->set_uncompressed_size(p_uncompressed);
-		req->set_compression_format(is_gdeflate ? DSRequest::COMPRESSION_GDEFLATE : DSRequest::COMPRESSION_NONE);
+		req->set_compression_format(ds_compression_to_request_format(static_cast<DSCompressionFormat>(p_input.compression_format)));
 		if (p_input.cancellation_tag != 0) {
 			req->set_cancellation_tag(p_input.cancellation_tag);
 		}

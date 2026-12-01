@@ -882,6 +882,92 @@ GDEX_TEST_T(loader, load_outcome_counters_track_each_load, TAG_INTEGRATION) {
 	remove_user_file(dstex_path);
 }
 
+GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	if (rs == nullptr || !rs->is_on_render_thread() ||
+			rs->get_current_rendering_driver_name().to_lower() != "d3d12" ||
+			!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+		GDEX_SKIP("Zstd GPU-attempt observation requires live D3D12 on render thread.");
+	}
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	GDEX_SKIP("failed-RID observation seam is DEBUG/DEV only.");
+#endif
+
+	const char *source_path = "user://gdextest_zstd_source.dstex";
+	const char *zstd_path = "user://gdextest_loader_zstd.dstex";
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	GDEX_ASSERT_TRUE(dstex.is_valid());
+	if (dstex->write_to_file(godot::String(source_path), make_pattern_payload(LOADER_PAYLOAD_SIZE),
+				LOADER_TEX_WIDTH, LOADER_TEX_HEIGHT, godot::Image::FORMAT_RGBA8,
+				1, 0, false, false, 0, 0, 0, 0) != godot::OK) {
+		GDEX_ABORT_TEST("source DSTex write failed");
+	}
+
+	godot::PackedByteArray repacked = dstex->repack_with_compression_to_buffer(
+			godot::String(source_path), static_cast<int>(godot::DSCompressionFormat::ZSTD), 3, -1);
+	if (repacked.is_empty()) {
+		remove_user_file(source_path);
+		GDEX_ABORT_TEST("Zstd repack failed");
+	}
+	godot::Ref<godot::FileAccess> fa = godot::FileAccess::open(godot::String(zstd_path), godot::FileAccess::WRITE);
+	if (fa.is_null()) {
+		remove_user_file(source_path);
+		GDEX_ABORT_TEST("Zstd DSTex open failed");
+	}
+	fa->store_buffer(repacked);
+	fa->flush();
+	fa->seek_end(0);
+	const bool short_write = fa->get_error() != godot::OK || fa->get_position() != static_cast<uint64_t>(repacked.size());
+	fa->close();
+	remove_user_file(source_path);
+	if (short_write) {
+		remove_user_file(zstd_path);
+		GDEX_ABORT_TEST("Zstd DSTex write failed");
+	}
+
+	godot::Dictionary header = dstex->read_header(godot::String(zstd_path));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(header["compression_format"]), static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	ctx.add_teardown([cache]() { cache->clear(); memdelete(cache); });
+	ctx.add_teardown([zstd_path]() { remove_user_file(zstd_path); });
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	const godot::Dictionary before = ds->get_loader_stats();
+	const int64_t gpu_loads_before = static_cast<int64_t>(before["loader_gpu_loads"]);
+	const godot::Dictionary fallbacks_before = before["loader_cpu_fallbacks"];
+	const int64_t gpu_failed_before = fallbacks_before.has("gpu_failed") ? static_cast<int64_t>(fallbacks_before["gpu_failed"]) : 0;
+
+	godot::Ref<godot::Texture2D> texture = loader->_load(
+			godot::String(zstd_path), godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	GDEX_ASSERT_TRUE(texture.is_valid());
+
+	const godot::Dictionary after = ds->get_loader_stats();
+	const int64_t gpu_loads_after = static_cast<int64_t>(after["loader_gpu_loads"]);
+	const godot::Dictionary fallbacks_after = after["loader_cpu_fallbacks"];
+	const int64_t gpu_failed_after = fallbacks_after.has("gpu_failed") ? static_cast<int64_t>(fallbacks_after["gpu_failed"]) : 0;
+
+	GDEX_EXPECT_EQ(gpu_loads_after, gpu_loads_before);
+	GDEX_EXPECT_EQ(gpu_failed_after, gpu_failed_before + 1);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_FALSE(loader->_debug_last_failed_gpu_rid_for_testing().is_valid());
+#endif
+}
+
 // Finding 4.2 (high-end hardware scaling audit): a threaded ResourceLoader
 // worker that hits a texture already in-flight in DSPreloader must await that
 // prewarm instead of decoding a duplicate copy on the CPU. Both paths return a
