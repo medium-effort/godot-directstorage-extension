@@ -485,14 +485,14 @@ function Write-DeployBinAudit {
     }
 
     if ($Audit.status -eq 'error') {
-        Write-Host ("[audit] {0}: ERROR" -f $Audit.addon_dir) -ForegroundColor Red
+        Write-Host ("[audit] {0}: WARNING" -f $Audit.addon_dir) -ForegroundColor Yellow
         if ($Audit.reason) {
             Write-Host ("  {0}" -f $Audit.reason) -ForegroundColor Red
         }
         if ($Audit.missing.Count -gt 0) {
-            Write-Host ("  MISSING ({0}) - declared in .gdextension but absent:" -f $Audit.missing.Count) -ForegroundColor Red
+            Write-Host ("  MISSING ({0}) - declared in .gdextension but absent:" -f $Audit.missing.Count) -ForegroundColor Yellow
             foreach ($name in $Audit.missing) {
-                Write-Host ("    {0}" -f $name) -ForegroundColor Red
+                Write-Host ("    {0}" -f $name) -ForegroundColor Yellow
             }
         }
         return
@@ -2316,6 +2316,16 @@ if (-not $SkipVerify) {
         & powershell -ExecutionPolicy Bypass -File $checkScriptPs1
         if ($LASTEXITCODE -ne 0) {
             Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
+        }
+    }
+
+    # 5b-2. Authored Scene Load Verification
+    Write-Status "[verify] Validating authored project scenes..." -ForegroundColor Cyan
+    $checkScenesPy = Join-Path $PSScriptRoot "..\tools\check_scenes.py"
+    if (Test-Path -LiteralPath $checkScenesPy) {
+        & python $checkScenesPy
+        if ($LASTEXITCODE -ne 0) {
+            Show-BuildFailure -Step "Scene Verification" -Message "One or more authored scenes failed headless load validation. Aborting before sync." -Code 1
         }
     }
 
