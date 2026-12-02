@@ -281,35 +281,39 @@
 				Issues a fresh stream tag and registers its expected request total for progress queries. Accepts engine texture paths ([code].png/.jpg/.webp[/code]); file remapping is resolved internally. Non-blocking: call [code]track_prewarm(tag)[/code] on the [code]DSRuntime[/code] autoload for per-tag progress signals, then bind with [code]CACHE_MODE_REUSE[/code] once [method is_prewarm_complete] holds.
 			</description>
 		</method>
+		<method name="reset_runtime_overrides">
+			<return type="void" />
+			<description>Clears the runtime setter latch so a subsequent [method initialize_ds] reads the matching [code]dsgd_extension/*[/code] ProjectSettings values again. Current values are not changed until that re-initialization; call [method shutdown_ds] first when the context is live.</description>
+		</method>
 		<method name="set_auto_tune_for_integrated_gpu">
 			<return type="void" />
 			<param index="0" name="enable" type="bool" />
-			<description>Enables or disables integrated-GPU auto-tune (see [member auto_tune_for_integrated_gpu]). When enabled and the PC's graphics share system RAM instead of having dedicated VRAM, the effective staging buffer (64 MiB), queue capacity (256), and [code]texture_cache_max_entries[/code] (128) are capped at startup and GPU prewarms route to System RAM. Never raises values; set [code]false[/code] to use your configured values exactly.</description>
+			<description>Enables or disables integrated-GPU auto-tune (see [member auto_tune_for_integrated_gpu]). When enabled and the PC's graphics share system RAM instead of having dedicated VRAM, the effective staging buffer (64 MiB), queue capacity (256), and [code]texture_cache_max_entries[/code] (128) are capped at startup and GPU prewarms route to System RAM. Never raises values; set [code]false[/code] to use your configured values exactly. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_auto_tune_for_low_vram_gpu">
 			<return type="void" />
 			<param index="0" name="enable" type="bool" />
-			<description>Enables or disables the low-VRAM discrete-GPU guardrail (see [member auto_tune_for_low_vram_gpu]). When enabled, a discrete adapter's [code]texture_cache_max_entries[/code] (128 under 4 GiB, 256 on 4-8 GiB) and any project-raised [code]staging_buffer_size_mb[/code] (32 MiB under 2 GiB, 64 MiB under 8 GiB; 8 GiB and above are untouched) are capped by dedicated VRAM. Never raises values and never changes the queue; set [code]false[/code] to use your configured values exactly.</description>
+			<description>Enables or disables the low-VRAM discrete-GPU guardrail (see [member auto_tune_for_low_vram_gpu]). When enabled, a discrete adapter's [code]texture_cache_max_entries[/code] (128 under 4 GiB, 256 on 4-8 GiB) and any project-raised [code]staging_buffer_size_mb[/code] (32 MiB under 2 GiB, 64 MiB under 8 GiB; 8 GiB and above are untouched) are capped by dedicated VRAM. Never raises values and never changes the queue; set [code]false[/code] to use your configured values exactly. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_disable_gpu_decompression">
 			<return type="void" />
 			<param index="0" name="disable" type="bool" />
-			<description>Enables or disables GPU decompression for subsequent initialization and requests.</description>
+			<description>Enables or disables GPU decompression for subsequent initialization and requests. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_disable_gpu_decompression_metacommand">
 			<return type="void" />
 			<param index="0" name="disable" type="bool" />
-			<description>Keeps GPU decompression enabled but forces the reference implementation instead of the driver's optimized metacommand. Affects the next initialization, so it can be used to compare both GPU paths on the same machine.</description>
+			<description>Keeps GPU decompression enabled but forces the reference implementation instead of the driver's optimized metacommand. Affects the next initialization, so it can be used to compare both GPU paths on the same machine. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_force_disable_bypass_io">
 			<return type="void" />
 			<param index="0" name="disable" type="bool" />
-			<description>Sets the configuration override to force-disable Windows BypassIO while keeping unbuffered I/O active (unless rotational media enables [code]ForceFileBuffering[/code]). Must be set before the DirectStorage runtime is initialized.</description>
+			<description>Sets the configuration override to force-disable Windows BypassIO while keeping unbuffered I/O active (unless rotational media enables [code]ForceFileBuffering[/code]). Must be set before the DirectStorage runtime is initialized. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_force_software_fallback">
 			<return type="void" />
 			<param index="0" name="force" type="bool" />
-			<description>Sets whether [method initialize_ds] skips Win32Backend and uses SoftwareFallback (CPU GDeflate via libdeflate) even on a DirectStorage-capable Windows D3D12 host. Available in release builds. The [code]dsgd_extension/force_software_fallback[/code] project setting is re-read on every initialization and wins over this method when present, so set it as well when driving initialization from code.</description>
+			<description>Sets whether [method initialize_ds] skips Win32Backend and uses SoftwareFallback (CPU GDeflate via libdeflate) even on a DirectStorage-capable Windows D3D12 host. Available in release builds. Calling this method latches a runtime override that wins over the [code]dsgd_extension/force_software_fallback[/code] ProjectSettings value on the next initialization; use [method reset_runtime_overrides] to restore ProjectSettings precedence.</description>
 		</method>
 		<method name="set_prewarm_total">
 			<return type="void" />
@@ -322,12 +326,12 @@
 		<method name="set_queue_capacity">
 			<return type="void" />
 			<param index="0" name="capacity" type="int" />
-			<description>Sets the per-priority-queue operation budget. Values are clamped to [code]128[/code]..[code]8192[/code] and take effect on the next [method initialize_ds].</description>
+			<description>Sets the per-priority-queue operation budget. Values are clamped to [code]128[/code]..[code]8192[/code] and take effect on the next [method initialize_ds]. Calling this method latches a runtime override that wins over ProjectSettings on that initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_staging_buffer_size_mb">
 			<return type="void" />
 			<param index="0" name="size_mb" type="int" />
-			<description>Sets the staging buffer size in MiB. A value less than or equal to zero restores the default of [code]32[/code] MiB.</description>
+			<description>Sets the staging buffer size in MiB. A value less than or equal to zero restores the default of [code]32[/code] MiB. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="shutdown_ds">
 			<return type="void" />

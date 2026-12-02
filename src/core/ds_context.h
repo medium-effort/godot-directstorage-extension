@@ -87,6 +87,20 @@ private:
 	std::array<std::atomic<uint64_t>, LOADER_FALLBACK_COUNT> loader_fallbacks{};
 	std::atomic<bool> loader_thread_fallback_warned{ false };
 
+	// Runtime override latch. Each setter latches one bit so initialize_ds_locked()
+	// keeps the explicit value over ProjectSettings. reset_runtime_overrides()
+	// clears the mask without changing current values; a re-init is then needed.
+	enum RuntimeOverride : uint32_t {
+		OVERRIDE_STAGING_BUFFER_SIZE_MB = 1u << 0,
+		OVERRIDE_DISABLE_GPU_DECOMPRESSION = 1u << 1,
+		OVERRIDE_DISABLE_GPU_DECOMPRESSION_METACOMMAND = 1u << 2,
+		OVERRIDE_FORCE_DISABLE_BYPASS_IO = 1u << 3,
+		OVERRIDE_FORCE_SOFTWARE_FALLBACK = 1u << 4,
+		OVERRIDE_QUEUE_CAPACITY = 1u << 5,
+		OVERRIDE_AUTO_TUNE_INTEGRATED_GPU = 1u << 6,
+		OVERRIDE_AUTO_TUNE_LOW_VRAM_GPU = 1u << 7,
+	};
+
 	// Atomic: initialize_ds_locked() runs on whichever thread first needs the
 	// context (main, resource-loader worker, or the enqueue path), while the
 	// setters are callable from any thread. Plain scalars here were a data race;
@@ -116,6 +130,9 @@ private:
 	// ("dsgd_extension/queue_capacity" = 512); the setting wins at init,
 	// this is only the no-setting fallback.
 	std::atomic<uint16_t> queue_capacity{ 512 };
+	// Bits from RuntimeOverride, set by the explicit setters. Guarded by the
+	// atomic itself; no init_mutex needed for setters or the init reader.
+	std::atomic<uint32_t> runtime_override_mask{ 0 };
 
 	PlatformBackend *active_backend = nullptr;
 	// Backends whose shutdown() could not drain: their completion thread was detached
@@ -403,6 +420,10 @@ public:
 
 	void set_queue_capacity(uint16_t p_capacity);
 	uint16_t get_queue_capacity() const;
+
+	// Clears the explicit-setter latch so the next initialize_ds() reads
+	// ProjectSettings again. Does not change current values immediately.
+	void reset_runtime_overrides();
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only seam: installs (or clears, with an empty function) the hook that

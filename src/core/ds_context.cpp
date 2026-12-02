@@ -1126,35 +1126,38 @@ bool DSContext::initialize_ds_locked() {
 	bool initialization_window_opened = false;
 #endif
 
-	// Load settings from ProjectSettings or set defaults
+	// Load settings from ProjectSettings or set defaults. An explicit runtime
+	// setter latches its bit and wins over ProjectSettings on re-init; callers
+	// that only use ProjectSettings see exactly the previous behavior.
+	const uint32_t overrides = runtime_override_mask.load(std::memory_order_acquire);
 	ProjectSettings *ps = ProjectSettings::get_singleton();
 	if (ps) {
-		if (dsgd_settings::has_setting("staging_buffer_size_mb", "staging_buffer_size_mb")) {
+		if (!(overrides & OVERRIDE_STAGING_BUFFER_SIZE_MB) && dsgd_settings::has_setting("staging_buffer_size_mb", "staging_buffer_size_mb")) {
 			Variant v = dsgd_settings::get_setting("staging_buffer_size_mb", "staging_buffer_size_mb");
 			uint32_t configured_size = static_cast<uint32_t>(v);
 			staging_buffer_size_mb.store(clamp_staging_buffer_size_mb(configured_size > 0 ? configured_size : DEFAULT_STAGING_BUFFER_SIZE_MB));
 		}
-		if (dsgd_settings::has_setting("disable_gpu_decompression", "disable_gpu_decompression")) {
+		if (!(overrides & OVERRIDE_DISABLE_GPU_DECOMPRESSION) && dsgd_settings::has_setting("disable_gpu_decompression", "disable_gpu_decompression")) {
 			disable_gpu_decompression.store(static_cast<bool>(dsgd_settings::get_setting("disable_gpu_decompression", "disable_gpu_decompression")));
 		}
-		if (dsgd_settings::has_setting("disable_gpu_decompression_metacommand", "disable_gpu_decompression_metacommand")) {
+		if (!(overrides & OVERRIDE_DISABLE_GPU_DECOMPRESSION_METACOMMAND) && dsgd_settings::has_setting("disable_gpu_decompression_metacommand", "disable_gpu_decompression_metacommand")) {
 			disable_gpu_decompression_metacommand.store(static_cast<bool>(dsgd_settings::get_setting("disable_gpu_decompression_metacommand", "disable_gpu_decompression_metacommand")));
 		}
-		if (dsgd_settings::has_setting("force_disable_bypass_io", "force_disable_bypass_io")) {
+		if (!(overrides & OVERRIDE_FORCE_DISABLE_BYPASS_IO) && dsgd_settings::has_setting("force_disable_bypass_io", "force_disable_bypass_io")) {
 			force_disable_bypass_io.store(static_cast<bool>(dsgd_settings::get_setting("force_disable_bypass_io", "force_disable_bypass_io")));
 		}
-		if (dsgd_settings::has_setting("force_software_fallback", "force_software_fallback")) {
+		if (!(overrides & OVERRIDE_FORCE_SOFTWARE_FALLBACK) && dsgd_settings::has_setting("force_software_fallback", "force_software_fallback")) {
 			force_software_fallback.store(static_cast<bool>(dsgd_settings::get_setting("force_software_fallback", "force_software_fallback")));
 		}
-		if (dsgd_settings::has_setting("queue_capacity", "queue_capacity")) {
+		if (!(overrides & OVERRIDE_QUEUE_CAPACITY) && dsgd_settings::has_setting("queue_capacity", "queue_capacity")) {
 			Variant v = dsgd_settings::get_setting("queue_capacity", "queue_capacity");
 			uint32_t configured_cap = static_cast<uint32_t>(v);
 			queue_capacity.store(clamp_queue_capacity(configured_cap > 0 ? configured_cap : DEFAULT_QUEUE_CAPACITY));
 		}
-		if (dsgd_settings::has_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu")) {
+		if (!(overrides & OVERRIDE_AUTO_TUNE_INTEGRATED_GPU) && dsgd_settings::has_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu")) {
 			auto_tune_for_integrated_gpu.store(static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu")));
 		}
-		if (dsgd_settings::has_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")) {
+		if (!(overrides & OVERRIDE_AUTO_TUNE_LOW_VRAM_GPU) && dsgd_settings::has_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")) {
 			auto_tune_for_low_vram_gpu.store(static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")));
 		}
 	}
@@ -2173,6 +2176,7 @@ void DSContext::cancel_requests_with_tag(uint64_t p_tag) {
 
 void DSContext::set_staging_buffer_size_mb(uint32_t p_size_mb) {
 	staging_buffer_size_mb.store(clamp_staging_buffer_size_mb(p_size_mb > 0 ? p_size_mb : DEFAULT_STAGING_BUFFER_SIZE_MB));
+	runtime_override_mask.fetch_or(OVERRIDE_STAGING_BUFFER_SIZE_MB, std::memory_order_release);
 }
 
 uint32_t DSContext::get_staging_buffer_size_mb() const {
@@ -2181,6 +2185,7 @@ uint32_t DSContext::get_staging_buffer_size_mb() const {
 
 void DSContext::set_disable_gpu_decompression(bool p_disable) {
 	disable_gpu_decompression.store(p_disable);
+	runtime_override_mask.fetch_or(OVERRIDE_DISABLE_GPU_DECOMPRESSION, std::memory_order_release);
 }
 
 bool DSContext::get_disable_gpu_decompression() const {
@@ -2189,6 +2194,7 @@ bool DSContext::get_disable_gpu_decompression() const {
 
 void DSContext::set_disable_gpu_decompression_metacommand(bool p_disable) {
 	disable_gpu_decompression_metacommand.store(p_disable);
+	runtime_override_mask.fetch_or(OVERRIDE_DISABLE_GPU_DECOMPRESSION_METACOMMAND, std::memory_order_release);
 }
 
 bool DSContext::get_disable_gpu_decompression_metacommand() const {
@@ -2197,6 +2203,7 @@ bool DSContext::get_disable_gpu_decompression_metacommand() const {
 
 void DSContext::set_force_disable_bypass_io(bool p_disable) {
 	force_disable_bypass_io.store(p_disable);
+	runtime_override_mask.fetch_or(OVERRIDE_FORCE_DISABLE_BYPASS_IO, std::memory_order_release);
 }
 
 bool DSContext::get_force_disable_bypass_io() const {
@@ -2205,6 +2212,7 @@ bool DSContext::get_force_disable_bypass_io() const {
 
 void DSContext::set_force_software_fallback(bool p_force) {
 	force_software_fallback.store(p_force, std::memory_order_release);
+	runtime_override_mask.fetch_or(OVERRIDE_FORCE_SOFTWARE_FALLBACK, std::memory_order_release);
 }
 
 bool DSContext::get_force_software_fallback() const {
@@ -2213,6 +2221,7 @@ bool DSContext::get_force_software_fallback() const {
 
 void DSContext::set_auto_tune_for_integrated_gpu(bool p_enable) {
 	auto_tune_for_integrated_gpu.store(p_enable);
+	runtime_override_mask.fetch_or(OVERRIDE_AUTO_TUNE_INTEGRATED_GPU, std::memory_order_release);
 }
 
 bool DSContext::get_auto_tune_for_integrated_gpu() const {
@@ -2221,6 +2230,7 @@ bool DSContext::get_auto_tune_for_integrated_gpu() const {
 
 void DSContext::set_auto_tune_for_low_vram_gpu(bool p_enable) {
 	auto_tune_for_low_vram_gpu.store(p_enable);
+	runtime_override_mask.fetch_or(OVERRIDE_AUTO_TUNE_LOW_VRAM_GPU, std::memory_order_release);
 }
 
 bool DSContext::get_auto_tune_for_low_vram_gpu() const {
@@ -2229,10 +2239,17 @@ bool DSContext::get_auto_tune_for_low_vram_gpu() const {
 
 void DSContext::set_queue_capacity(uint16_t p_capacity) {
 	queue_capacity.store(clamp_queue_capacity(p_capacity > 0 ? p_capacity : DEFAULT_QUEUE_CAPACITY));
+	runtime_override_mask.fetch_or(OVERRIDE_QUEUE_CAPACITY, std::memory_order_release);
 }
 
 uint16_t DSContext::get_queue_capacity() const {
 	return queue_capacity.load();
+}
+
+void DSContext::reset_runtime_overrides() {
+	// Clears the source-of-truth latch only. Current values stay as they are;
+	// the next initialize_ds() re-reads ProjectSettings for these fields.
+	runtime_override_mask.store(0, std::memory_order_release);
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2364,6 +2381,8 @@ void DSContext::_bind_methods() {
 
 	ClassDB::bind_method(D_METHOD("set_queue_capacity", "capacity"), &DSContext::set_queue_capacity);
 	ClassDB::bind_method(D_METHOD("get_queue_capacity"), &DSContext::get_queue_capacity);
+
+	ClassDB::bind_method(D_METHOD("reset_runtime_overrides"), &DSContext::reset_runtime_overrides);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "staging_buffer_size_mb"), "set_staging_buffer_size_mb", "get_staging_buffer_size_mb");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "disable_gpu_decompression"), "set_disable_gpu_decompression", "get_disable_gpu_decompression");
