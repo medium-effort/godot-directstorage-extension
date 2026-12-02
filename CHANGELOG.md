@@ -11,8 +11,11 @@ line is recorded here when that line is released.
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-02
+
 ### Added
 
+- Add an Asset Store packaging target that produces a ZIP without bundled Microsoft redistributables or manifest dependency declarations.
 - Deploy both DirectStorage runtime DLLs into the export root when the shipped addon manifest declares no dependencies, so a Windows executable export keeps a working runtime without bundling Microsoft redistributables in the addon itself.
 - Stage the runtime pair in an architecture-specific directory and treat an install as present only when both DLLs are there.
 
@@ -32,5 +35,6 @@ line is recorded here when that line is released.
 
 - Initial release of the Godot 4 GDExtension binding for Microsoft DirectStorage, with GPU texture decompression, a software fallback, and export-time archive bundling.
 
-[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/medium-effort/godot-directstorage-extension/releases/tag/v1.0.0

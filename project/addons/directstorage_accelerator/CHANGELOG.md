@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-02
+
 ### Added
 
+- Add an Asset Store package variant that omits Microsoft's redistributable DLLs and the manifest dependency declarations. The DirectStorage runtime is installed separately in-editor under Microsoft's license.
 - Deploy both DirectStorage runtime DLLs beside the exported executable when the shipped manifest does not declare them. Windows executable exports keep a working DirectStorage runtime even when the addon cannot bundle Microsoft redistributables.
 
 ### Changed
@@ -28,5 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of the addon: DirectStorage-backed texture streaming, GPU texture decompression, software fallback, and export-time archive bundling.
 
-[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/medium-effort/godot-directstorage-extension/releases/tag/v1.0.0
