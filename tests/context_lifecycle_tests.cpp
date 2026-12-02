@@ -24,6 +24,7 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
@@ -698,18 +699,47 @@ GDEX_TEST_T(context_lifecycle, gpu_adapter_info_schema_and_uma_invariants, TAG_I
 GDEX_TEST_T(context_lifecycle, repeated_initialize_shutdown_has_no_lost_wakeup,
         TAG_INTEGRATION) {
     godot::Object *ds = require_singleton(ctx, "DSContext");
-    // Read the backend while a context is live: a cycle is cheap only on the
-    // software fallback (worker thread spawn + join, ~0.2 ms). On
-    // Win32DirectStorage every cycle rebuilds the whole hardware stack -
-    // factory, render-thread D3D12 device acquisition, queues, the 128 MiB
-    // staging buffer, then a drain-then-join shutdown - measured at 86-199 ms
-    // per cycle. Thousands of iterations only make sense for the cheap one.
+    // Read the backend while a context is live. In editor-hosted gdextest,
+    // each init/shutdown cycle spawns/joins worker threads and emits
+    // UtilityFunctions::print() lines (~100-230 ms/cycle on SoftwareFallback,
+    // 86-199 ms/cycle on Win32DirectStorage). Keep a deterministic, bounded
+    // cycle count so the test reliably catches lost-wakeup hangs without
+    // exceeding the 180s suite timeout, and suppress Win32Backend probe logs
+    // during the SoftwareFallback loop.
     ds->call(godot::StringName("initialize_ds"));
     const godot::String backend = static_cast<godot::String>(
         ds->call(godot::StringName("get_active_backend_name")));
     ds->call(godot::StringName("shutdown_ds"));
 
-    const int kCycles = backend == godot::String("SoftwareFallback") ? 1000 : 50;
+    const bool is_fallback = (backend == godot::String("SoftwareFallback"));
+    if (is_fallback) {
+        godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+        if (ps != nullptr) {
+            const godot::String key("dsgd_extension/force_software_fallback");
+            const bool had = ps->has_setting(key);
+            const godot::Variant prev = had ? ps->get_setting(key) : godot::Variant();
+            const bool prev_flag = had ? static_cast<bool>(prev) : false;
+            ctx.add_teardown([ps, ds, key, had, prev, prev_flag]() {
+                if (ps != nullptr) {
+                    if (had) {
+                        ps->set_setting(key, prev);
+                    } else {
+                        ps->clear(key);
+                    }
+                }
+                if (ds != nullptr) {
+                    ds->call(godot::StringName("set_force_software_fallback"), prev_flag);
+                    if (static_cast<bool>(ds->call(godot::StringName("is_initialized")))) {
+                        ds->call(godot::StringName("shutdown_ds"));
+                        ds->call(godot::StringName("initialize_ds"));
+                    }
+                }
+            });
+            ps->set_setting(key, true);
+        }
+    }
+
+    const int kCycles = is_fallback ? 100 : 50;
     for (int i = 0; i < kCycles; ++i) {
         GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
         ds->call(godot::StringName("shutdown_ds"));
