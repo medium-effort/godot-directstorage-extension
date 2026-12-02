@@ -23,6 +23,7 @@
 #include "gdextest/registry.h"
 #include "gdextest/strings.h"
 
+#include "compression/gdeflate_compressor.h"
 #include "core/ds_context.h"
 #include "core/ds_request.h"
 #include "integration/ds_preloader.h"
@@ -90,6 +91,45 @@ godot::Ref<godot::DSRequest> make_memory_request(const char *p_path, uint64_t p_
     req.instantiate();
     req->set_file_path(godot::String(p_path));
     req->set_size(static_cast<uint32_t>(kProbeBytes));
+    req->set_cancellation_tag(p_tag);
+    return req;
+}
+
+// Valid compressible payload: raw probe bytes are not a GDeflate stream, and a
+// malformed stream would fail the request before attribution can be observed.
+godot::PackedByteArray make_gdeflate_payload() {
+    godot::PackedByteArray plain;
+    plain.resize(kProbeBytes);
+    for (int64_t i = 0; i < kProbeBytes; ++i) {
+        plain[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    }
+    godot::Ref<godot::GDeflateCompressor> compressor;
+    compressor.instantiate();
+    return compressor->compress(plain, 1);
+}
+
+bool write_gdeflate_file(const char *p_path, const godot::PackedByteArray &p_bytes) {
+    godot::Ref<godot::FileAccess> out =
+        godot::FileAccess::open(godot::String(p_path), godot::FileAccess::WRITE);
+    if (out.is_null()) {
+        return false;
+    }
+    out->store_buffer(p_bytes);
+    if (out->get_error() != godot::OK) {
+        out->close();
+        return false;
+    }
+    out->close();
+    return true;
+}
+
+godot::Ref<godot::DSRequest> make_gdeflate_request(const char *p_path, int64_t p_compressed_size, uint64_t p_tag) {
+    godot::Ref<godot::DSRequest> req;
+    req.instantiate();
+    req->set_file_path(godot::String(p_path));
+    req->set_size(static_cast<uint32_t>(p_compressed_size));
+    req->set_uncompressed_size(static_cast<uint32_t>(kProbeBytes));
+    req->set_compression_format(godot::DSRequest::COMPRESSION_GDEFLATE);
     req->set_cancellation_tag(p_tag);
     return req;
 }
@@ -747,4 +787,62 @@ GDEX_TEST_T(stream_maintenance, stream_flush_background_pacing_caps_at_128, TAG_
     ds->flush_stream_async();
     const int staged_by_first_flush = before - ds->get_stream_pending_count();
     GDEX_EXPECT_EQ(static_cast<int64_t>(staged_by_first_flush), static_cast<int64_t>(128));
+}
+
+GDEX_TEST_T(stream_maintenance, submitted_gpu_attribution_survives_live_toggle, TAG_INTEGRATION | TAG_SLOW) {
+#ifdef _WIN32
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("The flush-submission seam is compiled out of release builds.");
+#else
+    godot::DSContext *ds = require_initialized_context(ctx);
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver).");
+    }
+
+    const godot::PackedByteArray compressed = make_gdeflate_payload();
+    GDEX_ASSERT_TRUE(compressed.size() > 0);
+    constexpr const char *kPath = "user://gdextest_stream_gpu_attribution.bin";
+    GDEX_ASSERT_TRUE(write_gdeflate_file(kPath, compressed));
+    ctx.add_teardown([kPath]() { remove_probe_file(kPath); });
+
+    // Capture before completion: finalize erases the execution report once the
+    // request turns terminal, so post-hoc reads cannot prove what was stored.
+    godot::Ref<godot::DSRequest> req = make_gdeflate_request(kPath, compressed.size(), 77032);
+    GDEX_ASSERT_TRUE(ds->enqueue_request(req, false));
+    const godot::Dictionary live = ds->get_request_execution_report(req);
+    GDEX_EXPECT_TRUE(static_cast<bool>(live.get("gpu_decompression_pending", false)));
+    GDEX_EXPECT_TRUE(static_cast<bool>(live.get("submitted_with_gpu_decompression", false)));
+    GDEX_EXPECT_FALSE(static_cast<bool>(live.get("was_gpu_decompression_used", false)));
+
+    // Preset change after submission but before completion.
+    ds->set_disable_gpu_decompression(true);
+
+    ds->_debug_skip_next_flush_submission_for_testing();
+    ds->flush_batch(); // stage only
+    ds->flush_batch(); // submit the staged batch
+    GDEX_ASSERT_TRUE(ds->wait_for_completion(500));
+    ds->collect_completed_results();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_EQ(ds->_debug_last_finalized_gpu_attribution_for_testing(), static_cast<int64_t>(1));
+
+    // Control leg: same payload and size after the toggle, now on the CPU path.
+    godot::Ref<godot::DSRequest> control = make_gdeflate_request(kPath, compressed.size(), 77033);
+    GDEX_ASSERT_TRUE(ds->enqueue_request(control, false));
+    godot::Time *time = godot::Time::get_singleton();
+    GDEX_ASSERT_TRUE(time != nullptr);
+    const uint64_t start_ms = time->get_ticks_msec();
+    ds->flush_batch();
+    GDEX_ASSERT_TRUE(ds->wait_for_completion(500));
+    ds->collect_completed_results();
+    const uint64_t elapsed_ms = time->get_ticks_msec() - start_ms;
+    GDEX_EXPECT_EQ(static_cast<int64_t>(control->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_TRUE(elapsed_ms < 500);
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32 backend is excluded from the test build on non-Windows.");
+#endif
 }

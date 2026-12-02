@@ -200,10 +200,22 @@ void DSContext::finalize_completed_reports_locked() {
 		int64_t request_id = it->first;
 		Dictionary report = request_execution_reports.get(request_id, Dictionary());
 		if (report.size() > 0) {
-			bool gpu_decompression_pending = report.get("gpu_decompression_pending", false);
+			const bool gpu_decompression_pending = report.get("gpu_decompression_pending", false);
+			// Attribution uses the state captured at submission, not the live
+			// toggle at completion: a request that really used GPU decompression
+			// stays attributed to it after an in-game preset change.
+			const bool submitted_with_gpu = report.has("submitted_with_gpu_decompression")
+					? static_cast<bool>(report["submitted_with_gpu_decompression"])
+					: gpu_decompression_pending;
 			report["gpu_decompression_pending"] = false;
-			report["was_gpu_decompression_used"] = gpu_decompression_pending && status == DSRequest::STATUS_COMPLETED &&
-				String(report.get("actual_backend", "None")) == "Win32DirectStorage" && is_gpu_decompression_enabled();
+			const bool used_gpu = submitted_with_gpu && status == DSRequest::STATUS_COMPLETED &&
+					String(report.get("actual_backend", "None")) == "Win32DirectStorage";
+			report["was_gpu_decompression_used"] = used_gpu;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			if (submitted_with_gpu) {
+				last_finalized_gpu_attribution.store(used_gpu ? 1 : 0, std::memory_order_release);
+			}
+#endif
 			request_execution_reports[request_id] = report;
 		}
 		count_stream_request_terminal(request);
@@ -794,6 +806,7 @@ Dictionary DSContext::get_request_execution_report(Ref<DSRequest> p_request) con
 	report["actual_destination_type"] = -1;
 	report["actual_backend"] = "None";
 	report["was_gpu_decompression_used"] = false;
+	report["submitted_with_gpu_decompression"] = false;
 	if (p_request.is_null()) {
 		return report;
 	}
@@ -1502,9 +1515,14 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 		Dictionary report;
 		report["actual_destination_type"] = static_cast<int>(p_request->get_destination_type());
 		report["actual_backend"] = active_backend->get_name();
-		report["was_gpu_decompression_used"] = false;
-		report["gpu_decompression_pending"] = p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE &&
+		const bool gpu_decompression_pending = p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE &&
 				active_backend->get_name() == "Win32DirectStorage";
+		// Keep the legacy pending key shape, but remember whether routing was
+		// actually enabled now, while the request is being submitted.
+		const bool submitted_with_gpu = gpu_decompression_pending && is_gpu_decompression_enabled();
+		report["was_gpu_decompression_used"] = false;
+		report["gpu_decompression_pending"] = gpu_decompression_pending;
+		report["submitted_with_gpu_decompression"] = submitted_with_gpu;
 		int64_t request_id = static_cast<int64_t>(p_request->get_instance_id());
 		remove_report_locked(request_id);
 		request_execution_reports[request_id] = report;
@@ -2265,6 +2283,10 @@ void DSContext::_debug_skip_next_flush_submission_for_testing() {
 	// Test-only seam, see the header. Atomic because a stream flush on another
 	// thread may be the one that consumes it.
 	skip_next_flush_submission.store(true, std::memory_order_release);
+}
+
+int64_t DSContext::_debug_last_finalized_gpu_attribution_for_testing() const {
+	return last_finalized_gpu_attribution.load(std::memory_order_acquire);
 }
 
 bool DSContext::_debug_config_fields_are_atomic_for_testing() const {

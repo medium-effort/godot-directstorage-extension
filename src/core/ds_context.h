@@ -155,6 +155,9 @@ private:
 	// Test-only seam consumed by flush_batch(): see
 	// _debug_skip_next_flush_submission_for_testing().
 	std::atomic<bool> skip_next_flush_submission{ false };
+	// Test-only observation of the value computed at report finalization, which
+	// is otherwise erased with the report. -1 means no GPU report finalized yet.
+	std::atomic<int64_t> last_finalized_gpu_attribution{ -1 };
 #endif
 	bool gpu_requests_pending = false;
 	uint64_t completion_fence = 0;
@@ -453,6 +456,9 @@ public:
 	// slot, which is what a failed GPU upload must not hand to an inline free.
 	// One-shot: consumed by the first flush. Never bound in _bind_methods().
 	void _debug_skip_next_flush_submission_for_testing();
+	// Test-only observation of the final GPU-decompression attribution for the
+	// most recent finalized report. Never bound in _bind_methods().
+	int64_t _debug_last_finalized_gpu_attribution_for_testing() const;
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;
