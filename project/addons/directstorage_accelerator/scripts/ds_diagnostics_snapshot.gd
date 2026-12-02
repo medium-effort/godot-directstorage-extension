@@ -18,6 +18,12 @@ const _MIB: float = 1048576.0
 const _SINGLETON_NAMES: Array[String] = ["DSContext", "DSProfiler", "DSTextureCache", "DSErrorHandler"]
 
 
+## Returns the structured view behind the editor diagnostics UI. The report key
+## holds the same plain text as build_report; status holds chip labels and health
+## flags for backend, GPU, I/O and cache; warnings lists actionable
+## misconfigurations; gauges holds cache byte and entry counts with their limits;
+## and sections holds the titled text sections. Pass a Node so the optional
+## /root/DSRuntime autoload's slice stats appear when available.
 static func build_data(node: Node = null) -> Dictionary:
 	var singletons := _get_singletons()
 	var ctx: Object = singletons.get("DSContext", null)
@@ -214,6 +220,12 @@ static func build_data(node: Node = null) -> Dictionary:
 	}
 
 
+## Returns the short HUD summary used by the runtime overlay: the active backend,
+## GPU and I/O path; cached bytes and entry counts with their limits; queue depth
+## and capacity, staging size and throughput; frame time with optional DSRuntime
+## slice counters; loader GPU, cache-hit and CPU-fallback counts; and the first
+## actionable warning when any exist. Pass a Node so its DSRuntime slice stats
+## appear when available. Use build_report for the full multi-section text.
 static func build_compact_report(node: Node = null) -> String:
 	var data := build_data(node)
 	var status: Dictionary = data.get("status", {})
@@ -304,6 +316,11 @@ static func _fmt_msec(usec: float) -> String:
 	return "%.2f ms" % (usec / 1000.0)
 
 
+## Returns a newline-separated snapshot of backend and runtime version, adapter
+## and drive status, texture cache byte residency and auto-tune, queue pacing,
+## loader outcome counters, and the last DirectStorage error. Pass a Node so the
+## optional /root/DSRuntime autoload's slice stats appear when available. Missing
+## singletons are rendered as unavailable instead of raising errors.
 static func build_report(node: Node = null) -> String:
 	var singletons := _get_singletons()
 	var ctx: Object = singletons.get("DSContext", null)

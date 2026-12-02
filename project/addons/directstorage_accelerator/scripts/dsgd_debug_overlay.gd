@@ -15,6 +15,10 @@ class_name DSGDDebugOverlay
 
 const _OVERLAY_SCENE := preload("uid://kwfu8iijqsry")
 
+## Starts the HUD in its compact layout, which shows the short
+## DSDiagnosticsSnapshot.build_compact_report summary. Set to false for the
+## expanded view with the full DSDiagnosticsSnapshot.build_report text. Changes
+## while the node is in the tree are forwarded to the overlay and refreshed.
 @export var compact_mode: bool = true:
 	set(value):
 		compact_mode = value
@@ -24,12 +28,18 @@ const _OVERLAY_SCENE := preload("uid://kwfu8iijqsry")
 				_inner.call("_apply_mode_layout")
 				_inner.call("_refresh")
 
+## Key that shows or hides the HUD at runtime. Defaults to F3. Set to KEY_NONE
+## to disable the shortcut. Changes while the node is in the tree are forwarded
+## to the overlay.
 @export var toggle_key: Key = KEY_F3:
 	set(value):
 		toggle_key = value
 		if is_instance_valid(_inner):
 			_inner.set("toggle_key", value)
 
+## Key that switches between the compact and expanded layouts while the HUD is
+## visible. Defaults to F4. Set to KEY_NONE to disable the shortcut. Changes
+## while the node is in the tree are forwarded to the overlay.
 @export var expand_key: Key = KEY_F4:
 	set(value):
 		expand_key = value
