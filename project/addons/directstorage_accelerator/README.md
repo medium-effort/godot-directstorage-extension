@@ -165,7 +165,7 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 
 - **`dsgd_extension/max_cpu_threads`** (`int`, default: `0`)
 
-  Maximum CPU threads used by DirectStorage work. `0` (default) means auto: logical processor count capped at 16, and never above Godot's `threading/worker_pool/max_threads` when set. An explicit value (`1`–`32`) caps DirectStorage's built-in CPU decompression pool, the fallback backend's workers, GDeflate tile decompression, and preloader CPU offload batches. Replaces `cpu_decompression_threads`; an old value in `project.godot` is migrated automatically. Changing it requires a restart, because the budget and the DirectStorage configuration are resolved once at initialization.
+  Maximum CPU threads used by DirectStorage work. `0` (default) means auto: logical processor count capped at 16, and never above Godot's `threading/worker_pool/max_threads` when set. An explicit value (`1`–`32`) caps DirectStorage's built-in CPU decompression pool, the fallback backend's workers, GDeflate tile decompression, and preloader CPU offload batches. Replaces `cpu_decompression_threads`; an old value in `project.godot` is migrated automatically. `DSContext.set_max_cpu_threads()` tunes this live for preload offloads, GDeflate work, and fallback dispatch; the Win32 DirectStorage pool and the fallback backend's worker-thread count still need `shutdown_ds()` + `initialize_ds()` because they are fixed at backend startup. `DSContext.reset_runtime_overrides()` restores the project setting.
 
 - **`dsgd_extension/debug_break_on_error`** (`bool`, default: `false`)
 

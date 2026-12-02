@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "ds_context.h"
+#include "ds_cpu_budget.h"
 #include "ds_error_handler.h"
 #include "ds_log.h"
 #include "ds_profiler.h"
@@ -2317,10 +2318,22 @@ uint16_t DSContext::get_queue_capacity() const {
 	return queue_capacity.load();
 }
 
+void DSContext::set_max_cpu_threads(int p_threads) {
+	(void)ds_set_max_cpu_threads(static_cast<int64_t>(p_threads));
+	runtime_override_mask.fetch_or(OVERRIDE_MAX_CPU_THREADS, std::memory_order_release);
+}
+
+int DSContext::get_max_cpu_threads() const {
+	return ds_get_max_cpu_threads();
+}
+
 void DSContext::reset_runtime_overrides() {
 	// Clears the source-of-truth latch only. Current values stay as they are;
 	// the next initialize_ds() re-reads ProjectSettings for these fields.
+	// max_cpu_threads is the exception: it has no initialize_ds() read, so
+	// clearing its latch recomputes the budget from ProjectSettings at once.
 	runtime_override_mask.store(0, std::memory_order_release);
+	ds_reset_max_cpu_threads_override();
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2469,6 +2482,9 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_queue_capacity", "capacity"), &DSContext::set_queue_capacity);
 	ClassDB::bind_method(D_METHOD("get_queue_capacity"), &DSContext::get_queue_capacity);
 
+	ClassDB::bind_method(D_METHOD("set_max_cpu_threads", "threads"), &DSContext::set_max_cpu_threads);
+	ClassDB::bind_method(D_METHOD("get_max_cpu_threads"), &DSContext::get_max_cpu_threads);
+
 	ClassDB::bind_method(D_METHOD("reset_runtime_overrides"), &DSContext::reset_runtime_overrides);
 
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "staging_buffer_size_mb"), "set_staging_buffer_size_mb", "get_staging_buffer_size_mb");
@@ -2479,6 +2495,7 @@ void DSContext::_bind_methods() {
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_tune_for_integrated_gpu"), "set_auto_tune_for_integrated_gpu", "get_auto_tune_for_integrated_gpu");
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "auto_tune_for_low_vram_gpu"), "set_auto_tune_for_low_vram_gpu", "get_auto_tune_for_low_vram_gpu");
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "queue_capacity"), "set_queue_capacity", "get_queue_capacity");
+	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_cpu_threads", PROPERTY_HINT_RANGE, "0,32,1"), "set_max_cpu_threads", "get_max_cpu_threads");
 
 	BIND_ENUM_CONSTANT(INIT_STATUS_UNINITIALIZED);
 	BIND_ENUM_CONSTANT(INIT_STATUS_DIRECTSTORAGE_D3D12);

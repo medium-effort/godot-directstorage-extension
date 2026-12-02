@@ -165,6 +165,18 @@ The native classes are documented in Godot's Editor Help (`doc_classes/`) and su
 
 `DSContext`, `DSErrorHandler`, `DSProfiler`, and `DSTextureCache` are registered as Engine singletons (`Engine.get_singleton("DSContext")`, etc.).
 
+### Per-Device CPU Budget (`DSContext.set_max_cpu_threads`)
+
+Use `DSContext.get_gpu_adapter_info()` to learn the device family, then `DSContext.set_max_cpu_threads()` as a live "Streaming CPU" preset. `0` restores auto (logical processors capped at 16 and by the engine worker pool); `1`-`32` is clamped and bounded by that pool.
+
+```gdscript
+var ctx: Object = Engine.get_singleton("DSContext")
+var adapter: Dictionary = ctx.get_gpu_adapter_info()
+ctx.set_max_cpu_threads(2 if bool(adapter.get("is_uma", false)) else 0)
+```
+
+The budget applies immediately to preloader CPU offloads, GDeflate compression/decompression, and fallback-backend dispatch throttling. The Win32 DirectStorage CPU decompression pool and the fallback backend's worker-thread count are fixed when those backends initialize, so changing those needs `shutdown_ds()` + `initialize_ds()`. `DSContext.reset_runtime_overrides()` clears the setter's override and recomputes from `dsgd_extension/max_cpu_threads` immediately.
+
 ### Low-Level D3D12 GPU Destination State Contract
 
 This note applies to developers calling the low-level `DSRequest` / `DSContext` GPU destination APIs directly (`DESTINATION_GPU_TEXTURE`, `DESTINATION_GPU_BUFFER`). Standard `ResourceLoader` and `DSPreloader` users do not need to manage D3D12 resource states.

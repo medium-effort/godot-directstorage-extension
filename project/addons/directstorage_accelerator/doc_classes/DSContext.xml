@@ -323,6 +323,15 @@
 				Sets or overrides the total expected item count for async prewarm batch [param tag]. Used by the streaming manager when expanding discovery dependencies dynamically.
 			</description>
 		</method>
+		<method name="get_max_cpu_threads">
+			<return type="int" />
+			<description>Returns the effective process-wide CPU thread budget. Zero means auto (logical processors capped at 16 and by Godot's worker-pool capacity); an explicit value is bounded by the same pool capacity. Reading this method is safe from any thread.</description>
+		</method>
+		<method name="set_max_cpu_threads">
+			<return type="void" />
+			<param index="0" name="threads" type="int" />
+			<description>Sets the process-wide CPU thread budget. Pass [code]0[/code] (or a negative value) to restore auto, or [code]1[/code]..[code]32[/code]; values above 32 are clamped and the worker-pool capacity is always an upper bound. Takes effect immediately for preloader CPU offloads, GDeflate compression/decompression, and fallback-backend dispatch throttling. The Win32 DirectStorage CPU decompression pool and the fallback backend's worker-thread count still need [method shutdown_ds] followed by [method initialize_ds], because they are fixed when those backends start. Calling this method latches a runtime override visible to the next initialization; [method reset_runtime_overrides] clears it and recomputes the budget from ProjectSettings immediately.</description>
+		</method>
 		<method name="set_queue_capacity">
 			<return type="void" />
 			<param index="0" name="capacity" type="int" />
@@ -374,6 +383,9 @@
 		</member>
 		<member name="force_software_fallback" type="bool" setter="set_force_software_fallback" getter="get_force_software_fallback" default="false">
 			If [code]true[/code], skips Win32Backend and uses SoftwareFallback (CPU GDeflate via libdeflate, [code]ImageTexture[/code] upload) even when DirectStorage and a D3D12 RenderingDevice are available. Useful for troubleshooting buggy Windows storage drivers, reproducing fallback behavior in exported builds, and benchmarking both CPU GDeflate paths under the same rendering driver. Discards all DirectStorage acceleration, so it is an Advanced project setting. Applied on the next [method initialize_ds]; the [code]dsgd_extension/force_software_fallback[/code] project setting is authoritative over the setter.
+		</member>
+		<member name="max_cpu_threads" type="int" setter="set_max_cpu_threads" getter="get_max_cpu_threads" default="0">
+			Live process-wide CPU budget shared by prewarm offloads, GDeflate tile work, and fallback decompression. Mirrors [code]dsgd_extension/max_cpu_threads[/code], but an explicit setter overrides that project setting until [method reset_runtime_overrides] is called. See [method set_max_cpu_threads] for the live versus re-init scope.
 		</member>
 		<member name="queue_capacity" type="int" setter="set_queue_capacity" getter="get_queue_capacity" default="512">
 			The operation budget of each DirectStorage priority queue. Every request, plus the one signal and one set-event a submitted batch appends, occupies a queue slot until it completes, so one batch may stage at most this value minus two requests. Size it to about twice the requests expected in flight: enqueueing into a full queue blocks the calling thread, while a request refused for budget is transient and retried on the next flush. Values are clamped to [code]128[/code]..[code]8192[/code]. The default is [code]512[/code].

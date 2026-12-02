@@ -443,7 +443,11 @@ bool FallbackBackend::process_request(Ref<DSRequest> p_request, WorkerScratch *p
 		if (p_scratch == nullptr && raw_bytes.size() >= static_cast<int64_t>(sizeof(GDeflate::TileStream))) {
 			const GDeflate::TileStream *header = reinterpret_cast<const GDeflate::TileStream *>(raw_bytes.ptr());
 			if (header && header->numTiles > 2) {
-				effective_workers = std::min(num_workers, static_cast<uint32_t>(header->numTiles / 2u));
+				// num_workers is the pool size captured at initialize(); the live
+				// budget can only throttle below it, never grow it without re-init.
+				const uint32_t live_budget = static_cast<uint32_t>(std::max(1, ds_get_max_cpu_threads()));
+				effective_workers = std::min({num_workers, live_budget,
+						static_cast<uint32_t>(header->numTiles / 2u)});
 				parallel_fn = &ds_gdeflate_parallel_for;
 			}
 		}

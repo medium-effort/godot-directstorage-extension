@@ -52,18 +52,21 @@ void GDeflateDecompressor::_bind_methods() {
 }
 
 GDeflateDecompressor::GDeflateDecompressor() {
-	worker_count = ds_get_max_cpu_threads();
+	// worker_count starts at 0 and follows the live budget; no snapshot.
 }
 
 GDeflateDecompressor::~GDeflateDecompressor() {
 }
 
 void GDeflateDecompressor::set_worker_count(int p_count) {
-	worker_count = std::clamp(p_count, 1, ds_get_max_cpu_threads());
+	// 0 restores follow-global; positive values cap at GDeflate's 31 tile
+	// workers plus the caller (32), and are further bounded by the live budget.
+	worker_count = std::clamp(p_count, 0, 32);
 }
 
 int GDeflateDecompressor::get_worker_count() const {
-	return worker_count;
+	const int global = ds_get_max_cpu_threads();
+	return worker_count == 0 ? global : std::min(worker_count, global);
 }
 
 bool GDeflateDecompressor::validate_stream(const PackedByteArray &p_compressed, int p_original_size) {
@@ -141,7 +144,7 @@ PackedByteArray GDeflateDecompressor::decompress(const PackedByteArray &p_compre
 	const GDeflate::TileStream *header = reinterpret_cast<const GDeflate::TileStream *>(p_compressed.ptr());
 	uint32_t effective_workers = 1;
 	if (header && header->numTiles > 2) {
-		effective_workers = std::min<uint32_t>(static_cast<uint32_t>(worker_count), header->numTiles / 2u);
+		effective_workers = std::min<uint32_t>(static_cast<uint32_t>(get_worker_count()), header->numTiles / 2u);
 	}
 
 	bool ok = GDeflate::Decompress(

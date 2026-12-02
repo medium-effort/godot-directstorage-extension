@@ -20,7 +20,9 @@ class GDeflateDecompressor : public RefCounted {
 	GDCLASS(GDeflateDecompressor, RefCounted);
 
 private:
-	int worker_count = 4;
+	// 0 = follow the live process-wide ds_get_max_cpu_threads() budget.
+	// A positive value is a per-instance cap, still bounded by that budget.
+	int worker_count = 0;
 
 protected:
 	static void _bind_methods();

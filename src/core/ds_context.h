@@ -90,6 +90,8 @@ private:
 	// Runtime override latch. Each setter latches one bit so initialize_ds_locked()
 	// keeps the explicit value over ProjectSettings. reset_runtime_overrides()
 	// clears the mask without changing current values; a re-init is then needed.
+	// OVERRIDE_MAX_CPU_THREADS is the exception: the shared CPU budget has no
+	// initialize_ds() read, so resetting that latch recomputes it immediately.
 	enum RuntimeOverride : uint32_t {
 		OVERRIDE_STAGING_BUFFER_SIZE_MB = 1u << 0,
 		OVERRIDE_DISABLE_GPU_DECOMPRESSION = 1u << 1,
@@ -99,6 +101,7 @@ private:
 		OVERRIDE_QUEUE_CAPACITY = 1u << 5,
 		OVERRIDE_AUTO_TUNE_INTEGRATED_GPU = 1u << 6,
 		OVERRIDE_AUTO_TUNE_LOW_VRAM_GPU = 1u << 7,
+		OVERRIDE_MAX_CPU_THREADS = 1u << 8,
 	};
 
 	// Atomic: initialize_ds_locked() runs on whichever thread first needs the
@@ -427,8 +430,15 @@ public:
 	void set_queue_capacity(uint16_t p_capacity);
 	uint16_t get_queue_capacity() const;
 
+	// Live process-wide CPU budget. 0 restores auto; 1..32 is clamped by the
+	// worker-pool capacity. Immediate for prewarm/GDeflate/fallback dispatch,
+	// next initialize_ds() for the Win32 SDK and FallbackBackend thread count.
+	void set_max_cpu_threads(int p_threads);
+	int get_max_cpu_threads() const;
+
 	// Clears the explicit-setter latch so the next initialize_ds() reads
-	// ProjectSettings again. Does not change current values immediately.
+	// ProjectSettings again. Does not change current values immediately,
+	// except that max_cpu_threads is recomputed at once (see the header note).
 	void reset_runtime_overrides();
 
 	// C++-only: called by Win32Backend when a fresh DirectStorage instance is
