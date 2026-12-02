@@ -121,8 +121,8 @@
 		<constant name="FALLBACK_FRAME_BUDGET_USEC" value="8000">
 			Default per-frame processing budget in microseconds used during main-thread fallback loading.
 		</constant>
-		<constant name="BACKGROUND_GPU_CHUNK_BYTES" value="4194304">
-			Recommended GPU prewarm chunk byte cap (4 MiB) for background streaming during active gameplay.
+		<constant name="BACKGROUND_GPU_CHUNK_BYTES" value="2097152">
+			Recommended GPU prewarm chunk byte cap (2 MiB) for background streaming during active gameplay. DSRuntime background pacing supplies the same default through gpu_bg_default_chunk_bytes, so callers no longer need to pass this constant explicitly.
 		</constant>
 		<constant name="STREAM_PUMP_AUTOLOAD" value="&quot;DSRuntime&quot;">
 			Name of the autoload node whose stream pump submits and harvests queued prewarm requests.

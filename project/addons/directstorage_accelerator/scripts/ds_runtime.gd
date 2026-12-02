@@ -159,6 +159,11 @@ const GPU_LOADING_PUMP_BUDGET_USEC: int = 5000
 const CPU_BG_WINDOW_MAX_ITEMS: int = 32
 const CPU_BG_WINDOW_MAX_BYTES: int = 32 * 1024 * 1024
 const CPU_BG_PUMP_MAX_BYTES_PER_CALL: int = 16 * 1024 * 1024
+## Background GPU window/budget defaults. These were previously literals in
+## `_process`; keep them as the immutable PROFILE_BALANCED reference values.
+const GPU_BG_MAX_WINDOW_CHUNKS_DEFAULT: int = 4
+const GPU_BG_PUMP_BUDGET_USEC_DEFAULT: int = 2000
+const GPU_BG_DEFAULT_CHUNK_BYTES_DEFAULT: int = 2 * 1024 * 1024
 ## Adaptive slice backpressure
 ## EMA of main-thread frame time; slice budgets passed by value to the
 ## worker via bind() so no cross-thread mutable read occurs.
@@ -193,6 +198,37 @@ const GPU_PUMP_FRAME_STRIDE_MILD: int = 3
 const GPU_FRAME_BUDGET_MILD_MS: float = 16.6
 const GPU_FRAME_BUDGET_HEAVY_MS: float = 33.3
 var _gpu_pump_frames_since: int = 0
+
+## Live-tunable streaming preset. PROFILE_BALANCED reproduces the constants
+## above exactly; PROFILE_CUSTOM means set_pacing_config() applied overrides.
+enum StreamingProfile {
+	PROFILE_SMOOTH,
+	PROFILE_BALANCED,
+	PROFILE_FAST,
+	PROFILE_CUSTOM,
+}
+
+var _streaming_profile: int = StreamingProfile.PROFILE_BALANCED
+## Loading-screen GPU chunk ceiling per frame (1..32).
+var gpu_loading_max_chunks_per_frame: int = GPU_LOADING_PUMP_MAX_CHUNKS_PER_FRAME
+## Loading-screen GPU pump time budget in microseconds (500..20000).
+var gpu_loading_budget_usec: int = GPU_LOADING_PUMP_BUDGET_USEC
+## Background GPU window chunk cap (1..16).
+var gpu_bg_max_window_chunks: int = GPU_BG_MAX_WINDOW_CHUNKS_DEFAULT
+## Background GPU pump time budget in microseconds (250..10000).
+var gpu_bg_budget_usec: int = GPU_BG_PUMP_BUDGET_USEC_DEFAULT
+## Default GPU chunk byte cap when background pacing is active (256 KiB..16 MiB).
+var gpu_bg_default_chunk_bytes: int = GPU_BG_DEFAULT_CHUNK_BYTES_DEFAULT
+## Frame stride between GPU pumps in the mild slice (1..16).
+var gpu_pump_stride_mild: int = GPU_PUMP_FRAME_STRIDE_MILD
+## Frame stride between GPU pumps in the heavy slice (1..32).
+var gpu_pump_stride_heavy: int = GPU_PUMP_FRAME_STRIDE_HEAVY
+## Background CPU pump item window ceiling (1..128).
+var cpu_bg_max_items: int = CPU_BG_WINDOW_MAX_ITEMS
+## Background CPU pump byte window ceiling (1 MiB..128 MiB).
+var cpu_bg_max_bytes: int = CPU_BG_WINDOW_MAX_BYTES
+## Maximum bytes in one background CPU pump dispatch (1 MiB..64 MiB).
+var cpu_bg_max_bytes_per_call: int = CPU_BG_PUMP_MAX_BYTES_PER_CALL
 
 
 ## Starts tracking progress for a prewarm tag returned by `prewarm_async()`.
@@ -234,11 +270,14 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 		var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 		var cache: Object = Engine.get_singleton("DSTextureCache") if ClassDB.class_exists("DSTextureCache") else null
 		if cache != null:
+			var resolved_chunk_bytes: int = max_chunk_bytes
+			if resolved_chunk_bytes <= 0 and _background_pacing:
+				resolved_chunk_bytes = gpu_bg_default_chunk_bytes
 			prep_task_id = WorkerThreadPool.add_task(func() -> void:
 				var tag: int = 0
 				if use_gpu and cache.has_method("prewarm_gpu_async"):
-					if max_chunk_bytes > 0:
-						tag = int(cache.call("prewarm_gpu_async", deps, chunk_size, prefer_gpu, max_chunk_bytes))
+					if resolved_chunk_bytes > 0:
+						tag = int(cache.call("prewarm_gpu_async", deps, chunk_size, prefer_gpu, resolved_chunk_bytes))
 					else:
 						tag = int(cache.call("prewarm_gpu_async", deps, chunk_size, prefer_gpu))
 				elif use_paced_cpu and cache.has_method("prewarm_cpu_paced_async"):
@@ -347,6 +386,124 @@ func is_background_pacing() -> bool:
 	return _background_pacing
 
 
+## Valid ranges for every live-tunable pacing key. Dictionary order is also
+## the canonical order used by get_pacing_config().
+const _PACING_BOUNDS: Dictionary = {
+	"gpu_loading_max_chunks_per_frame": [1, 32],
+	"gpu_loading_budget_usec": [500, 20000],
+	"gpu_bg_max_window_chunks": [1, 16],
+	"gpu_bg_budget_usec": [250, 10000],
+	"gpu_bg_default_chunk_bytes": [262144, 16777216],
+	"gpu_pump_stride_mild": [1, 16],
+	"gpu_pump_stride_heavy": [1, 32],
+	"cpu_bg_max_items": [1, 128],
+	"cpu_bg_max_bytes": [1048576, 134217728],
+	"cpu_bg_max_bytes_per_call": [1048576, 67108864],
+}
+
+## Explicit preset values. PROFILE_CUSTOM is intentionally absent: it is a
+## state marker, not a preset. Loading-screen throttles and the per-call CPU
+## dispatch cap stay at BALANCED values in every preset.
+const _STREAMING_PROFILE_PRESETS: Dictionary = {
+	StreamingProfile.PROFILE_SMOOTH: {
+		"gpu_loading_max_chunks_per_frame": 8,
+		"gpu_loading_budget_usec": 5000,
+		"gpu_bg_max_window_chunks": 1,
+		"gpu_bg_budget_usec": 1000,
+		"gpu_bg_default_chunk_bytes": 1 * 1024 * 1024,
+		"gpu_pump_stride_mild": 4,
+		"gpu_pump_stride_heavy": 10,
+		"cpu_bg_max_items": 16,
+		"cpu_bg_max_bytes": 16 * 1024 * 1024,
+		"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+	},
+	StreamingProfile.PROFILE_BALANCED: {
+		"gpu_loading_max_chunks_per_frame": 8,
+		"gpu_loading_budget_usec": 5000,
+		"gpu_bg_max_window_chunks": 4,
+		"gpu_bg_budget_usec": 2000,
+		"gpu_bg_default_chunk_bytes": 2 * 1024 * 1024,
+		"gpu_pump_stride_mild": 3,
+		"gpu_pump_stride_heavy": 8,
+		"cpu_bg_max_items": 32,
+		"cpu_bg_max_bytes": 32 * 1024 * 1024,
+		"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+	},
+	StreamingProfile.PROFILE_FAST: {
+		"gpu_loading_max_chunks_per_frame": 8,
+		"gpu_loading_budget_usec": 5000,
+		"gpu_bg_max_window_chunks": 8,
+		"gpu_bg_budget_usec": 4000,
+		"gpu_bg_default_chunk_bytes": 4 * 1024 * 1024,
+		"gpu_pump_stride_mild": 2,
+		"gpu_pump_stride_heavy": 4,
+		"cpu_bg_max_items": 64,
+		"cpu_bg_max_bytes": 64 * 1024 * 1024,
+		"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+	},
+}
+
+
+## Applies a named streaming preset. PROFILE_CUSTOM and unknown values are
+## no-ops so callers cannot accidentally erase their own overrides.
+func apply_streaming_profile(profile: int) -> void:
+	if profile == StreamingProfile.PROFILE_CUSTOM or not _STREAMING_PROFILE_PRESETS.has(profile):
+		return
+	_streaming_profile = profile
+	var preset: Dictionary = _STREAMING_PROFILE_PRESETS[profile]
+	_apply_pacing_values(preset)
+
+
+## Returns the active StreamingProfile value.
+func get_streaming_profile() -> int:
+	return _streaming_profile
+
+
+## Applies partial, clamped overrides and switches to PROFILE_CUSTOM when at
+## least one recognized key was supplied. Unknown keys are ignored.
+func set_pacing_config(config: Dictionary) -> void:
+	var applied := false
+	for key in _PACING_BOUNDS:
+		if config.has(key):
+			set(key, _clamp_pacing_value(key, config[key]))
+			applied = true
+	var unknown: Array[String] = []
+	for key in config:
+		if not _PACING_BOUNDS.has(key):
+			unknown.append(str(key))
+	if not unknown.is_empty():
+		push_warning(LOG_PREFIX + "DSRuntime: ignored unknown pacing key(s): " + ", ".join(PackedStringArray(unknown)))
+	if applied:
+		_streaming_profile = StreamingProfile.PROFILE_CUSTOM
+		_clamp_active_windows()
+
+
+## Returns a fresh dictionary with the ten effective pacing values.
+func get_pacing_config() -> Dictionary:
+	var out: Dictionary = {}
+	for key in _PACING_BOUNDS:
+		out[key] = get(key)
+	return out
+
+
+func _clamp_pacing_value(key: String, value: Variant) -> int:
+	var bounds: Array = _PACING_BOUNDS[key]
+	return clampi(int(value), int(bounds[0]), int(bounds[1]))
+
+
+func _apply_pacing_values(values: Dictionary) -> void:
+	for key in _PACING_BOUNDS:
+		if values.has(key):
+			set(key, _clamp_pacing_value(key, values[key]))
+	_clamp_active_windows()
+
+
+func _clamp_active_windows() -> void:
+	_cpu_window_items = mini(_cpu_window_items, cpu_bg_max_items)
+	_cpu_window_bytes = mini(_cpu_window_bytes, cpu_bg_max_bytes)
+	_gpu_window_chunks = mini(_gpu_window_chunks, gpu_bg_max_window_chunks)
+
+
 ## Clears per-batch slice counters (called at benchmark start).
 ## Baseline + EMA intentionally survive so Play inherits menu calibration.
 func reset_slice_stats() -> void:
@@ -399,9 +556,9 @@ func _should_pump_gpu_now(slice_label: String, frame_ms: float = 0.0, mild_budge
 	var effective := _effective_gpu_slice_label(slice_label, frame_ms, mild_budget_ms, heavy_budget_ms)
 	var stride: int = 1
 	if effective == "heavy":
-		stride = GPU_PUMP_FRAME_STRIDE_HEAVY
+		stride = gpu_pump_stride_heavy
 	elif effective == "mild":
-		stride = GPU_PUMP_FRAME_STRIDE_MILD
+		stride = gpu_pump_stride_mild
 	_gpu_pump_frames_since += 1
 	if _gpu_pump_frames_since < stride:
 		return false
@@ -422,8 +579,8 @@ func _step_cpu_aimd(p_slice_label: String, p_frame_ms: float, p_mild_at: float, 
 		_cpu_window_items = maxi(2, int(float(_cpu_window_items) * 0.75))
 		_cpu_window_bytes = maxi(2 * 1024 * 1024, int(float(_cpu_window_bytes) * 0.75))
 	elif p_slice_label == "warm" and p_frame_ms <= p_mild_at and _smooth_streak >= 2 and p_did_pump:
-		_cpu_window_items = mini(CPU_BG_WINDOW_MAX_ITEMS, _cpu_window_items + maxi(1, p_cores / 4))
-		_cpu_window_bytes = mini(CPU_BG_WINDOW_MAX_BYTES, _cpu_window_bytes + 2 * 1024 * 1024)
+		_cpu_window_items = mini(cpu_bg_max_items, _cpu_window_items + maxi(1, p_cores / 4))
+		_cpu_window_bytes = mini(cpu_bg_max_bytes, _cpu_window_bytes + 2 * 1024 * 1024)
 
 
 func _record_slice_stat(label: String) -> void:
@@ -929,7 +1086,7 @@ func _process(delta: float) -> void:
 							if _is_frame_capped() and frame_ms > gpu_mild_budget_ms:
 								_gpu_pump_cooldown_frames = maxi(_gpu_pump_cooldown_frames, 1)
 						elif not gpu_in_flight and _smooth_streak >= 2 and frame_ms <= gpu_mild_budget_ms:
-							_gpu_window_chunks = mini(4, _gpu_window_chunks + 1)
+							_gpu_window_chunks = mini(gpu_bg_max_window_chunks, _gpu_window_chunks + 1)
 					if _gpu_pump_cooldown_frames > 0:
 						_gpu_pump_cooldown_frames -= 1
 					elif not gpu_in_flight:
@@ -937,15 +1094,15 @@ func _process(delta: float) -> void:
 							var bg_pump_start_usec: int = Time.get_ticks_usec()
 							for _p in _gpu_window_chunks:
 								cache.pump_gpu_prewarm()
-								if Time.get_ticks_usec() - bg_pump_start_usec >= 2000:
+								if Time.get_ticks_usec() - bg_pump_start_usec >= gpu_bg_budget_usec:
 									break
 						elif _should_pump_gpu_now(slice_label, frame_ms, gpu_mild_budget_ms, gpu_heavy_budget_ms):
 							cache.pump_gpu_prewarm()
 				else:
 					var pump_start_usec: int = Time.get_ticks_usec()
-					for _p in GPU_LOADING_PUMP_MAX_CHUNKS_PER_FRAME:
+					for _p in gpu_loading_max_chunks_per_frame:
 						cache.pump_gpu_prewarm()
-						if Time.get_ticks_usec() - pump_start_usec >= GPU_LOADING_PUMP_BUDGET_USEC:
+						if Time.get_ticks_usec() - pump_start_usec >= gpu_loading_budget_usec:
 							break
 			# Adaptive AIMD CPU/RAM prewarm pump: scales up on warm frames /
 			# high-core CPUs and backs off only when frame_ms or slice EMA
@@ -977,7 +1134,7 @@ func _process(delta: float) -> void:
 							avail_items = _cpu_window_items - in_flight_items
 							avail_bytes = _cpu_window_bytes - in_flight_bytes
 							if avail_items > 0 and avail_bytes > 0 and _cpu_pump_task_id == -1:
-								var pump_bytes: int = mini(avail_bytes, CPU_BG_PUMP_MAX_BYTES_PER_CALL)
+								var pump_bytes: int = mini(avail_bytes, cpu_bg_max_bytes_per_call)
 								_cpu_pump_task_id = WorkerThreadPool.add_task(_background_cpu_pump.bind(avail_items, pump_bytes), false, "DS_CpuPrewarmPump")
 					else:
 						if _cpu_pump_task_id == -1:

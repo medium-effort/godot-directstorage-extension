@@ -97,6 +97,25 @@ static func _has_stream_pump() -> bool:
 	return _get_stream_pump() != null
 
 
+## Resolves the GPU chunk byte cap for a prewarm request. An explicit positive
+## caller value always wins. Only active-gameplay background pacing inherits
+## DSRuntime.gpu_bg_default_chunk_bytes; loading-screen mode keeps 0 (the
+## native 16 MiB cap) so current callers see no behavior change.
+static func _effective_gpu_chunk_bytes(p_max_chunk_bytes: int) -> int:
+	if p_max_chunk_bytes > 0:
+		return p_max_chunk_bytes
+	var pump: Node = _get_stream_pump()
+	if pump == null or not pump.has_method("is_background_pacing"):
+		return 0
+	if not bool(pump.call("is_background_pacing")):
+		return 0
+	if not pump.has_method("get_pacing_config"):
+		return 0
+	var cfg: Dictionary = pump.call("get_pacing_config")
+	var bytes: int = int(cfg.get("gpu_bg_default_chunk_bytes", BACKGROUND_GPU_CHUNK_BYTES))
+	return bytes if bytes > 0 else 0
+
+
 ## One loud, once-per-process diagnostic for the state that used to look like a
 ## silent hang: the native pipeline reports itself available, but no autoload
 ## submits or harvests the stream queue. Callers see
@@ -358,8 +377,11 @@ static func is_gpu_prewarm_available() -> bool:
 ## authoring size.
 ##
 ## Textures are allocated in render-thread chunks of [param chunk_size] and up to
-## [param max_chunk_bytes] (when > 0; default 0 uses the native 16 MiB cap, pass
-## [constant BACKGROUND_GPU_CHUNK_BYTES] for background gameplay streaming).
+## [param max_chunk_bytes]. An explicit value always wins. When the caller passes
+## 0, loading-screen mode uses the native 16 MiB cap while active-gameplay
+## background pacing uses [code]DSRuntime.gpu_bg_default_chunk_bytes[/code]
+## (2 MiB in the BALANCED preset); passing [constant BACKGROUND_GPU_CHUNK_BYTES]
+## explicitly is still supported.
 ## Returns 0 when native singletons or the stream driver are unavailable.
 static func prewarm_gpu_async(paths: PackedStringArray, chunk_size: int = 16, prefer_gpu: bool = true, max_chunk_bytes: int = 0) -> int:
 	if not ClassDB.class_exists("DSTextureCache"):
@@ -374,8 +396,9 @@ static func prewarm_gpu_async(paths: PackedStringArray, chunk_size: int = 16, pr
 		return 0
 	var tag: int = 0
 	if cache.has_method("prewarm_gpu_async"):
-		if max_chunk_bytes > 0:
-			tag = int(cache.call("prewarm_gpu_async", paths, chunk_size, prefer_gpu, max_chunk_bytes))
+		var effective_chunk_bytes: int = _effective_gpu_chunk_bytes(max_chunk_bytes)
+		if effective_chunk_bytes > 0:
+			tag = int(cache.call("prewarm_gpu_async", paths, chunk_size, prefer_gpu, effective_chunk_bytes))
 		else:
 			tag = int(cache.call("prewarm_gpu_async", paths, chunk_size, prefer_gpu))
 	elif cache.has_method("prewarm_async"):

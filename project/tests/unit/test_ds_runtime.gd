@@ -8,17 +8,38 @@ const TEX_W := 64
 const TEX_H := 64
 const MAX_FRAMES := 900
 const UNKNOWN_TAG_OFFSET := 1000000
+# Mirrors DSRuntime.StreamingProfile; kept as ints so a statically typed Node
+# reference does not need dynamic enum lookup.
+const PROFILE_SMOOTH: int = 0
+const PROFILE_BALANCED: int = 1
+const PROFILE_FAST: int = 2
+const PROFILE_CUSTOM: int = 3
 
 var _finished: Array[int] = []
 var _runtime: Node = null
+var _saved_profile: int = -1
+var _saved_config: Dictionary = {}
 
 
 func before_each() -> void:
 	_finished.clear()
 	Helpers.ensure_clean_dir(PROBE_DIR)
+	_saved_profile = -1
+	_saved_config = {}
+	var rt: Node = _runtime_node()
+	if rt != null and rt.has_method("get_streaming_profile") and rt.has_method("get_pacing_config"):
+		_saved_profile = int(rt.call("get_streaming_profile"))
+		var cfg: Dictionary = rt.call("get_pacing_config")
+		_saved_config = cfg.duplicate(true)
 
 
 func after_each() -> void:
+	var rt: Node = _runtime_node()
+	if rt != null and _saved_profile >= 0 and rt.has_method("set_pacing_config") and rt.has_method("apply_streaming_profile"):
+		if not _saved_config.is_empty():
+			rt.call("set_pacing_config", _saved_config)
+		if _saved_profile != PROFILE_CUSTOM:
+			rt.call("apply_streaming_profile", _saved_profile)
 	if _runtime != null and _runtime.prewarm_finished.is_connected(_on_prewarm_finished):
 		_runtime.prewarm_finished.disconnect(_on_prewarm_finished)
 	if _runtime != null:
@@ -38,6 +59,14 @@ func after_each() -> void:
 
 func _on_prewarm_finished(tag: int) -> void:
 	_finished.append(tag)
+
+
+func _runtime_node() -> Node:
+	var root := get_tree().root
+	var rt: Node = root.get_node_or_null("DSRuntime")
+	if rt == null:
+		rt = root.get_node_or_null("DSBatchManager")
+	return rt
 
 
 func test_prewarm_finished_withheld_until_builds_drain() -> void:
@@ -109,14 +138,14 @@ func test_adaptive_gpu_backpressure_stride_state_machine() -> void:
 
 	rt._gpu_pump_frames_since = 0
 	var mild_pumps := 0
-	for _i in range(rt.GPU_PUMP_FRAME_STRIDE_MILD):
+	for _i in range(rt.gpu_pump_stride_mild):
 		if rt._should_pump_gpu_now("mild", 8.0):
 			mild_pumps += 1
-	assert_eq(mild_pumps, 1, "mild pumps once per GPU_PUMP_FRAME_STRIDE_MILD")
+	assert_eq(mild_pumps, 1, "mild pumps once per gpu_pump_stride_mild")
 
 	rt._gpu_pump_frames_since = 0
 	var heavy_pumps := 0
-	for _i in range(rt.GPU_PUMP_FRAME_STRIDE_HEAVY):
+	for _i in range(rt.gpu_pump_stride_heavy):
 		if rt._should_pump_gpu_now("heavy", 8.0):
 			heavy_pumps += 1
 	assert_eq(heavy_pumps, 1, "heavy is paced, never stopped")
@@ -138,13 +167,13 @@ func test_cpu_pump_aimd_only_ramps_when_pumping() -> void:
 	# A warm frame that really pumps ramps up, then caps at the ceilings.
 	for _i in range(100):
 		rt._step_cpu_aimd("warm", 8.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, true)
-	assert_eq(rt._cpu_window_items, rt.CPU_BG_WINDOW_MAX_ITEMS, "items cap at CPU_BG_WINDOW_MAX_ITEMS")
-	assert_eq(rt._cpu_window_bytes, rt.CPU_BG_WINDOW_MAX_BYTES, "bytes cap at CPU_BG_WINDOW_MAX_BYTES")
+	assert_eq(rt._cpu_window_items, rt.cpu_bg_max_items, "items cap at cpu_bg_max_items")
+	assert_eq(rt._cpu_window_bytes, rt.cpu_bg_max_bytes, "bytes cap at cpu_bg_max_bytes")
 
 	# Overshoot cuts the window and arms a cooldown frame.
 	rt._step_cpu_aimd("heavy", 40.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, true)
-	assert_eq(rt._cpu_window_items, rt.CPU_BG_WINDOW_MAX_ITEMS / 2, "heavy halves items")
-	assert_eq(rt._cpu_window_bytes, rt.CPU_BG_WINDOW_MAX_BYTES / 2, "heavy halves bytes")
+	assert_eq(rt._cpu_window_items, rt.cpu_bg_max_items / 2, "heavy halves items")
+	assert_eq(rt._cpu_window_bytes, rt.cpu_bg_max_bytes / 2, "heavy halves bytes")
 	assert_eq(rt._cpu_pump_cooldown_frames, 1, "heavy arms one cooldown frame")
 	rt._step_cpu_aimd("mild", 20.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, false)
 	assert_eq(rt._cpu_window_items, 12, "mild multiplies items by 0.75")
@@ -163,6 +192,138 @@ func test_cpu_pump_aimd_only_ramps_when_pumping() -> void:
 	rt.set_background_pacing(was_pacing)
 	assert_false(rt._cpu_window_init, "set_background_pacing clears window init")
 	assert_eq(rt._cpu_pump_cooldown_frames, 0, "set_background_pacing clears cooldown")
+
+
+func test_streaming_profile_default_is_balanced() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	assert_eq(int(rt.call("get_streaming_profile")), PROFILE_BALANCED)
+	var cfg: Dictionary = rt.call("get_pacing_config")
+	assert_eq(cfg.size(), 10, "ten pacing keys exposed")
+	assert_eq(int(cfg["gpu_loading_max_chunks_per_frame"]), int(rt.GPU_LOADING_PUMP_MAX_CHUNKS_PER_FRAME))
+	assert_eq(int(cfg["gpu_loading_budget_usec"]), int(rt.GPU_LOADING_PUMP_BUDGET_USEC))
+	assert_eq(int(cfg["gpu_bg_max_window_chunks"]), int(rt.GPU_BG_MAX_WINDOW_CHUNKS_DEFAULT))
+	assert_eq(int(cfg["gpu_bg_budget_usec"]), int(rt.GPU_BG_PUMP_BUDGET_USEC_DEFAULT))
+	assert_eq(int(cfg["gpu_bg_default_chunk_bytes"]), int(rt.GPU_BG_DEFAULT_CHUNK_BYTES_DEFAULT))
+	assert_eq(int(cfg["gpu_pump_stride_mild"]), int(rt.GPU_PUMP_FRAME_STRIDE_MILD))
+	assert_eq(int(cfg["gpu_pump_stride_heavy"]), int(rt.GPU_PUMP_FRAME_STRIDE_HEAVY))
+	assert_eq(int(cfg["cpu_bg_max_items"]), int(rt.CPU_BG_WINDOW_MAX_ITEMS))
+	assert_eq(int(cfg["cpu_bg_max_bytes"]), int(rt.CPU_BG_WINDOW_MAX_BYTES))
+	assert_eq(int(cfg["cpu_bg_max_bytes_per_call"]), int(rt.CPU_BG_PUMP_MAX_BYTES_PER_CALL))
+
+
+func test_apply_streaming_profile_sets_every_preset_key() -> void:
+	var rt: Node = _runtime_node()
+	if rt == null:
+		return
+	var expected: Dictionary = {
+		PROFILE_SMOOTH: {
+			"gpu_loading_max_chunks_per_frame": 8,
+			"gpu_loading_budget_usec": 5000,
+			"gpu_bg_max_window_chunks": 1,
+			"gpu_bg_budget_usec": 1000,
+			"gpu_bg_default_chunk_bytes": 1 * 1024 * 1024,
+			"gpu_pump_stride_mild": 4,
+			"gpu_pump_stride_heavy": 10,
+			"cpu_bg_max_items": 16,
+			"cpu_bg_max_bytes": 16 * 1024 * 1024,
+			"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+		},
+		PROFILE_BALANCED: {
+			"gpu_loading_max_chunks_per_frame": 8,
+			"gpu_loading_budget_usec": 5000,
+			"gpu_bg_max_window_chunks": 4,
+			"gpu_bg_budget_usec": 2000,
+			"gpu_bg_default_chunk_bytes": 2 * 1024 * 1024,
+			"gpu_pump_stride_mild": 3,
+			"gpu_pump_stride_heavy": 8,
+			"cpu_bg_max_items": 32,
+			"cpu_bg_max_bytes": 32 * 1024 * 1024,
+			"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+		},
+		PROFILE_FAST: {
+			"gpu_loading_max_chunks_per_frame": 8,
+			"gpu_loading_budget_usec": 5000,
+			"gpu_bg_max_window_chunks": 8,
+			"gpu_bg_budget_usec": 4000,
+			"gpu_bg_default_chunk_bytes": 4 * 1024 * 1024,
+			"gpu_pump_stride_mild": 2,
+			"gpu_pump_stride_heavy": 4,
+			"cpu_bg_max_items": 64,
+			"cpu_bg_max_bytes": 64 * 1024 * 1024,
+			"cpu_bg_max_bytes_per_call": 16 * 1024 * 1024,
+		},
+	}
+	for profile in [PROFILE_SMOOTH, PROFILE_BALANCED, PROFILE_FAST]:
+		rt.call("apply_streaming_profile", profile)
+		assert_eq(int(rt.call("get_streaming_profile")), profile)
+		var cfg: Dictionary = rt.call("get_pacing_config")
+		var preset: Dictionary = expected[profile]
+		for key in preset:
+			assert_eq(int(cfg[key]), int(preset[key]), "profile %d key %s" % [profile, key])
+	rt.call("apply_streaming_profile", PROFILE_CUSTOM)
+	assert_eq(int(rt.call("get_streaming_profile")), PROFILE_FAST, "CUSTOM marker is not a preset")
+
+
+func test_set_pacing_config_clamps_and_switches_to_custom() -> void:
+	var rt: Node = _runtime_node()
+	if rt == null:
+		return
+	rt.call("apply_streaming_profile", PROFILE_BALANCED)
+	rt.call("set_pacing_config", {
+		"gpu_bg_budget_usec": 99999,
+		"gpu_pump_stride_mild": -5,
+		"bogus_key": 1,
+	})
+	var cfg: Dictionary = rt.call("get_pacing_config")
+	assert_eq(int(cfg["gpu_bg_budget_usec"]), 10000, "budget clamps to upper bound")
+	assert_eq(int(cfg["gpu_pump_stride_mild"]), 1, "stride clamps to lower bound")
+	assert_false(cfg.has("bogus_key"), "unknown keys are ignored")
+	assert_eq(int(rt.call("get_streaming_profile")), PROFILE_CUSTOM)
+
+
+func test_profile_change_clamps_active_windows_immediately() -> void:
+	var rt: Node = _runtime_node()
+	if rt == null:
+		return
+	rt.call("apply_streaming_profile", PROFILE_FAST)
+	rt._cpu_window_items = 128
+	rt._cpu_window_bytes = 134217728
+	rt._gpu_window_chunks = 16
+	rt.call("apply_streaming_profile", PROFILE_SMOOTH)
+	assert_eq(rt._cpu_window_items, 16, "items clamp to SMOOTH cap")
+	assert_eq(rt._cpu_window_bytes, 16 * 1024 * 1024, "bytes clamp to SMOOTH cap")
+	assert_eq(rt._gpu_window_chunks, 1, "GPU window clamps to SMOOTH cap")
+
+
+func test_background_chunk_bytes_auto_applies_only_when_pacing() -> void:
+	var rt: Node = _runtime_node()
+	if rt == null:
+		return
+	rt.call("apply_streaming_profile", PROFILE_BALANCED)
+	var was_pacing: bool = bool(rt.call("is_background_pacing"))
+	rt.call("set_background_pacing", true)
+	assert_eq(int(PreloaderScript._effective_gpu_chunk_bytes(0)), int(rt.gpu_bg_default_chunk_bytes))
+	rt.call("set_background_pacing", false)
+	assert_eq(int(PreloaderScript._effective_gpu_chunk_bytes(0)), 0, "loading-screen mode keeps native cap")
+	assert_eq(int(PreloaderScript._effective_gpu_chunk_bytes(1234567)), 1234567, "explicit value wins")
+	rt.call("set_background_pacing", was_pacing)
+
+
+func test_profile_survives_pacing_toggle_and_slice_reset() -> void:
+	var rt: Node = _runtime_node()
+	if rt == null:
+		return
+	rt.call("apply_streaming_profile", PROFILE_SMOOTH)
+	var before: Dictionary = rt.call("get_pacing_config")
+	var was_pacing: bool = bool(rt.call("is_background_pacing"))
+	rt.call("set_background_pacing", not was_pacing)
+	rt.call("set_background_pacing", was_pacing)
+	rt.call("reset_slice_stats")
+	assert_eq(int(rt.call("get_streaming_profile")), PROFILE_SMOOTH)
+	assert_eq(rt.call("get_pacing_config"), before)
 
 
 func _pump_requests_only(ctx: Object, tag: int) -> bool:

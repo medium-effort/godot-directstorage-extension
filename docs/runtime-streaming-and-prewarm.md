@@ -105,6 +105,36 @@ DSRuntime.set_background_pacing(false)
 - With `set_background_pacing(true)`, `DSRuntime` gates GPU chunk pumping on in-flight request completion, uses VSync/`Engine.max_fps`-aware frame-headroom thresholds, and runs an AIMD-paced CPU/RAM pump.
 - When GPU prewarm is unavailable and background pacing is active, `DSRuntime.start_scene_prewarm()` automatically selects `DSTextureCache.prewarm_cpu_paced_async(deps)`. Manual callers can also call `DSTextureCache.prewarm_cpu_paced_async(deps)` directly (remembering to call `DSRuntime.track_prewarm(tag)` if progress signals are needed).
 
+### Per-Device Streaming Presets
+
+VRAM/UMA signals from `DSContext.get_gpu_adapter_info()` still govern cache and staging limits. Two GPUs with the same VRAM can differ sharply in GDeflate throughput, so `DSRuntime` also exposes live streaming presets for in-game Graphics menus:
+
+```gdscript
+DSRuntime.set_background_pacing(true)
+DSRuntime.apply_streaming_profile(DSRuntime.StreamingProfile.PROFILE_SMOOTH)
+# Partial overrides switch the profile to PROFILE_CUSTOM.
+DSRuntime.set_pacing_config({"gpu_bg_budget_usec": 1500, "gpu_bg_max_window_chunks": 2})
+var effective: Dictionary = DSRuntime.get_pacing_config()
+DSPreloader.prewarm_gpu_async(deps)  # max_chunk_bytes = 0 auto-uses gpu_bg_default_chunk_bytes
+```
+
+`PROFILE_BALANCED` reproduces the previous hardcoded defaults exactly. The other presets are:
+
+| Key | SMOOTH | BALANCED | FAST |
+| :--- | :--- | :--- | :--- |
+| `gpu_loading_max_chunks_per_frame` | 8 | 8 | 8 |
+| `gpu_loading_budget_usec` | 5000 | 5000 | 5000 |
+| `gpu_bg_max_window_chunks` | 1 | 4 | 8 |
+| `gpu_bg_budget_usec` | 1000 | 2000 | 4000 |
+| `gpu_bg_default_chunk_bytes` | 1 MiB | 2 MiB | 4 MiB |
+| `gpu_pump_stride_mild` | 4 | 3 | 2 |
+| `gpu_pump_stride_heavy` | 10 | 8 | 4 |
+| `cpu_bg_max_items` | 16 | 32 | 64 |
+| `cpu_bg_max_bytes` | 16 MiB | 32 MiB | 64 MiB |
+| `cpu_bg_max_bytes_per_call` | 16 MiB | 16 MiB | 16 MiB |
+
+Loading-screen throttles and the 16 MiB per-call CPU dispatch cap stay unchanged across presets because they protect the two-slot Win32 batch pipeline. Every value is clamped by `set_pacing_config()`; unknown keys are ignored with a warning. Changing profile clamps the active windows immediately but preserves frame-time EMA and tracked tags. The pressure signal / health snapshot is a separate workstream and is not part of this API.
+
 ### Off-Thread Discovery & Archive TOC Fast Path (`WorkerThreadPool` + `extra_scan_dirs`)
 
 On large scenes, `DSPreloader.collect_scene_textures()` and native prewarm enqueuing can hitch Frame 1/2 if run synchronously on the main thread:
