@@ -167,8 +167,8 @@ your_project/addons/directstorage_accelerator/
     doc_classes/
     bin/dsgd_64.dll
     bin/dsgd_64.debug.dll
-    bin/dstorage.dll
-    bin/dstoragecore.dll
+    bin/x64/dstorage.dll
+    bin/x64/dstoragecore.dll
 ```
 
 ### 4. Configure the export preset

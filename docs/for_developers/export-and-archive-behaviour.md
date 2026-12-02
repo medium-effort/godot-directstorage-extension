@@ -21,6 +21,7 @@ _export_begin()            one call, before any file is processed
   _export_file()           once per exported file
   project.binary written   <- ProjectSettings is snapshotted here
   pack written
+  shared objects copied    <- .gdextension [libraries] and [dependencies]
 _export_end()              after the pack is sealed
 ```
 
@@ -140,6 +141,44 @@ an extension or an export run. Change the rules there, not inline.
 
 Deleting the target on failure is what stops a previous build's archive from being loaded by the new
 build. Do not remove that.
+
+### 4.1 Runtime dependency deployment
+
+`dstorage.dll` and `dstoragecore.dll` are the extension's only binary dependencies. Godot deploys them
+from the `.gdextension` `[dependencies]` section: `GDExtensionLibraryLoader::find_extension_dependencies()`
+turns each matching entry into a `SharedObject`, and `EditorExportPlatformPC::export_project_data()`
+copies them into the export root (empty target) before `_export_end()` runs. A distribution build that
+may not bundle Microsoft's redistributables ships the manifest without that section, so that build
+copies nothing and the exported game has no runtime beside the executable.
+
+`_deploy_runtime_dependencies()` (rules in `deploy_runtime_dependencies()`) closes that gap:
+
+- **Presence is the test, not the manifest.** A file still missing at `_export_end()` was never
+  declared for this target, because the engine had already copied every declared dependency by then.
+  This is also why the plugin does not parse the manifest or keep a per-build flag: the installed
+  manifest variant is not observable at export time, and a flag would drift from the file it describes.
+- **Source** is `addons/directstorage_accelerator/bin/x64/`; **destination** is the export directory,
+  flat, which is where `OS_Windows::open_dynamic_library()` resolves the bare file name.
+- **An existing file is never rewritten.** The engine's copy may be code-signed (`sign_shared_object()`
+  runs on every shared object), and replacing it with the unsigned source would drop the signature.
+- **A missing source is a warning**, because the extension loads without the runtime and falls back to
+  software decoding. A failed copy (`DirAccess.copy_absolute()` error, for example a locked target) is
+  an error in the log, but it does not fail the export and is deliberately not added through
+  `add_message()`: an export message error would make `_core_export_reports_error()` true and refuse
+  the archive that this same `_export_end()` is about to deploy.
+- `RUNTIME_DEPENDENCY_DLLS` is the single name list. It is not used for anything else, so adding a
+  third redistributable means adding the name there and nothing else.
+- **Both DLLs or none.** `_has_runtime_dlls()` reports the runtime as installed only when both
+  files exist in the source directory, matching `missing_runtime_dependencies()`. The pair is loaded
+  together, so a half install is not a usable runtime; counting it as installed would also make the
+  license notice and the "Reinstall the runtime" validation message disagree with what deployment
+  can actually copy.
+- **ZIP exports are skipped.** `export_zip()` puts shared objects inside the archive, not in a
+  directory, so a file copied beside the `.zip` would never be next to an executable. A ZIP is not a
+  runnable distribution, so there is nothing to repair there.
+
+`project/tests/unit/test_export_policy.gd` covers the copy, the untouched-present case, the
+missing-source case, unresolved paths, and the both-required test used by `_has_runtime_dlls()`.
 
 ---
 
@@ -343,7 +382,7 @@ Run these after touching the exporter, the runtime, or the archive reader.
 
 | Harness | Command | Proves |
 |---|---|---|
-| Policy unit test | `python tools/run_gut.py -gselect=test_export_policy.gd` (`project/tests/unit/test_export_policy.gd`) | the whole decision table above, in seconds, with no extension or export (17 assertions) |
+| Policy unit test | `python tools/run_gut.py -gselect=test_export_policy.gd` (`project/tests/unit/test_export_policy.gd`) | the whole decision table above plus the runtime dependency copy, in seconds, with no extension or export (40 assertions) |
 | Export-contract gate | `powershell -ExecutionPolicy Bypass -File project/tests/gates/export_contract/run_export_contract.ps1` (2.5 min, measured peak ~230 MB of scratch, nothing left after a pass) | protected/unprotected/bundling-off exports, the three fail-closed presets, subset modes, stale-archive deletion, partial salvage, corrupted TOC, the boot grammar, the pack scan and the key-scan positive control |
 | Gate self-test | `powershell -ExecutionPolicy Bypass -File project/tests/gates/export_contract/self_test.ps1` (about 1.5 min; needs no keyed template) | the gate's own verdicts: a skipped or unstarted case fails instead of reporting PASS, `-AllowPartial` labels such a run PARTIAL, and an empty selection always fails |
 | Pack scan | `godot --headless --path project --script res://addons/directstorage_accelerator/tools/dspkg_pack_scan.gd -- --pack <pck>` | pack validity and key-magic absence for one file |

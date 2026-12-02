@@ -905,7 +905,7 @@ env.NoCache(library)
 
 targets = [library]
 
-# Copy DirectStorage runtime redistributable DLLs into output directory on Windows.
+# Copy DirectStorage runtime redistributable DLLs into bin/x64 on Windows.
 # The DLLs are fetched with the SDK (they are not committed), and they are only
 # needed at runtime, never to link. When they are absent the build still succeeds
 # and the directstorage test suites skip until the fetch task is run.
@@ -917,11 +917,11 @@ if env["platform"] == "windows":
         ) if os.path.isfile(path)
     ]
     if ds_dlls:
-        installed_dlls = env.Install(output_dir, ds_dlls)
+        installed_dlls = env.Install(output_dir + "x64", ds_dlls)
         env.NoCache(installed_dlls)
         targets.append(installed_dlls)
     else:
-        print("[SCons] NOTE: DirectStorage runtime DLLs are not fetched; skipping the bin/ copy.")
+        print("[SCons] NOTE: DirectStorage runtime DLLs are not fetched; skipping the bin/x64 copy.")
         print("[SCons]       Run tools/fetch_directstorage.ps1 (or the 'Fetch DirectStorage Runtime' task) to enable the DirectStorage suites.")
 
 # The addon folder is the distributable unit and must carry the project license

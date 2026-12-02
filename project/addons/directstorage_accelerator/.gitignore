@@ -8,8 +8,8 @@
 # .gdextension [dependencies] entries resolve against the filesystem at export
 # time. A fresh clone simply has to install a runtime again, which re-shows the
 # Microsoft license to whoever runs it.
-bin/dstorage.dll
-bin/dstoragecore.dll
+bin/x64/dstorage.dll
+bin/x64/dstoragecore.dll
 bin/.versions/
 bin/.runtime.json
 bin/.pending.json

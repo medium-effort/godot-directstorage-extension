@@ -445,7 +445,7 @@ else {
 
 # --- Optional addon copy -----------------------------------------------------
 if (-not $SkipAddonCopy) {
-    $addonBin = Join-Path $RepoRoot 'project\addons\directstorage_accelerator\bin'
+    $addonBin = Join-Path $RepoRoot 'project\addons\directstorage_accelerator\bin\x64'
     if (-not (Test-Path -LiteralPath $addonBin -PathType Container)) {
         [System.IO.Directory]::CreateDirectory($addonBin) | Out-Null
     }
@@ -457,7 +457,7 @@ if (-not $SkipAddonCopy) {
             Write-Info "Copied $dllName -> $destination"
         }
         catch {
-            Write-Warn "Could not copy $dllName into the addon bin (an editor may hold it): $($_.Exception.Message). The fetched copy in thirdparty/directstorage/bin/x64 is still valid; restart the editor and re-run the fetch, or use the in-editor runtime manager to install it."
+            Write-Warn "Could not copy $dllName into the addon bin/x64 (an editor may hold it): $($_.Exception.Message). The fetched copy in thirdparty/directstorage/bin/x64 is still valid; restart the editor and re-run the fetch, or use the in-editor runtime manager to install it."
         }
     }
 }

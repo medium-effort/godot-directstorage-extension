@@ -42,10 +42,13 @@ var _policy: GDScript = _load_policy()
 ## Author: MediumEffort
 ## Description: Bundles imported .dstex texture files into one .dspkg archive
 ## during project export. Native GDExtension binaries (dsgd_64.dll /
-## dsgd_64.debug.dll plus dstorage.dll / dstoragecore.dll) are placed flat
-## on the export root automatically by Godot's built-in GDExtension exporter
-## via the .gdextension [libraries] / [dependencies] mappings — no manual
-## DLL relocation is performed by this plugin.
+## dsgd_64.debug.dll) and the matching dstorage.dll / dstoragecore.dll are
+## placed flat on the export root by Godot's built-in GDExtension exporter
+## through the .gdextension [libraries] / [dependencies] mappings, with the
+## runtime DLLs staged in bin/x64/. A manifest shipped without a [dependencies]
+## section (distribution channels that cannot bundle Microsoft's
+## redistributables) leaves the two runtime DLLs out, so this plugin deploys
+## them itself.
 
 const LOG_PREFIX: String = "[dsgd Exporter] "
 
@@ -688,9 +691,12 @@ func _resolve_dstex_path(path: String) -> String:
 ## NOTE: Godot does not let an EditorExportPlugin abort the core PCK/exe steps
 ## from _export_end(), so push_error() here marks the export as failed in the
 ## log but the remaining core steps still run outside this plugin's control.
-## Native DLLs (dsgd_64, dstorage) are exported flat by Godot itself.
+## Native DLLs (dsgd_64) are exported flat by Godot itself; the two runtime
+## DLLs are repaired by _deploy_runtime_dependencies() when the manifest does not
+## declare them.
 func _export_end() -> void:
 	_sync_notice_files()
+	_deploy_runtime_dependencies()
 	var dspkg_ok := true
 	if _archive_failed:
 		dspkg_ok = false
@@ -765,7 +771,51 @@ func _export_end() -> void:
 
 
 func _has_runtime_dlls() -> bool:
-	return FileAccess.file_exists(ADDON_RUNTIME_BIN.path_join("dstorage.dll"))
+	# Both DLLs are required: they load as a pair, so a half install is not a
+	# usable runtime for licensing, validation, or deployment either.
+	return _policy.missing_runtime_dependencies(ProjectSettings.globalize_path(_runtime_bin_dir())).is_empty()
+
+
+## The source directory of the installed x64 DirectStorage runtime. This 1.0
+## layout stages both redistributables under bin/x64/.
+func _runtime_bin_dir() -> String:
+	return ADDON_RUNTIME_BIN.path_join("x64")
+
+
+## Deploys the DirectStorage runtime DLLs into the export root when the shipped
+## .gdextension manifest does not declare them.
+##
+## Godot copies the [dependencies] entries of the manifest as shared objects
+## during the file walk, before _export_end() runs, and the platform places them
+## flat in the export root (an empty target). A file still absent here was
+## therefore never declared for this target: a distribution build that may not
+## bundle Microsoft's redistributables ships the manifest without that section.
+## Testing the export directory is what makes this work without parsing the
+## manifest (which variant is installed is not observable at export time) and
+## without a build flag that can drift from it. A file the engine already
+## deployed is never rewritten, so a code-signed copy keeps its signature.
+##
+## Best effort on purpose: the extension loads without the runtime and falls back
+## to software decompression, so a failed copy is reported without failing the
+## export.
+func _deploy_runtime_dependencies() -> void:
+	if not _is_windows_export or _target_export_dir.is_empty():
+		return
+	if _target_export_path.get_extension().to_lower() == "zip":
+		# A ZIP export places shared objects inside the archive; a DLL written
+		# beside the archive would never sit next to an executable.
+		return
+	var source_dir := ProjectSettings.globalize_path(_runtime_bin_dir())
+	var result: Dictionary = _policy.deploy_runtime_dependencies(source_dir, _target_export_dir)
+	var copied: PackedStringArray = result.get("copied", PackedStringArray())
+	if not copied.is_empty():
+		print(LOG_PREFIX + "Deployed DirectStorage runtime DLL(s) beside the executable: ", ", ".join(copied), " (from ", source_dir, ")")
+	var failed: Dictionary = result.get("failed", {})
+	for file_name in failed:
+		push_error(LOG_PREFIX + "Failed to copy DirectStorage runtime DLL '" + String(file_name) + "' into the export directory: " + error_string(int(failed[file_name])) + ". The exported build will not find the runtime beside the executable.")
+	var missing: PackedStringArray = result.get("missing", PackedStringArray())
+	if not missing.is_empty():
+		push_warning(LOG_PREFIX + "DirectStorage runtime DLL(s) could not be deployed: " + ", ".join(missing) + " missing from '" + source_dir + "'. Install the runtime through Tools > DSGD Tools... > Manage DirectStorage Runtime; without it the exported build falls back to software decompression.")
 
 
 ## The runtime is redistributed under Microsoft's license. Whenever runtime DLLs

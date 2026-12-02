@@ -1,6 +1,15 @@
 extends GutTest
 
 const Policy = preload("uid://bpbf4g8bgjeec")
+const Helpers = preload("res://tests/unit/_gut_helpers.gd")
+
+const RUNTIME_SRC_DIR := "res://gut_tmp_export_runtime_src/"
+const RUNTIME_DST_DIR := "res://gut_tmp_export_runtime_dst/"
+
+
+func after_each() -> void:
+	Helpers.rm_dir_recursive(RUNTIME_SRC_DIR)
+	Helpers.rm_dir_recursive(RUNTIME_DST_DIR)
 
 
 func test_resolve_bundle_effective() -> void:
@@ -27,3 +36,65 @@ func test_resolve_failure_action() -> void:
 	assert_eq(Policy.resolve_failure_action(Policy.OUTCOME_PROTECTED, 3), Policy.ACTION_DELETE, "failure.protected_with_entries")
 	assert_eq(Policy.resolve_failure_action(Policy.OUTCOME_PROTECTED, 0), Policy.ACTION_DELETE, "failure.protected_no_entries")
 	assert_eq(Policy.resolve_failure_action(Policy.OUTCOME_FAILED, 0), Policy.ACTION_DELETE, "failure.failed_gate")
+
+
+func _write_probe_file(path: String, text: String) -> void:
+	var file := FileAccess.open(path, FileAccess.WRITE)
+	assert_not_null(file, "probe file: " + path)
+	file.store_string(text)
+	file.close()
+
+
+func test_deploy_runtime_dependencies_copies_missing_only() -> void:
+	Helpers.ensure_clean_dir(RUNTIME_SRC_DIR)
+	Helpers.ensure_clean_dir(RUNTIME_DST_DIR)
+	_write_probe_file(RUNTIME_SRC_DIR + "dstorage.dll", "source-runtime")
+	_write_probe_file(RUNTIME_SRC_DIR + "dstoragecore.dll", "source-core")
+	# A file the engine deployed may be code-signed; it must survive untouched.
+	_write_probe_file(RUNTIME_DST_DIR + "dstorage.dll", "engine-deployed")
+
+	var result: Dictionary = Policy.deploy_runtime_dependencies(
+		ProjectSettings.globalize_path(RUNTIME_SRC_DIR),
+		ProjectSettings.globalize_path(RUNTIME_DST_DIR))
+
+	assert_eq(result["present"], PackedStringArray(["dstorage.dll"]), "runtime.present")
+	assert_eq(result["copied"], PackedStringArray(["dstoragecore.dll"]), "runtime.copied")
+	assert_eq(result["missing"], PackedStringArray(), "runtime.missing")
+	assert_eq((result["failed"] as Dictionary).size(), 0, "runtime.failed")
+	assert_eq(FileAccess.get_file_as_string(RUNTIME_DST_DIR + "dstorage.dll"), "engine-deployed", "runtime.present_untouched")
+	assert_eq(FileAccess.get_file_as_string(RUNTIME_DST_DIR + "dstoragecore.dll"), "source-core", "runtime.copied_bytes")
+
+
+func test_deploy_runtime_dependencies_reports_missing_sources() -> void:
+	Helpers.ensure_clean_dir(RUNTIME_SRC_DIR)
+	Helpers.ensure_clean_dir(RUNTIME_DST_DIR)
+
+	var result: Dictionary = Policy.deploy_runtime_dependencies(
+		ProjectSettings.globalize_path(RUNTIME_SRC_DIR),
+		ProjectSettings.globalize_path(RUNTIME_DST_DIR))
+
+	assert_eq(result["missing"], PackedStringArray(["dstorage.dll", "dstoragecore.dll"]), "runtime.no_sources")
+	assert_eq(result["copied"], PackedStringArray(), "runtime.nothing_copied")
+	assert_eq(result["present"], PackedStringArray(), "runtime.nothing_present")
+
+
+func test_deploy_runtime_dependencies_ignores_unresolved_paths() -> void:
+	var result: Dictionary = Policy.deploy_runtime_dependencies("", "")
+	assert_eq(result["copied"], PackedStringArray(), "runtime.empty_source_and_target")
+	assert_eq(result["missing"], PackedStringArray(), "runtime.empty_has_no_missing")
+	assert_eq(result["present"], PackedStringArray(), "runtime.empty_has_no_present")
+
+
+func test_missing_runtime_dependencies_requires_both() -> void:
+	Helpers.ensure_clean_dir(RUNTIME_SRC_DIR)
+	var source_dir := ProjectSettings.globalize_path(RUNTIME_SRC_DIR)
+
+	# Neither file: the whole pair is missing, not "nothing is wrong".
+	assert_eq(Policy.missing_runtime_dependencies(source_dir), PackedStringArray(["dstorage.dll", "dstoragecore.dll"]), "runtime.none_installed")
+
+	# A half pair is not a usable runtime: the second name must stay reported.
+	_write_probe_file(RUNTIME_SRC_DIR + "dstorage.dll", "source-runtime")
+	assert_eq(Policy.missing_runtime_dependencies(source_dir), PackedStringArray(["dstoragecore.dll"]), "runtime.half_pair")
+
+	_write_probe_file(RUNTIME_SRC_DIR + "dstoragecore.dll", "source-core")
+	assert_eq(Policy.missing_runtime_dependencies(source_dir), PackedStringArray(), "runtime.both_installed")

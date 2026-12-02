@@ -97,7 +97,7 @@ Pipeline behaviour is read from `.env` (gitignored). Copy [`.env.example`](../..
 
 ## 5. Deploying a Build
 
-Building and deploying are separate steps. `SCons` only produces artifacts: the flat `dsgd_64*.dll` binaries plus `build_manifest.json` in `project/addons/directstorage_accelerator/bin/`, next to the DirectStorage runtime DLLs it copies from `thirdparty/directstorage/bin/x64/`. Running `scons` by hand therefore never writes into another project.
+Building and deploying are separate steps. `SCons` only produces artifacts: the flat `dsgd_64*.dll` binaries plus `build_manifest.json` in `project/addons/directstorage_accelerator/bin/`, with the DirectStorage runtime DLLs copied from `thirdparty/directstorage/bin/x64/` into `bin/x64/`. Running `scons` by hand therefore never writes into another project.
 
 Deployment is one implementation, [`tools/sync_artifacts.py`](../../tools/sync_artifacts.py), invoked by the pipeline:
 

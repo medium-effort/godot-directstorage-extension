@@ -18,6 +18,6 @@ macos.debug = "bin/libdsgd_64.debug.dylib"
 macos.release = "bin/libdsgd_64.dylib"
 
 [dependencies]
-windows.editor.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
-windows.debug.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
-windows.release.x86_64 = {"bin/dstorage.dll": "", "bin/dstoragecore.dll": ""}
+windows.editor.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}
+windows.debug.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}
+windows.release.x86_64 = {"bin/x64/dstorage.dll": "", "bin/x64/dstoragecore.dll": ""}

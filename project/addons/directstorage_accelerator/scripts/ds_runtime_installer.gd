@@ -17,17 +17,17 @@ extends Node
 ## (SHA-512, base64) before anything is extracted.
 ##
 ## Layout (editor only, all inside the addon):
-##   bin/dstorage.dll, bin/dstoragecore.dll   active runtime, flat so the
-##                                            .gdextension [dependencies] and
-##                                            exports keep working unchanged
-##   bin/.versions/<version>/                 cached package payloads
-##   bin/.pending.json                        version staged for next start
-##   bin/.runtime.json                        version currently active
+##   bin/x64/dstorage.dll, bin/x64/dstoragecore.dll   active runtime, kept
+##                                                  out of the flat binary dir
+##   bin/.versions/<version>/                        cached package payloads
+##   bin/.pending.json                               version staged for next start
+##   bin/.runtime.json                               version currently active
 ##
-## Windows locks loaded modules, so installs never overwrite the flat DLLs
+## Windows locks loaded modules, so installs never overwrite the active DLLs
 ## directly. They stage a version and write .pending.json; apply_pending()
 ## runs before the first DSContext initialization on the next start and copies
-## the staged files while nothing holds them.
+## the staged files while nothing holds them. Caches created before the x64
+## directory existed are still readable (see _staged_source()).
 
 signal install_finished(version: String, error: int, message: String)
 ## Emitted after a package is downloaded and verified but before its payload is
@@ -42,22 +42,22 @@ const PENDING_PATH: String = ADDON_BIN + "/.pending.json"
 const ACTIVE_PATH: String = ADDON_BIN + "/.runtime.json"
 const DOWNLOAD_DIR: String = "user://directstorage_runtime"
 
-## Package payload extracted into bin/.versions/<version>/. get_file() is used
-## for the destination name, so every basename here must be unique.
+## Package payload extracted into bin/.versions/<version>/. Each entry maps a
+## package path to a destination relative to that version directory.
 ## Only redistributable runtime files plus the package texts are extracted: the
 ## import library is not in distributable_files.txt and the headers are unused
 ## at runtime, so neither belongs in a project that may later be packaged.
 const PAYLOAD_FILES := [
-	"native/bin/x64/dstorage.dll",
-	"native/bin/x64/dstoragecore.dll",
-	"LICENSE.txt",
-	"NOTICES.txt",
+	{"entry": "native/bin/x64/dstorage.dll", "dest": "x64/dstorage.dll"},
+	{"entry": "native/bin/x64/dstoragecore.dll", "dest": "x64/dstoragecore.dll"},
+	{"entry": "LICENSE.txt", "dest": "LICENSE.txt"},
+	{"entry": "NOTICES.txt", "dest": "NOTICES.txt"},
 ]
 
-## The only files copied over the active flat layout.
+## The only files copied over the active x64 layout, relative to bin/.
 const RUNTIME_FILES := [
-	"dstorage.dll",
-	"dstoragecore.dll",
+	"x64/dstorage.dll",
+	"x64/dstoragecore.dll",
 ]
 
 ## Package table. runtime_versions.json is the maintained list: one entry per
@@ -174,6 +174,23 @@ func install(version: String) -> void:
 		_finish(version, err, "Could not start the download: %s" % error_string(err))
 
 
+static func _ensure_parent_dir(path: String) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(path.get_base_dir()))
+
+
+## Resolve a staged runtime file, including caches created before the x64
+## directory was introduced (the DLL pair used to sit at the version root).
+static func _staged_source(source_dir: String, file_name: String) -> String:
+	var staged := source_dir.path_join(file_name)
+	if FileAccess.file_exists(staged):
+		return staged
+	if file_name.begins_with("x64/"):
+		var legacy := source_dir.path_join(file_name.get_file())
+		if FileAccess.file_exists(legacy):
+			return legacy
+	return ""
+
+
 ## Applies a staged runtime before the first DirectStorage call. Safe to call
 ## on every start: returns OK immediately when nothing is pending. On a locked
 ## DLL it leaves the stage in place and returns ERR_FILE_CANT_WRITE so the next
@@ -204,17 +221,19 @@ static func apply_pending() -> int:
 	for file_name in RUNTIME_FILES:
 		var destination := ADDON_BIN.path_join(file_name)
 		var backup := backup_dir.path_join(file_name)
+		_ensure_parent_dir(backup)
 		if FileAccess.file_exists(destination) and not _copy_verified(destination, backup):
 			push_warning(LOG_PREFIX + "Could not snapshot %s before the runtime swap; no files were changed." % file_name)
 			return ERR_FILE_CANT_WRITE
 
 	for file_name in RUNTIME_FILES:
-		var source := source_dir.path_join(file_name)
-		var destination := ADDON_BIN.path_join(file_name)
-		if not FileAccess.file_exists(source):
+		var source := _staged_source(source_dir, file_name)
+		if source.is_empty():
 			push_warning(LOG_PREFIX + "Runtime stage for %s is missing %s; reinstalling is required." % [version, file_name])
 			_restore_pair(backup_dir)
 			return ERR_FILE_NOT_FOUND
+		var destination := ADDON_BIN.path_join(file_name)
+		_ensure_parent_dir(destination)
 		if not _copy_verified(source, destination):
 			_restore_pair(backup_dir)
 			push_warning(LOG_PREFIX + "Runtime update to %s is staged but %s is in use; the previous pair was restored and the update will be retried on the next editor start." % [version, file_name])
@@ -231,6 +250,7 @@ static func _restore_pair(backup_dir: String) -> void:
 	for file_name in RUNTIME_FILES:
 		var backup := backup_dir.path_join(file_name)
 		var destination := ADDON_BIN.path_join(file_name)
+		_ensure_parent_dir(destination)
 		if FileAccess.file_exists(backup) and not _copy_verified(backup, destination):
 			push_error(LOG_PREFIX + "Could not restore %s after a failed runtime swap; reinstall the runtime before the next start." % file_name)
 
@@ -239,15 +259,15 @@ static func _restore_pair(backup_dir: String) -> void:
 static func activate_cached(version: String) -> int:
 	if not OS.has_feature("editor"):
 		return ERR_UNAUTHORIZED
-	if not FileAccess.file_exists(VERSIONS_PATH.path_join(version).path_join("dstorage.dll")):
+	if _staged_source(VERSIONS_PATH.path_join(version), "x64/dstorage.dll").is_empty():
 		return ERR_FILE_NOT_FOUND
 	return OK if _write_json(PENDING_PATH, {"version": version}) else ERR_FILE_CANT_WRITE
 
 
 static func get_active_version() -> String:
 	# Prefer what the DLLs actually are: .runtime.json only records installs
-	# made through this service, so a pre-existing flat runtime would otherwise
-	# read as "not installed".
+	# made through this service, so a pre-existing installed runtime would
+	# otherwise read as "not installed".
 	var installed := get_installed_version()
 	if not installed.is_empty():
 		return installed
@@ -432,12 +452,15 @@ static func _extract_package(nupkg: String, version: String) -> int:
 	var target_dir := VERSIONS_PATH.path_join(version)
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(target_dir))
 
-	for entry in PAYLOAD_FILES:
+	for payload in PAYLOAD_FILES:
+		var entry: String = String(payload["entry"])
+		var relative: String = String(payload["dest"])
 		if not zip.file_exists(entry):
 			zip.close()
 			return ERR_FILE_CORRUPT
 		var data: PackedByteArray = zip.read_file(entry)
-		var destination := target_dir.path_join(entry.get_file())
+		var destination := target_dir.path_join(relative)
+		_ensure_parent_dir(destination)
 		var out := FileAccess.open(destination, FileAccess.WRITE)
 		if out == null:
 			zip.close()
