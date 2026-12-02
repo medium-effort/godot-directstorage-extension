@@ -1,0 +1,464 @@
+[gd_scene format=4]
+
+[ext_resource type="Script" path="res://addons/directstorage_accelerator/tools/ds_diagnostics_panel.gd" id="1_panel"]
+
+[sub_resource type="StyleBoxFlat" id="StyleChip"]
+bg_color = Color(0.14, 0.15, 0.17, 0.95)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.32, 0.35, 0.40, 0.9)
+corner_radius_top_left = 5
+corner_radius_top_right = 5
+corner_radius_bottom_right = 5
+corner_radius_bottom_left = 5
+content_margin_left = 10.0
+content_margin_top = 6.0
+content_margin_right = 10.0
+content_margin_bottom = 6.0
+
+[sub_resource type="StyleBoxFlat" id="StylePanel"]
+bg_color = Color(0.10, 0.11, 0.13, 0.95)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.25, 0.28, 0.33, 0.9)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+content_margin_left = 10.0
+content_margin_top = 8.0
+content_margin_right = 10.0
+content_margin_bottom = 8.0
+
+[sub_resource type="StyleBoxFlat" id="StyleCard"]
+bg_color = Color(0.12, 0.13, 0.15, 0.95)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.22, 0.25, 0.30, 0.85)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+content_margin_left = 10.0
+content_margin_top = 8.0
+content_margin_right = 10.0
+content_margin_bottom = 8.0
+
+[node name="DSDiagnosticsPanel" type="VBoxContainer"]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+custom_minimum_size = Vector2(360, 240)
+theme_override_constants/separation = 8
+script = ExtResource("1_panel")
+
+[node name="HeaderRow" type="HBoxContainer" parent="."]
+layout_mode = 2
+
+[node name="HeaderLabel" type="Label" parent="HeaderRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "Editor-process snapshot (use DSGDDebugOverlay in-scene for game telemetry)"
+
+[node name="TimestampLabel" type="Label" parent="HeaderRow"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "Snapshot: --:--:--"
+
+[node name="ButtonRow" type="HFlowContainer" parent="."]
+layout_mode = 2
+theme_override_constants/h_separation = 6
+theme_override_constants/v_separation = 6
+
+[node name="RefreshButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Capture a new snapshot (F5 / Ctrl+R)"
+text = "Refresh"
+
+[node name="BaselineButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Mark current loader and cache counters as a baseline to diff subsequent refreshes"
+text = "Mark baseline"
+
+[node name="CopyButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Copy full plain-text report to clipboard"
+text = "Copy report"
+
+[node name="ClearErrorButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Acknowledge the current DirectStorage error. Error history is not retained."
+text = "Clear error"
+
+[node name="DockRightButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Dock this panel to the right editor sidebar"
+text = "Dock to Right"
+
+[node name="CloseButton" type="Button" parent="ButtonRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Close diagnostics window (Esc)"
+text = "Close"
+
+[node name="StatusStrip" type="GridContainer" parent="."]
+layout_mode = 2
+columns = 2
+theme_override_constants/h_separation = 8
+theme_override_constants/v_separation = 8
+
+[node name="BackendChip" type="PanelContainer" parent="StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(100, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="BackendBox" type="VBoxContainer" parent="StatusStrip/BackendChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="BackendTitle" type="Label" parent="StatusStrip/BackendChip/BackendBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "BACKEND"
+
+[node name="BackendLabel" type="Label" parent="StatusStrip/BackendChip/BackendBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "unavailable"
+
+[node name="GpuChip" type="PanelContainer" parent="StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(100, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="GpuBox" type="VBoxContainer" parent="StatusStrip/GpuChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="GpuTitle" type="Label" parent="StatusStrip/GpuChip/GpuBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "GPU DECOMPRESSION"
+
+[node name="GpuLabel" type="Label" parent="StatusStrip/GpuChip/GpuBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "unavailable"
+
+[node name="IoChip" type="PanelContainer" parent="StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(100, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="IoBox" type="VBoxContainer" parent="StatusStrip/IoChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="IoTitle" type="Label" parent="StatusStrip/IoChip/IoBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "RES:// I/O"
+
+[node name="IoLabel" type="Label" parent="StatusStrip/IoChip/IoBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "unavailable"
+
+[node name="CacheChip" type="PanelContainer" parent="StatusStrip"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+custom_minimum_size = Vector2(100, 0)
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="CacheBox" type="VBoxContainer" parent="StatusStrip/CacheChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="CacheTitle" type="Label" parent="StatusStrip/CacheChip/CacheBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "TEXTURE CACHE"
+
+[node name="CacheLabel" type="Label" parent="StatusStrip/CacheChip/CacheBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "unavailable"
+
+[node name="WarningsPanel" type="PanelContainer" parent="."]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_styles/panel = SubResource("StylePanel")
+
+[node name="WarningsLabel" type="Label" parent="WarningsPanel"]
+unique_name_in_owner = true
+layout_mode = 2
+autowrap_mode = 3
+text = "No issues detected"
+
+[node name="DetailsTabs" type="TabContainer" parent="."]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="Overview" type="ScrollContainer" parent="DetailsTabs"]
+layout_mode = 2
+
+[node name="OverviewContent" type="VBoxContainer" parent="DetailsTabs/Overview"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_constants/separation = 10
+
+[node name="CacheCard" type="PanelContainer" parent="DetailsTabs/Overview/OverviewContent"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="CacheCardBox" type="VBoxContainer" parent="DetailsTabs/Overview/OverviewContent/CacheCard"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="CacheSectionTitle" type="Label" parent="DetailsTabs/Overview/OverviewContent/CacheCard/CacheCardBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.79, 1.0, 1)
+text = "Texture Cache Residency"
+
+[node name="CacheBytesLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/CacheCard/CacheCardBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Cache bytes"
+
+[node name="CacheBytesBar" type="ProgressBar" parent="DetailsTabs/Overview/OverviewContent/CacheCard/CacheCardBox"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(0, 14)
+min_value = 0.0
+max_value = 1.0
+value = 0.0
+show_percentage = false
+
+[node name="EntryCountLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/CacheCard/CacheCardBox"]
+unique_name_in_owner = true
+layout_mode = 2
+text = "Cache entries"
+
+[node name="EntryCountBar" type="ProgressBar" parent="DetailsTabs/Overview/OverviewContent/CacheCard/CacheCardBox"]
+unique_name_in_owner = true
+layout_mode = 2
+custom_minimum_size = Vector2(0, 14)
+min_value = 0.0
+max_value = 1.0
+value = 0.0
+show_percentage = false
+
+[node name="RuntimeCard" type="PanelContainer" parent="DetailsTabs/Overview/OverviewContent"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="RuntimeCardBox" type="VBoxContainer" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="RuntimeSectionTitle" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.79, 1.0, 1)
+text = "Hardware & Runtime"
+
+[node name="RuntimeGrid" type="GridContainer" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox"]
+layout_mode = 2
+columns = 2
+theme_override_constants/h_separation = 16
+theme_override_constants/v_separation = 4
+
+[node name="AdapterKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "Adapter"
+
+[node name="AdapterValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="VersionsKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "SDK / Runtime DLL"
+
+[node name="VersionsValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="DriveKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "res:// Drive"
+
+[node name="DriveValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/RuntimeCard/RuntimeCardBox/RuntimeGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="PacingCard" type="PanelContainer" parent="DetailsTabs/Overview/OverviewContent"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="PacingCardBox" type="VBoxContainer" parent="DetailsTabs/Overview/OverviewContent/PacingCard"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="PacingSectionTitle" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.79, 1.0, 1)
+text = "Queues & Frame Pacing"
+
+[node name="PacingGrid" type="GridContainer" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox"]
+layout_mode = 2
+columns = 2
+theme_override_constants/h_separation = 16
+theme_override_constants/v_separation = 4
+
+[node name="QueueKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "Queue / Staging"
+
+[node name="QueueValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="FrameKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "Frame Window"
+
+[node name="FrameValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="SlicesKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "DSRuntime Slices"
+
+[node name="SlicesValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/PacingCard/PacingCardBox/PacingGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="LoaderCard" type="PanelContainer" parent="DetailsTabs/Overview/OverviewContent"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="LoaderCardBox" type="VBoxContainer" parent="DetailsTabs/Overview/OverviewContent/LoaderCard"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="LoaderHeaderRow" type="HBoxContainer" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox"]
+layout_mode = 2
+
+[node name="LoaderSectionTitle" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderHeaderRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.62, 0.79, 1.0, 1)
+text = "Loader Outcomes (Process-Lifetime)"
+
+[node name="BaselineStatusLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderHeaderRow"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 12
+text = "No baseline marked"
+
+[node name="LoaderGrid" type="GridContainer" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox"]
+layout_mode = 2
+columns = 2
+theme_override_constants/h_separation = 16
+theme_override_constants/v_separation = 4
+
+[node name="GpuLoadsKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "GPU Loads"
+
+[node name="GpuLoadsValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "-"
+
+[node name="CacheHitsKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "Cache Hits"
+
+[node name="CacheHitsValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "-"
+
+[node name="CpuFallbacksKey" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+text = "CPU Fallbacks"
+
+[node name="CpuFallbacksValueLabel" type="Label" parent="DetailsTabs/Overview/OverviewContent/LoaderCard/LoaderCardBox/LoaderGrid"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+autowrap_mode = 3
+text = "-"
+
+[node name="Details" type="VBoxContainer" parent="DetailsTabs"]
+visible = false
+layout_mode = 2
+
+[node name="ReportLabel" type="RichTextLabel" parent="DetailsTabs/Details"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+bbcode_enabled = true
+selection_enabled = true
+context_menu_enabled = true
+autowrap_mode = 3

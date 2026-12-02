@@ -30,6 +30,10 @@ const REBUILD_MANIFEST_MENU_ITEM: String = "Rebuild DirectStorage import manifes
 const RESTORE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_restore_dialog.tscn"
 const DIAGNOSTICS_MENU_ITEM: String = "Diagnostics..."
 const DIAGNOSTICS_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_dialog.tscn"
+const DIAGNOSTICS_PANEL_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_panel.tscn"
+const EDITOR_DOCK_LAYOUT_VERTICAL_FLOATING: int = 5
+const EDITOR_DOCK_SLOT_NONE: int = -1
+const EDITOR_DOCK_SLOT_RIGHT_UL: int = 4
 const TOOLS_SUBMENU_NAME: String = "dsgd Tools... (DirectStorage)"
 const TOOLS_SUBMENU_VERIFY_ID: int = 0
 const TOOLS_SUBMENU_RUNTIME_ID: int = 1
@@ -67,6 +71,8 @@ var _verify_dialog: Window = null
 var _runtime_dialog: Window = null
 var _migration_dialog: Window = null
 var _diagnostics_dialog: Window = null
+var _diagnostics_dock: Control = null
+var _diagnostics_panel: Control = null
 var _tools_submenu: PopupMenu = null
 ## One deferred re-initialization at a time: `extension_loaded` and
 ## `extensions_reloaded` can both fire for the same reload.
@@ -179,6 +185,9 @@ func _enter_tree() -> void:
 		ds_context.initialize_ds()
 		_warn_if_runtime_missing(ds_context)
 
+	if Engine.is_editor_hint() and EditorInterface.get_editor_main_screen() != null:
+		_setup_diagnostics_dock()
+
 	_setup_import_manifest.call_deferred()
 
 
@@ -226,6 +235,12 @@ func _exit_tree() -> void:
 	if is_instance_valid(_diagnostics_dialog):
 		_diagnostics_dialog.queue_free()
 		_diagnostics_dialog = null
+	if is_instance_valid(_diagnostics_dock):
+		if has_method("remove_dock"):
+			call("remove_dock", _diagnostics_dock)
+		_diagnostics_dock.queue_free()
+		_diagnostics_dock = null
+		_diagnostics_panel = null
 	if is_instance_valid(_restore_dialog):
 		_restore_dialog.queue_free()
 		_restore_dialog = null
@@ -952,12 +967,121 @@ func _on_runtime_menu() -> void:
 		_runtime_dialog.call("open")
 
 
-## Opens the read-only diagnostics window. Rebuilt on every open like the runtime
-## manager so a hot-reloaded script never meets a stale dialog node tree.
+func _setup_diagnostics_dock() -> void:
+	if not ClassDB.class_exists("EditorDock") or not has_method("add_dock"):
+		return
+	var panel_scene := ResourceLoader.load(DIAGNOSTICS_PANEL_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if panel_scene == null:
+		return
+	var dock := ClassDB.instantiate("EditorDock") as Control
+	if dock == null:
+		return
+	var panel := panel_scene.instantiate() as Control
+	if panel == null:
+		dock.queue_free()
+		return
+	if panel.has_method("set_close_visible"):
+		panel.call("set_close_visible", false)
+	if panel.has_method("set_dock_right_visible"):
+		panel.call("set_dock_right_visible", true)
+	if panel.has_signal("dock_toggle_requested"):
+		panel.connect("dock_toggle_requested", _on_diagnostics_dock_toggle)
+	dock.set("title", "DirectStorage")
+	dock.set("layout_key", "DirectStorageDiagnosticsPanel")
+	dock.set("icon_name", &"Tools")
+	dock.set("available_layouts", EDITOR_DOCK_LAYOUT_VERTICAL_FLOATING)
+	dock.set("default_slot", EDITOR_DOCK_SLOT_NONE)
+	dock.set("closable", true)
+	dock.set("transient", false)
+	dock.add_child(panel)
+	if dock.has_signal("opened"):
+		dock.connect("opened", _on_diagnostics_dock_opened)
+	_diagnostics_dock = dock
+	_diagnostics_panel = panel
+	call("add_dock", dock)
+	call_deferred("_sync_diagnostics_dock_state")
+	if panel.has_method("refresh"):
+		panel.call_deferred("refresh")
+
+
+func _is_diagnostics_dock_floating() -> bool:
+	if not is_instance_valid(_diagnostics_dock) or not _diagnostics_dock.is_inside_tree():
+		return false
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		return false
+	return _diagnostics_dock.get_window() != base.get_window()
+
+
+func _sync_diagnostics_dock_state() -> void:
+	if is_instance_valid(_diagnostics_panel) and _diagnostics_panel.has_method("set_is_docked"):
+		_diagnostics_panel.call("set_is_docked", not _is_diagnostics_dock_floating())
+
+
+func _size_floating_diagnostics_dock() -> void:
+	if not is_instance_valid(_diagnostics_dock) or not _diagnostics_dock.is_inside_tree():
+		return
+	if not _is_diagnostics_dock_floating():
+		return
+	var win := _diagnostics_dock.get_window()
+	if win == null:
+		return
+	var usable := DisplayServer.screen_get_usable_rect(win.current_screen)
+	var target_w := mini(540, maxi(360, usable.size.x - 32))
+	var target_h := mini(770, maxi(420, usable.size.y - 48))
+	win.size = Vector2i(target_w, target_h)
+	var base := EditorInterface.get_base_control()
+	var anchor_rect := usable
+	if base != null and base.get_window() != null:
+		var ed_win := base.get_window()
+		anchor_rect = Rect2i(ed_win.position, ed_win.size)
+	var centered := anchor_rect.position + (anchor_rect.size - win.size) / 2
+	var max_x := usable.position.x + maxi(0, usable.size.x - win.size.x)
+	var max_y := usable.position.y + maxi(0, usable.size.y - win.size.y)
+	win.position = Vector2i(
+		clampi(centered.x, usable.position.x, max_x),
+		clampi(centered.y, usable.position.y, max_y)
+	)
+
+
+func _on_diagnostics_dock_opened() -> void:
+	if is_instance_valid(_diagnostics_panel) and _diagnostics_panel.has_method("refresh"):
+		_diagnostics_panel.call("refresh")
+	call_deferred("_sync_diagnostics_dock_state")
+	call_deferred("_size_floating_diagnostics_dock")
+
+
+func _on_diagnostics_dock_toggle() -> void:
+	if not is_instance_valid(_diagnostics_dock) or not has_method("add_dock"):
+		return
+	var target_slot := EDITOR_DOCK_SLOT_NONE if not _is_diagnostics_dock_floating() else EDITOR_DOCK_SLOT_RIGHT_UL
+	if has_method("remove_dock"):
+		call("remove_dock", _diagnostics_dock)
+	_diagnostics_dock.set("default_slot", target_slot)
+	call("add_dock", _diagnostics_dock)
+	_diagnostics_dock.call("open")
+	_diagnostics_dock.call("make_visible")
+	call_deferred("_sync_diagnostics_dock_state")
+	if target_slot == EDITOR_DOCK_SLOT_NONE:
+		call_deferred("_size_floating_diagnostics_dock")
+
+
+## Opens the read-only diagnostics dock (Godot 4.7+) or fallback Window (4.3-4.6).
 func _on_diagnostics_menu() -> void:
+	if is_instance_valid(_diagnostics_dock):
+		_diagnostics_dock.call("open")
+		_diagnostics_dock.call("make_visible")
+		_on_diagnostics_dock_opened()
+		return
 	if is_instance_valid(_diagnostics_dialog):
 		_diagnostics_dialog.queue_free()
 		_diagnostics_dialog = null
+	if is_instance_valid(_diagnostics_dock):
+		if has_method("remove_dock"):
+			call("remove_dock", _diagnostics_dock)
+		_diagnostics_dock.queue_free()
+		_diagnostics_dock = null
+		_diagnostics_panel = null
 	var dialog_scene := ResourceLoader.load(DIAGNOSTICS_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
 	if dialog_scene == null:
 		push_error(LOG_PREFIX + "Diagnostics dialog missing at " + DIAGNOSTICS_DIALOG_SCENE_PATH)

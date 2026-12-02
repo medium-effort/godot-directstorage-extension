@@ -19,7 +19,17 @@ const _SINGLETON_NAMES: Array[String] = ["DSContext", "DSProfiler", "DSTextureCa
 
 
 static func build_data(node: Node = null) -> Dictionary:
-	var report := build_report(node)
+	var singletons := _get_singletons()
+	var ctx: Object = singletons.get("DSContext", null)
+	var profiler: Object = singletons.get("DSProfiler", null)
+	var cache: Object = singletons.get("DSTextureCache", null)
+	var errors: Object = singletons.get("DSErrorHandler", null)
+	var runtime_node := _runtime_node(node)
+
+	var cap: Dictionary = _get_capability_report(ctx)
+	var drive: Dictionary = _get_drive_info(ctx)
+	var report := _build_report_from(singletons, cap, drive, runtime_node)
+
 	var sections: Array[Dictionary] = []
 	var current_title := ""
 	var current_lines := PackedStringArray()
@@ -34,34 +44,30 @@ static func build_data(node: Node = null) -> Dictionary:
 	if current_title != "":
 		sections.append({"title": current_title, "lines": current_lines})
 
-	var singletons := _get_singletons()
-	var ctx: Object = singletons.get("DSContext", null)
-	var cache: Object = singletons.get("DSTextureCache", null)
-	var errors: Object = singletons.get("DSErrorHandler", null)
-	var cap: Dictionary = {}
-	var cap_variant: Variant = _call(ctx, "get_capability_report", {})
-	if cap_variant is Dictionary:
-		cap = cap_variant
-	var drive: Dictionary = {}
-	if ctx != null and ctx.has_method("get_drive_info"):
-		var drive_variant: Variant = ctx.call("get_drive_info", "res://")
-		if drive_variant is Dictionary:
-			drive = drive_variant
-
 	var warnings := PackedStringArray()
 	var status := int(_call(ctx, "get_init_status", -1))
 	var backend := str(cap.get("active_backend", "None"))
 	var backend_ok := status == 1
-	if status == 0:
-		warnings.append("DirectStorage is not initialized")
-	elif status == 3:
-		warnings.append("DirectStorage initialization failed")
+	var backend_state := "ok"
+	if status == 1:
+		backend_state = "ok"
+	elif status == 2:
+		backend_state = "warn"
+	else:
+		backend_state = "error"
+		if status == 0:
+			warnings.append("DirectStorage is not initialized")
+		elif status == 3:
+			warnings.append("DirectStorage initialization failed")
+		elif ctx == null:
+			warnings.append("DSContext singleton unavailable")
 
 	var gpu_available := bool(cap.get("gpu_decompression_available", false))
 	var gpu_enabled := bool(cap.get("gpu_decompression_enabled", false))
 	var gpu_tier := int(cap.get("gpu_decompression_tier", 0))
 	var gpu_label := "CPU"
 	var gpu_ok := false
+	var gpu_state := "info"
 	if gpu_available and gpu_enabled:
 		# Tier 2 is DirectStorage's optimized GPU path; tier 1 is the shader
 		# path. The Details tab keeps the raw tier and queue type.
@@ -72,8 +78,10 @@ static func build_data(node: Node = null) -> Dictionary:
 		else:
 			gpu_label = "GPU active"
 		gpu_ok = true
+		gpu_state = "ok"
 	elif gpu_available:
 		gpu_label = "GPU off"
+		gpu_state = "warn"
 		warnings.append("GPU decompression is available but disabled")
 
 	var is_windows := OS.has_feature("windows")
@@ -82,53 +90,83 @@ static func build_data(node: Node = null) -> Dictionary:
 	var ds_supported := bool(drive.get("directstorage_supported", false))
 	var io_label := "Non-Windows"
 	var io_ok := not is_windows
+	var io_state := "info"
 	if is_windows:
 		io_ok = bypass and not forced
 		if forced:
 			io_label = "Buffered"
+			io_state = "warn"
 			warnings.append("Forced file buffering disables unbuffered DMA on res://")
 		elif bypass:
 			io_label = "BypassIO"
+			io_state = "ok"
 		elif ds_supported:
 			io_label = "No BypassIO"
+			io_state = "warn"
 			warnings.append("DirectStorage is supported but BypassIO is unavailable")
 		else:
 			io_label = "Standard I/O"
+			io_state = "warn"
 
 	var max_vram_mb := int(_call(cache, "get_max_vram_mb", 0))
 	var max_vram_bytes := max_vram_mb * 1024 * 1024
 	var cached_bytes := int(_call(cache, "get_cached_bytes", 0))
 	var max_entries := int(_call(cache, "get_max_entries", 0))
 	var cached_count := int(_call(cache, "get_cached_count", 0))
-	var cache_label := "no byte budget"
-	var cache_ok := true
-	if max_vram_bytes > 0:
-		cache_label = "%.0f / %.0f MiB" % [float(cached_bytes) / _MIB, float(max_vram_bytes) / _MIB]
-		cache_ok = float(cached_bytes) < float(max_vram_bytes) * 0.9
-		if not cache_ok:
-			warnings.append("Texture cache byte budget is nearly full")
-	if max_entries > 0 and float(cached_count) >= float(max_entries) * 0.9:
+	var byte_near_full := max_vram_bytes > 0 and float(cached_bytes) >= float(max_vram_bytes) * 0.9
+	var entry_near_full := max_entries > 0 and float(cached_count) >= float(max_entries) * 0.9
+	if byte_near_full:
+		warnings.append("Texture cache byte budget is nearly full")
+	if entry_near_full:
 		warnings.append("Texture cache entry limit is nearly full")
 
-	if bool(_call(errors, "has_error", false)):
-		warnings.append("DirectStorage error pending: " + str(_call(errors, "get_last_error", "")))
-	var fallbacks: Variant = cap.get("loader_cpu_fallbacks", {})
-	if fallbacks is Dictionary:
-		var fallback_total := 0
-		for key in fallbacks.keys():
-			fallback_total += int(fallbacks[key])
-		if fallback_total > 0:
-			warnings.append("%d CPU fallback load(s) recorded since start" % fallback_total)
+	var cache_label := ""
+	var cache_ok := not byte_near_full and not entry_near_full
+	var cache_state := "info"
+	if max_vram_bytes > 0:
+		cache_label = "%.0f / %.0f MiB" % [float(cached_bytes) / _MIB, float(max_vram_bytes) / _MIB]
+		cache_state = "warn" if (byte_near_full or entry_near_full) else "ok"
+	elif max_entries > 0:
+		cache_label = "%d / %d entries" % [cached_count, max_entries]
+		cache_state = "warn" if entry_near_full else "info"
+	else:
+		cache_label = "%d entries (no limit)" % cached_count
+		cache_state = "info"
+
+	var has_error := bool(_call(errors, "has_error", false))
+	var last_error := str(_call(errors, "get_last_error", ""))
+	if has_error:
+		warnings.append("DirectStorage error pending: " + last_error)
+
+	var fallbacks_variant: Variant = cap.get("loader_cpu_fallbacks", {})
+	var fallbacks: Dictionary = fallbacks_variant if fallbacks_variant is Dictionary else {}
+	var fallback_total := 0
+	for key in fallbacks.keys():
+		fallback_total += int(fallbacks[key])
+	if fallback_total > 0:
+		warnings.append("%d CPU fallback load(s) recorded since start" % fallback_total)
+
+	var frame_variant: Variant = _call(profiler, "get_frame_window_stats", {})
+	var frame: Dictionary = frame_variant if frame_variant is Dictionary else {}
+	var slice_stats: Dictionary = {}
+	if runtime_node != null and runtime_node.has_method("get_slice_stats"):
+		var slice_variant: Variant = runtime_node.call("get_slice_stats")
+		if slice_variant is Dictionary:
+			slice_stats = slice_variant
 
 	var status_data := {
 		"backend": backend,
 		"backend_ok": backend_ok,
+		"backend_state": backend_state,
 		"gpu": gpu_label,
 		"gpu_ok": gpu_ok,
+		"gpu_state": gpu_state,
 		"io": io_label,
 		"io_ok": io_ok,
+		"io_state": io_state,
 		"cache": cache_label,
 		"cache_ok": cache_ok,
+		"cache_state": cache_state,
 	}
 	var gauges := {
 		"cache_bytes": cached_bytes,
@@ -136,13 +174,114 @@ static func build_data(node: Node = null) -> Dictionary:
 		"cached_count": cached_count,
 		"max_entries": max_entries,
 	}
+	var summary := {
+		"init_status": status,
+		"init_status_name": _init_status_name(status),
+		"adapter_name": str(cap.get("adapter_name", "unavailable")),
+		"adapter_vendor": str(cap.get("adapter_vendor", "unavailable")),
+		"dedicated_vram_mb": int(cap.get("dedicated_vram_mb", 0)),
+		"shared_system_mb": int(cap.get("shared_system_mb", 0)),
+		"is_uma": bool(cap.get("is_uma", false)),
+		"sdk_version": str(cap.get("directstorage_version", "unavailable")),
+		"runtime_version": str(cap.get("runtime_version", "unavailable")),
+		"runtime_loaded": bool(cap.get("runtime_loaded", false)),
+		"drive_name": str(drive.get("drive", "")),
+		"drive_bus": str(drive.get("bus_type", "unknown")),
+		"drive_fs": str(drive.get("file_system", "unknown")),
+		"staging_mb": int(_call(ctx, "get_staging_buffer_size_mb", 0)),
+		"queue_capacity": int(_setting("dsgd_extension/queue_capacity", 0)),
+		"queue_depth": int(_call(profiler, "get_queue_depth", 0)),
+		"throughput_mbps": float(_call(profiler, "get_last_throughput_mbps", 0.0)),
+		"frame_active": bool(frame.get("active", false)),
+		"frame_before_ms": float(frame.get("mean_frame_before_usec", 0.0)) / 1000.0,
+		"frame_during_ms": float(frame.get("mean_frame_during_usec", 0.0)) / 1000.0,
+		"frame_windows": int(frame.get("completed_windows", 0)),
+		"slice_stats": slice_stats,
+		"gpu_loads": int(cap.get("loader_gpu_loads", 0)),
+		"cache_hits": int(cap.get("loader_cache_hits", 0)),
+		"cpu_fallback_total": fallback_total,
+		"cpu_fallbacks": fallbacks,
+		"has_error": has_error,
+		"last_error": last_error,
+	}
 	return {
 		"report": report,
 		"status": status_data,
 		"warnings": warnings,
 		"gauges": gauges,
+		"summary": summary,
 		"sections": sections,
 	}
+
+
+static func build_compact_report(node: Node = null) -> String:
+	var data := build_data(node)
+	var status: Dictionary = data.get("status", {})
+	var gauges: Dictionary = data.get("gauges", {})
+	var summary: Dictionary = data.get("summary", {})
+	var warnings: PackedStringArray = data.get("warnings", PackedStringArray())
+
+	var lines := PackedStringArray()
+	lines.append("Path: %s | %s | I/O: %s" % [
+		str(status.get("backend", "None")),
+		str(status.get("gpu", "CPU")),
+		str(status.get("io", "unknown")),
+	])
+
+	var cached_mib := float(gauges.get("cache_bytes", 0)) / _MIB
+	var max_vram_bytes := int(gauges.get("max_vram_bytes", 0))
+	var bytes_text := "%.1f MiB" % cached_mib
+	if max_vram_bytes > 0:
+		bytes_text += " / %.0f MiB" % (float(max_vram_bytes) / _MIB)
+	var cached_count := int(gauges.get("cached_count", 0))
+	var max_entries := int(gauges.get("max_entries", 0))
+	var count_text := "%d" % cached_count if max_entries <= 0 else "%d/%d" % [cached_count, max_entries]
+	lines.append("Cache: %s | %s entries" % [bytes_text, count_text])
+
+	lines.append("Queue: %d (cap %d) | Staging: %d MiB | %.1f MB/s" % [
+		int(summary.get("queue_depth", 0)),
+		int(summary.get("queue_capacity", 0)),
+		int(summary.get("staging_mb", 0)),
+		float(summary.get("throughput_mbps", 0.0)),
+	])
+
+	var frame_text := "Frame: %.2f ms (idle %.2f ms)" % [
+		float(summary.get("frame_during_ms", 0.0)),
+		float(summary.get("frame_before_ms", 0.0)),
+	]
+	var slice_stats: Dictionary = summary.get("slice_stats", {})
+	if not slice_stats.is_empty():
+		frame_text += " | Slices W:%d M:%d H:%d" % [
+			int(slice_stats.get("warm", 0)),
+			int(slice_stats.get("mild", 0)),
+			int(slice_stats.get("heavy", 0)),
+		]
+	lines.append(frame_text)
+
+	lines.append("Loads: %d GPU | %d hits | %d fallback" % [
+		int(summary.get("gpu_loads", 0)),
+		int(summary.get("cache_hits", 0)),
+		int(summary.get("cpu_fallback_total", 0)),
+	])
+
+	if not warnings.is_empty():
+		lines.append("Alert (%d): %s" % [warnings.size(), str(warnings[0])])
+	return "\n".join(lines) + "\n"
+
+
+static func _get_capability_report(ctx: Object) -> Dictionary:
+	var cap_variant: Variant = _call(ctx, "get_capability_report", {})
+	if cap_variant is Dictionary:
+		return cap_variant
+	return {}
+
+
+static func _get_drive_info(ctx: Object) -> Dictionary:
+	if ctx != null and ctx.has_method("get_drive_info"):
+		var drive_variant: Variant = ctx.call("get_drive_info", "res://")
+		if drive_variant is Dictionary:
+			return drive_variant
+	return {}
 
 
 static func _get_singletons() -> Dictionary:
@@ -166,20 +305,26 @@ static func _fmt_msec(usec: float) -> String:
 
 
 static func build_report(node: Node = null) -> String:
-	var lines := PackedStringArray()
 	var singletons := _get_singletons()
+	var ctx: Object = singletons.get("DSContext", null)
+	var cap: Dictionary = _get_capability_report(ctx)
+	var drive: Dictionary = _get_drive_info(ctx)
+	var runtime_node := _runtime_node(node)
+	return _build_report_from(singletons, cap, drive, runtime_node)
+
+
+static func _build_report_from(singletons: Dictionary, report: Dictionary, drive: Dictionary, runtime_node: Node) -> String:
+	var lines := PackedStringArray()
 	var ctx: Object = singletons.get("DSContext", null)
 	var profiler: Object = singletons.get("DSProfiler", null)
 	var cache: Object = singletons.get("DSTextureCache", null)
 	var errors: Object = singletons.get("DSErrorHandler", null)
-	var runtime_node := _runtime_node(node)
 
 	_section(lines, "1. Backend and runtime")
 	if ctx == null:
 		_add(lines, "DSContext singleton unavailable")
 	else:
-		var report: Variant = _call(ctx, "get_capability_report", {})
-		if report is Dictionary:
+		if not report.is_empty():
 			_add(lines, "active_backend: %s" % str(report.get("active_backend", "unavailable")))
 			var status := int(_call(ctx, "get_init_status", -1))
 			_add(lines, "init_status: %s (%d)" % [_init_status_name(status), status])
@@ -203,8 +348,7 @@ static func build_report(node: Node = null) -> String:
 	if ctx == null:
 		_add(lines, "DSContext singleton unavailable")
 	else:
-		var report: Variant = _call(ctx, "get_capability_report", {})
-		if report is Dictionary:
+		if not report.is_empty():
 			_add(lines, "adapter: %s (%s)" % [str(report.get("adapter_name", "unavailable")), str(report.get("adapter_vendor", "unavailable"))])
 			_add(lines, "dedicated_vram: %s" % _fmt_bytes(int(report.get("dedicated_vram_mb", 0)) * 1024 * 1024))
 			_add(lines, "shared_system: %s" % _fmt_bytes(int(report.get("shared_system_mb", 0)) * 1024 * 1024))
@@ -212,10 +356,7 @@ static func build_report(node: Node = null) -> String:
 			_add(lines, "is_cache_coherent_uma: %s" % str(report.get("is_cache_coherent_uma", false)))
 			_add(lines, "integrated_gpu_guess: %s" % str(report.get("integrated_gpu_guess", false)))
 			_add(lines, "software_adapter: %s" % str(report.get("software_adapter", false)))
-		var drive: Variant = {}
-		if ctx.has_method("get_drive_info"):
-			drive = ctx.call("get_drive_info", "res://")
-		if drive is Dictionary:
+		if not drive.is_empty():
 			_add(lines, "res:// drive: %s (%s, %s)" % [str(drive.get("drive", "")), str(drive.get("bus_type", "unknown")), str(drive.get("file_system", "unknown"))])
 			_add(lines, "directstorage_supported: %s" % str(drive.get("directstorage_supported", false)))
 			_add(lines, "bypassio_supported: %s" % str(drive.get("bypassio_supported", false)))
@@ -267,8 +408,7 @@ static func build_report(node: Node = null) -> String:
 	if ctx == null:
 		_add(lines, "DSContext singleton unavailable")
 	else:
-		var report: Variant = _call(ctx, "get_capability_report", {})
-		if report is Dictionary:
+		if not report.is_empty():
 			_add(lines, "loader_gpu_loads: %s" % str(report.get("loader_gpu_loads", 0)))
 			_add(lines, "loader_cache_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_cpu_fallbacks: %s" % str(report.get("loader_cpu_fallbacks", {})))
@@ -294,10 +434,7 @@ static func build_report(node: Node = null) -> String:
 		_add(lines, "last_error: %s" % str(_call(errors, "get_last_error", "")))
 		_add(lines, "note: only the last error is retained; use the Clear error button to acknowledge")
 
-	var out := ""
-	for line in lines:
-		out += line + "\n"
-	return out
+	return "\n".join(lines) + "\n"
 
 
 static func _call(obj: Object, method: String, fallback: Variant) -> Variant:
@@ -311,7 +448,7 @@ static func _setting(key: String, fallback: Variant) -> Variant:
 
 
 static func _runtime_node(node: Node) -> Node:
-	if node == null:
+	if node == null or not node.is_inside_tree():
 		return null
 	return node.get_node_or_null(_DSRUNTIME_PATH) as Node
 
