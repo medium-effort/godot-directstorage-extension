@@ -3017,12 +3017,18 @@ int DSPreloader::poll_completed(uint64_t p_tag, int p_max_items, uint32_t p_max_
 
 	uint64_t slice_bytes_processed = 0;
 	constexpr uint64_t kMaxBytesPerSlice = 64ULL * 1024ULL * 1024ULL; // 64 MiB slice cap
+	// start_usec is taken before the pending scan below. A slow scan or a
+	// scheduler preemption can consume the whole slice before this loop runs,
+	// so the first candidate is always examined: GPU completion is a constant
+	// 2 us and must not be stranded for a frame, and an oversized CPU entry is
+	// handed to the worker pool by the fit test further down, not built inline.
+	bool first_examined = false;
 
 	for (size_t ti = 0; ti < terminal_ids.size(); ++ti) {
 		if (p_max_items > 0 && processed >= p_max_items) {
 			break;
 		}
-		if (p_max_usec > 0 && Time::get_singleton()) {
+		if (first_examined && p_max_usec > 0 && Time::get_singleton()) {
 			uint64_t elapsed = Time::get_singleton()->get_ticks_usec() - start_usec;
 			if (elapsed >= p_max_usec) {
 				break;
@@ -3110,6 +3116,7 @@ int DSPreloader::poll_completed(uint64_t p_tag, int p_max_items, uint32_t p_max_
 		if (!found) {
 			continue;
 		}
+		first_examined = true;
 
 		if (t.is_gpu) {
 			complete_gpu_entry(t, cache, stored);

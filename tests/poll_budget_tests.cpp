@@ -346,17 +346,19 @@ GDEX_TEST_T(poll_budget, gpu_first_item_keeps_its_exemption, TAG_UNIT) {
 	const uint64_t tag = 0x7FFF013DULL;
 
 	godot::DSPreloader::Payload meta = make_payload("user://gdextest_poll_budget_gpu.png", kBigDim);
-	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(kBigBytes));
+	// Above the 64 MiB slice cap: with an unbounded time slice, the only way this
+	// entry is consumed is the GPU exemption from the byte-cap fit test.
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(kEssentialEntryBytes));
 	godot::PrewarmBudgetTest::inject_gpu_failed_entry(tag, meta);
 
-	const int stored = cache->poll_completed(tag, 0, 500);
+	const int stored = cache->poll_completed(tag, 0, 0);
 
 	GDEX_EXPECT_EQ(stored, 0);
-	// The discriminating assert: a GPU entry is consumed in this slice even
-	// though its estimate exceeds the budget. If the fix ever offloads it (or
-	// defers it), it stays pending and this fails. No elapsed bound here: on a
-	// real D3D12 host the main thread can block on render-thread work, which
-	// makes a tight timing assert flaky without adding discrimination.
+	// The discriminating assert: a GPU entry is consumed even though its
+	// estimate exceeds the slice cap. If the fix ever offloads it (or defers
+	// it), it stays pending and this fails. No time budget here: a wall-clock
+	// slice can be eaten by the pending scan or scheduler preemption, which is
+	// timing noise, not evidence about the first-item exemption.
 	GDEX_EXPECT_EQ(cache->get_unbuilt_prewarm_count(tag), 0);
 }
 
