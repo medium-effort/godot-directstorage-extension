@@ -4735,6 +4735,11 @@ GDEX_TEST_T(win32_remediation, sdk_locked_gpu_reinit_warning_and_cache_reset, TA
     if (!godot::Win32Backend::probe_system_support()) {
         GDEX_SKIP("DirectStorage runtime absent on this machine.");
     }
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    if (rs == nullptr || rs->get_rendering_device() == nullptr ||
+            rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver).");
+    }
     godot::DSContext *ds = godot::DSContext::get_singleton();
     if (ds == nullptr) {
         GDEX_SKIP("DSContext singleton absent: real extension not loaded in this fixture.");

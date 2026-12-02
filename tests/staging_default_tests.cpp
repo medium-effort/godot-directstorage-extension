@@ -21,6 +21,7 @@
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 
 #include <algorithm>
@@ -148,6 +149,11 @@ GDEX_TEST(staging_default, auto_tune_tiers_never_go_below_the_default) {
 }
 
 GDEX_TEST_T(staging_default, effective_value_reaches_the_factory, TAG_INTEGRATION) {
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	if (rs == nullptr || rs->get_rendering_device() == nullptr ||
+			rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+		GDEX_SKIP("D3D12 backend unavailable (headless or non-D3D12 driver).");
+	}
 	StagingScope scope;
 	GDEX_ASSERT_TRUE(scope.ds != nullptr && scope.ps != nullptr);
 	scope.apply(kDefaultMb, /*auto_tune=*/false);

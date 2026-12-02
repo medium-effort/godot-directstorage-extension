@@ -76,6 +76,12 @@
 
 namespace {
 
+bool has_live_d3d12_rendering_device() {
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    return rs != nullptr && rs->get_rendering_device() != nullptr &&
+            rs->get_current_rendering_driver_name().to_lower() == "d3d12";
+}
+
 constexpr int kGpuTexWidth = 64;
 constexpr int kGpuTexHeight = 64;
 constexpr int kGpuMipCount = 2;
@@ -604,6 +610,9 @@ GDEX_TEST_T(gpu_prewarm, dma_fills_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
     }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
     // Drop file handles an earlier suite may still have in flight before
     // staging: a previously loaded res://textures.dspkg cannot be removed or
     // replaced while a batch owns its handle (the copy reports success and the
@@ -726,6 +735,9 @@ GDEX_TEST_T(gpu_prewarm, dma_fills_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
 GDEX_TEST_T(gpu_prewarm, chunked_dma_fills_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
     }
     if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
         pre->shutdown_ds();
@@ -885,6 +897,9 @@ GDEX_TEST_T(gpu_prewarm, linear_formats_fill_vram_texture, TAG_INTEGRATION | TAG
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
     }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
     godot::DSContext *ds = require_singleton_context(ctx);
     if (!ds->initialize_ds() || !ds->is_initialized()) {
         GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
@@ -998,6 +1013,9 @@ GDEX_TEST_T(gpu_prewarm, bc7_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
     }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
     godot::DSContext *ds = require_singleton_context(ctx);
     if (!ds->initialize_ds() || !ds->is_initialized()) {
         GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
@@ -1086,6 +1104,9 @@ GDEX_TEST_T(gpu_prewarm, bc7_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
 GDEX_TEST_T(gpu_prewarm, bc6h_layered_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
     }
     godot::DSContext *ds = require_singleton_context(ctx);
     if (!ds->initialize_ds() || !ds->is_initialized()) {
@@ -1202,6 +1223,9 @@ GDEX_TEST_T(gpu_prewarm, bc6h_layered_fill_vram_texture, TAG_INTEGRATION | TAG_S
 GDEX_TEST_T(gpu_prewarm, chunked_bc7_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
     }
     godot::DSContext *ds = require_singleton_context(ctx);
     if (!ds->initialize_ds() || !ds->is_initialized()) {
@@ -1761,6 +1785,9 @@ GDEX_TEST_T(gpu_prewarm, npot_prewarm_reports_storage_dims, TAG_INTEGRATION | TA
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
     }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
     if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
         pre->shutdown_ds();
     }
@@ -1856,6 +1883,9 @@ GDEX_TEST_T(gpu_prewarm, npot_loader_render_thread_reports_storage_dims, TAG_INT
     if (!godot::ClassDB::class_exists("DSContext")) {
         GDEX_SKIP("DSContext class unavailable");
     }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
     if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
         pre->shutdown_ds();
     }
@@ -1903,6 +1933,9 @@ GDEX_TEST_T(gpu_prewarm, npot_loader_render_thread_reports_storage_dims, TAG_INT
 GDEX_TEST_T(gpu_prewarm, chunked_bcn_full_mip_chain_tail_mips_succeed, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext or DSTextureCache class unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
     }
     if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
         pre->shutdown_ds();
@@ -2039,6 +2072,9 @@ GDEX_TEST_T(gpu_prewarm, chunked_bcn_full_mip_chain_tail_mips_succeed, TAG_INTEG
 GDEX_TEST_T(gpu_prewarm, live_gpu_toggle_drains_unposted_chunks, TAG_INTEGRATION | TAG_SLOW) {
     if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
         GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
     }
     if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
         pre->shutdown_ds();

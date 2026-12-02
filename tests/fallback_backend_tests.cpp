@@ -477,3 +477,16 @@ GDEX_TEST_T(fallback_shutdown, submitted_request_result_survives_shutdown, TAG_U
     backend.shutdown();
     GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()), terminal);
 }
+
+// Direct lost-wakeup stress for FallbackBackend::initialize()/shutdown():
+// keeps the tightest possible window between worker spawn and stop-flag store
+// without DSContext ProjectSettings/cache/log overhead.
+GDEX_TEST_T(fallback_backend, repeated_initialize_shutdown_has_no_lost_wakeup, TAG_INTEGRATION) {
+    godot::FallbackBackend backend;
+    constexpr int kCycles = 100;
+    for (int i = 0; i < kCycles; ++i) {
+        GDEX_ASSERT_TRUE(backend.initialize());
+        backend.shutdown();
+        GDEX_EXPECT_TRUE(backend.is_batch_complete());
+    }
+}

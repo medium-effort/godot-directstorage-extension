@@ -739,7 +739,11 @@ GDEX_TEST_T(context_lifecycle, repeated_initialize_shutdown_has_no_lost_wakeup,
         }
     }
 
-    const int kCycles = is_fallback ? 100 : 50;
+    // The 100-cycle FallbackBackend lost-wakeup stress now runs directly in
+    // fallback_backend.repeated_initialize_shutdown_has_no_lost_wakeup; keep a
+    // 10-cycle DSContext smoke loop on SoftwareFallback to verify wrapper
+    // lifecycle without spending ~25s on redundant print/settings overhead.
+    const int kCycles = is_fallback ? 10 : 50;
     for (int i = 0; i < kCycles; ++i) {
         GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
         ds->call(godot::StringName("shutdown_ds"));

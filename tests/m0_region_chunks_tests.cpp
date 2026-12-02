@@ -103,6 +103,11 @@ GDEX_TEST_T(m0_region_chunks, row_range_upload, TAG_INTEGRATION | TAG_SLOW) {
 	(void)ctx;
 	GDEX_SKIP("M0 row-range probe is a Windows debug/dev-only seam.");
 #else
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+	if (rd == nullptr || rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+		GDEX_SKIP("D3D12 RenderingDevice unavailable (headless or non-D3D12 driver).");
+	}
 	godot::DSContext *ds = godot::DSContext::get_singleton();
 	if (ds == nullptr) {
 		GDEX_SKIP("DSContext singleton unavailable.");
@@ -144,12 +149,6 @@ GDEX_TEST_T(m0_region_chunks, row_range_upload, TAG_INTEGRATION | TAG_SLOW) {
 		GDEX_FAIL(std::string("staging buffer setting was not applied (got ") +
 				std::to_string(ds->get_staging_buffer_size_mb()) + " MiB)");
 		return;
-	}
-
-	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
-	godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	if (rd == nullptr) {
-		GDEX_SKIP("No RenderingDevice for the probe.");
 	}
 
 	ds->wait_for_completion(5000);
