@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ADDON_DIR = ROOT / "project" / "addons" / "directstorage_accelerator"
+COPYRIGHT_LINE_RE = re.compile(r"^Copyright\b.*\b20\d{2}\b.*\S+", re.IGNORECASE | re.MULTILINE)
 
 CPP_EXTS = {".h", ".hpp", ".c", ".cpp"}
 MIT_GD_NAMES = {
@@ -51,6 +53,8 @@ def main() -> int:
             errors.append("LICENSE still contains 'PLACEHOLDER LICENSE'")
         if "Exhibit B -" in mpl_text:
             errors.append("LICENSE must not contain Exhibit B")
+        if not COPYRIGHT_LINE_RE.search(mpl_text):
+            errors.append("LICENSE is missing a copyright statement with a year and holder")
 
     # 2. MIT LICENSE-MIT and addon mirror
     mit_bytes = check_identical_pair(
@@ -62,6 +66,8 @@ def main() -> int:
         mit_text = mit_bytes.decode("utf-8", errors="replace")
         if "MIT License" not in mit_text or "Permission is hereby granted, free of charge" not in mit_text:
             errors.append("LICENSE-MIT does not appear to be a valid MIT License file")
+        if not COPYRIGHT_LINE_RE.search(mit_text):
+            errors.append("LICENSE-MIT is missing a copyright statement with a year and holder")
 
     # 3. THIRD_PARTY_NOTICES.txt and addon mirror
     check_identical_pair(
