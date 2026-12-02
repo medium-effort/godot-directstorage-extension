@@ -60,6 +60,19 @@ dsgd_texture_pipeline::UnauthorizedReportDedup s_loader_unauth_dedup;
 // rather than blocking the load forever. The main/render-thread path uses 0.
 static constexpr uint32_t kThreadedLoaderAwaitPendingMs = 1000;
 
+void log_gpu_load_fallback(const String &p_cache_key, const String &p_failure_reason) {
+	Engine *engine = Engine::get_singleton();
+	const bool is_editor = engine != nullptr && engine->is_editor_hint();
+	if (is_editor && p_failure_reason.contains("synchronous batch submission is in progress")) {
+		UtilityFunctions::print("[DirectStorage] Editor preview loaded ", p_cache_key,
+				" via CPU fallback (another GPU batch was in progress; harmless during import).");
+		return;
+	}
+	const char *scope = is_editor ? "[editor]" : "[runtime]";
+	UtilityFunctions::push_warning("DSResourceFormatLoader ", scope, ": GPU texture load failed for ",
+			p_cache_key, " (", p_failure_reason, "); falling back to CPU decompression.");
+}
+
 // Loader-local archive-path cache. Has its own guard and generation and
 // shares no state with the preloader, so the sync and async queues stay
 // separate. Caches BOTH outcomes of the "res://textures.dspkg" probe
@@ -753,8 +766,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 							}
 						}
 					}
-					UtilityFunctions::push_warning("DSResourceFormatLoader: GPU texture load failed for ", p_cache_key,
-							" (", failure_reason, "); falling back to CPU decompression.");
+					log_gpu_load_fallback(p_cache_key, failure_reason);
 					note_fallback(DSContext::LOADER_FALLBACK_GPU_FAILED);
 				}
 			} else {
