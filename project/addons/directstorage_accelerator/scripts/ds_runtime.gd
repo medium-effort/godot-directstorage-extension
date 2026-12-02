@@ -79,6 +79,8 @@ signal scene_prewarm_progress(scene_tag: int, stage: String, progress: float)
 ## Fired once per `start_scene_prewarm()` tag when the chained texture prewarm
 ## + threaded scene load completes (`packed_scene` non-null) or is cancelled/fails (`null`).
 signal scene_prewarm_finished(scene_tag: int, scene_path: String, packed_scene: PackedScene)
+## Emitted only when the adaptive slice label changes ("warm" -> "mild" -> "heavy" and back).
+signal streaming_pressure_changed(label: String, ema_ms: float)
 
 enum _ScenePrewarmStage {
 	STAGE_TEXTURE_PREWARM,
@@ -108,6 +110,7 @@ var _frame_window_open: bool = false
 var _profiler: Object = null
 var _profiler_probed: bool = false
 var _has_frame_window: bool = false
+var _has_frame_window_stats: bool = false
 ## Set once the missing-stream-API warning has been emitted (avoids spamming).
 var _stream_api_missing_warned: bool = false
 ## Set once the missing-prewarm-progress-API warning has been emitted (avoids spamming).
@@ -598,6 +601,58 @@ func get_slice_stats() -> Dictionary:
 	return {"warm": _warm_slices, "mild": _mild_slices, "heavy": _heavy_slices, "label": _slice_label}
 
 
+## Applies a slice-label transition once and notifies game-side presets.
+func _update_pressure_label(new_label: String, ema_ms: float) -> void:
+	if new_label == _slice_label:
+		return
+	if _slice_debug:
+		print(LOG_PREFIX + "DSRuntime slice: %s -> %s (ema %.1f ms)" % [_slice_label, new_label, ema_ms])
+	_slice_label = new_label
+	streaming_pressure_changed.emit(new_label, ema_ms)
+
+
+## Pull snapshot for HUD/menus: frame-time health plus the active preset state.
+func get_streaming_health() -> Dictionary:
+	_ensure_profiler_probed()
+	var stats: Dictionary = get_slice_stats()
+	var gpu_ok: bool = false
+	if ClassDB.class_exists("DSContext"):
+		var ctx = Engine.get_singleton("DSContext")
+		if ctx != null and ctx.has_method("is_initialized") and ctx.is_initialized() and ctx.has_method("is_gpu_decompression_enabled"):
+			gpu_ok = bool(ctx.is_gpu_decompression_enabled())
+	var frame: Dictionary = {}
+	if _has_frame_window_stats and _profiler != null:
+		var raw: Variant = _profiler.call("get_frame_window_stats")
+		if raw is Dictionary:
+			frame = raw
+	return {
+		"label": stats.get("label", _slice_label),
+		"ema_ms": _slice_ema_ms,
+		"baseline_ms": _baseline_ema_ms,
+		"warm": int(stats.get("warm", 0)),
+		"mild": int(stats.get("mild", 0)),
+		"heavy": int(stats.get("heavy", 0)),
+		"background_pacing": is_background_pacing(),
+		"profile": get_streaming_profile(),
+		"gpu_decompression_enabled": gpu_ok,
+		"frame_window": frame,
+	}
+
+
+## Probes DSProfiler once; shared by the per-frame path and get_streaming_health().
+func _ensure_profiler_probed() -> void:
+	if _profiler_probed:
+		return
+	_profiler_probed = true
+	if not ClassDB.class_exists("DSProfiler"):
+		return
+	_profiler = Engine.get_singleton("DSProfiler")
+	if _profiler == null:
+		return
+	_has_frame_window = _profiler.has_method("record_frame") and _profiler.has_method("begin_load_window") and _profiler.has_method("end_load_window")
+	_has_frame_window_stats = _profiler.has_method("get_frame_window_stats")
+
+
 func _enter_tree() -> void:
 	# Provide an in-tree alias for legacy scripts querying /root/DSBatchManager:
 	if name == "DSRuntime":
@@ -1063,10 +1118,7 @@ func _process(delta: float) -> void:
 							slice_items = maxi(3, loading_items / 2)
 							slice_usec = 6000
 					slice_label = "warm"
-			if slice_label != _slice_label:
-				if _slice_debug:
-					print(LOG_PREFIX + "DSRuntime slice: %s -> %s (ema %.1f ms)" % [_slice_label, slice_label, _slice_ema_ms])
-				_slice_label = slice_label
+			_update_pressure_label(slice_label, _slice_ema_ms)
 			# Phase-2 GPU prewarm: in background mode, gate on GPU request
 			# completion and adaptive frame headroom; in loading-screen mode,
 			# pump multiple chunks per frame up to GPU_LOADING_PUMP_BUDGET_USEC.
@@ -1183,11 +1235,7 @@ func _process(delta: float) -> void:
 	# 4. Frame-time impact: sample every frame and bracket the streaming window
 	# with DSProfiler, so the before/during means cover exactly the frames the
 	# load occupies. Byte-throughput metrics cannot answer "did this hitch?".
-	if not _profiler_probed:
-		_profiler_probed = true
-		if ClassDB.class_exists("DSProfiler"):
-			_profiler = Engine.get_singleton("DSProfiler")
-			_has_frame_window = _profiler != null and _profiler.has_method("record_frame") and _profiler.has_method("begin_load_window") and _profiler.has_method("end_load_window")
+	_ensure_profiler_probed()
 	if _has_frame_window:
 		_profiler.record_frame(delta)
 		var streaming_active: bool = not _tracked_tags.is_empty() or not _scene_prewarms.is_empty() or ctx.has_stream_pending()

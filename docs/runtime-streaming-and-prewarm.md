@@ -133,7 +133,26 @@ DSPreloader.prewarm_gpu_async(deps)  # max_chunk_bytes = 0 auto-uses gpu_bg_defa
 | `cpu_bg_max_bytes` | 16 MiB | 32 MiB | 64 MiB |
 | `cpu_bg_max_bytes_per_call` | 16 MiB | 16 MiB | 16 MiB |
 
-Loading-screen throttles and the 16 MiB per-call CPU dispatch cap stay unchanged across presets because they protect the two-slot Win32 batch pipeline. Every value is clamped by `set_pacing_config()`; unknown keys are ignored with a warning. Changing profile clamps the active windows immediately but preserves frame-time EMA and tracked tags. The pressure signal / health snapshot is a separate workstream and is not part of this API.
+Loading-screen throttles and the 16 MiB per-call CPU dispatch cap stay unchanged across presets because they protect the two-slot Win32 batch pipeline. Every value is clamped by `set_pacing_config()`; unknown keys are ignored with a warning. Changing profile clamps the active windows immediately but preserves frame-time EMA and tracked tags.
+
+### Streaming Pressure Signal & Health Snapshot
+
+Same-VRAM GPUs of different generations finish GDeflate dispatches at very different rates. Instead of a GPU model table, react to the frame-time pressure `DSRuntime` already measures:
+
+```gdscript
+DSRuntime.set_background_pacing(true)
+DSRuntime.streaming_pressure_changed.connect(_on_streaming_pressure)
+
+func _on_streaming_pressure(label: String, ema_ms: float) -> void:
+    if label == "heavy":
+        DSRuntime.apply_streaming_profile(DSRuntime.StreamingProfile.PROFILE_SMOOTH)
+    elif label == "warm":
+        DSRuntime.apply_streaming_profile(DSRuntime.StreamingProfile.PROFILE_BALANCED)
+
+var health: Dictionary = DSRuntime.get_streaming_health()
+```
+
+`streaming_pressure_changed` fires only when the adaptive slice label changes between `"warm"`, `"mild"`, and `"heavy"`, never per frame. `get_streaming_health()` returns a fresh dictionary with `label`, `ema_ms`, `baseline_ms`, `warm`, `mild`, `heavy`, `background_pacing`, `profile`, `gpu_decompression_enabled`, and `frame_window`. Treat it as a pull snapshot for a HUD timer (roughly once per second), not a per-frame poll. `frame_window` is empty on extension builds without `DSProfiler.get_frame_window_stats()`. VRAM/UMA signals still govern cache and staging limits, and the extension never changes `disable_gpu_decompression` on the game's behalf.
 
 ### Off-Thread Discovery & Archive TOC Fast Path (`WorkerThreadPool` + `extra_scan_dirs`)
 

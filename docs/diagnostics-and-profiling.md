@@ -122,6 +122,8 @@ On `/root/DSRuntime`:
 - `set_slice_debug(enabled: bool)` - enables transition and drain-summary prints (`DSRuntime prewarm drained: warm=... mild=... heavy=...`). Off by default.
 - `reset_slice_stats()` - clears the per-batch `warm`/`mild`/`heavy` counters while preserving the learned idle frame-time baseline.
 - `get_slice_stats()` - returns `{"warm": int, "mild": int, "heavy": int, "label": String}`.
+- `streaming_pressure_changed(label: String, ema_ms: float)` - emitted only when that label changes, not per frame. Connect it in game code to switch `apply_streaming_profile()`; the extension never flips `disable_gpu_decompression` on its own.
+- `get_streaming_health()` - pull snapshot for a HUD timer: `label`, `ema_ms`, `baseline_ms`, `warm`, `mild`, `heavy`, `background_pacing`, `profile`, `gpu_decompression_enabled`, and `frame_window`. `frame_window` is the `DSProfiler.get_frame_window_stats()` dictionary (see section 1) or `{}` on builds without that method.
 
 ### In-Editor and Runtime Diagnostics UI
 
@@ -138,7 +140,7 @@ The **Overview** tab shows texture-cache residency gauges (cached bytes against 
 
 The dialog also has **Copy report** (copies the raw plain-text snapshot to the clipboard). On Godot 4.7+, it opens as a floating `EditorDock` with a **Dock to Right / Make Floating** toggle (and remembers its docked state across editor restarts); on Godot 4.3-4.6, it opens as a standalone `Window` with **Close** (`Esc`). The Details tab text is read-only, selectable with the mouse, and right-click copyable. It never changes engine state other than acknowledging an error on an explicit button press.
 
-For an in-game HUD inside the **game process**, either add the `DSGDDebugOverlay` node via **Create New Node (`Ctrl+A`)** or instance `res://addons/directstorage_accelerator/tools/ds_debug_overlay.tscn` (`Ctrl+Shift+A`). It is opt-in, starts in compact HUD mode anchored to the bottom-right, and refreshes on a 1 second Timer (not per frame) with no log spam. Press `F3` to show/hide, `F4` to toggle between Compact HUD and scrollable Full Details, and drag the title bar to reposition it. Runtime tuning knobs and streaming-pressure signals are not part of this UI; they are separate APIs.
+For an in-game HUD inside the **game process**, either add the `DSGDDebugOverlay` node via **Create New Node (`Ctrl+A`)** or instance `res://addons/directstorage_accelerator/tools/ds_debug_overlay.tscn` (`Ctrl+Shift+A`). It is opt-in, starts in compact HUD mode anchored to the bottom-right, and refreshes on a 1 second Timer (not per frame) with no log spam. Press `F3` to show/hide, `F4` to toggle between Compact HUD and scrollable Full Details, and drag the title bar to reposition it. Runtime tuning knobs and streaming-pressure signals remain separate GDScript APIs on `DSRuntime`; the overlay deliberately does not subscribe to them.
 
 ---
 

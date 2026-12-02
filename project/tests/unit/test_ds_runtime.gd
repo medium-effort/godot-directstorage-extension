@@ -19,10 +19,23 @@ var _finished: Array[int] = []
 var _runtime: Node = null
 var _saved_profile: int = -1
 var _saved_config: Dictionary = {}
+var _pressure_events: Array = []
+var _saved_label: String = "warm"
+var _saved_ema_ms: float = 0.0
+var _saved_baseline_ms: float = 0.0
+var _saved_ema_init: bool = false
+var _saved_baseline_init: bool = false
+var _saved_warm_slices: int = 0
+var _saved_mild_slices: int = 0
+var _saved_heavy_slices: int = 0
+var _saved_profiler: Object = null
+var _saved_profiler_probed: bool = false
+var _saved_has_frame_window_stats: bool = false
 
 
 func before_each() -> void:
 	_finished.clear()
+	_pressure_events.clear()
 	Helpers.ensure_clean_dir(PROBE_DIR)
 	_saved_profile = -1
 	_saved_config = {}
@@ -31,6 +44,18 @@ func before_each() -> void:
 		_saved_profile = int(rt.call("get_streaming_profile"))
 		var cfg: Dictionary = rt.call("get_pacing_config")
 		_saved_config = cfg.duplicate(true)
+	if rt != null:
+		_saved_label = str(rt.get("_slice_label"))
+		_saved_ema_ms = float(rt.get("_slice_ema_ms"))
+		_saved_baseline_ms = float(rt.get("_baseline_ema_ms"))
+		_saved_ema_init = bool(rt.get("_slice_ema_init"))
+		_saved_baseline_init = bool(rt.get("_baseline_init"))
+		_saved_warm_slices = int(rt.get("_warm_slices"))
+		_saved_mild_slices = int(rt.get("_mild_slices"))
+		_saved_heavy_slices = int(rt.get("_heavy_slices"))
+		_saved_profiler = rt.get("_profiler")
+		_saved_profiler_probed = bool(rt.get("_profiler_probed"))
+		_saved_has_frame_window_stats = bool(rt.get("_has_frame_window_stats"))
 
 
 func after_each() -> void:
@@ -40,6 +65,20 @@ func after_each() -> void:
 			rt.call("set_pacing_config", _saved_config)
 		if _saved_profile != PROFILE_CUSTOM:
 			rt.call("apply_streaming_profile", _saved_profile)
+	if rt != null:
+		rt.set("_slice_label", _saved_label)
+		rt.set("_slice_ema_ms", _saved_ema_ms)
+		rt.set("_baseline_ema_ms", _saved_baseline_ms)
+		rt.set("_slice_ema_init", _saved_ema_init)
+		rt.set("_baseline_init", _saved_baseline_init)
+		rt.set("_warm_slices", _saved_warm_slices)
+		rt.set("_mild_slices", _saved_mild_slices)
+		rt.set("_heavy_slices", _saved_heavy_slices)
+		rt.set("_profiler", _saved_profiler)
+		rt.set("_profiler_probed", _saved_profiler_probed)
+		rt.set("_has_frame_window_stats", _saved_has_frame_window_stats)
+		if rt.has_signal("streaming_pressure_changed") and rt.streaming_pressure_changed.is_connected(_on_streaming_pressure):
+			rt.streaming_pressure_changed.disconnect(_on_streaming_pressure)
 	if _runtime != null and _runtime.prewarm_finished.is_connected(_on_prewarm_finished):
 		_runtime.prewarm_finished.disconnect(_on_prewarm_finished)
 	if _runtime != null:
@@ -59,6 +98,10 @@ func after_each() -> void:
 
 func _on_prewarm_finished(tag: int) -> void:
 	_finished.append(tag)
+
+
+func _on_streaming_pressure(label: String, ema_ms: float) -> void:
+	_pressure_events.append([label, ema_ms])
 
 
 func _runtime_node() -> Node:
@@ -324,6 +367,105 @@ func test_profile_survives_pacing_toggle_and_slice_reset() -> void:
 	rt.call("reset_slice_stats")
 	assert_eq(int(rt.call("get_streaming_profile")), PROFILE_SMOOTH)
 	assert_eq(rt.call("get_pacing_config"), before)
+
+
+func test_streaming_pressure_signal_emits_only_on_real_transitions() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	_pressure_events.clear()
+	rt.streaming_pressure_changed.connect(_on_streaming_pressure)
+	rt._update_pressure_label("mild", 18.0)
+	rt._update_pressure_label("mild", 18.5)
+	rt._update_pressure_label("heavy", 42.0)
+	rt._update_pressure_label("heavy", 43.0)
+	rt._update_pressure_label("warm", 8.0)
+	assert_eq(_pressure_events.size(), 3, "one emission per real transition")
+	if _pressure_events.size() == 3:
+		assert_eq(_pressure_events[0], ["mild", 18.0])
+		assert_eq(_pressure_events[1], ["heavy", 42.0])
+		assert_eq(_pressure_events[2], ["warm", 8.0])
+	rt.streaming_pressure_changed.disconnect(_on_streaming_pressure)
+
+
+func test_get_streaming_health_contract() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	var health: Dictionary = rt.call("get_streaming_health")
+	assert_eq(health.size(), 10, "ten health keys exposed")
+	for key in ["label", "ema_ms", "baseline_ms", "warm", "mild", "heavy", "background_pacing", "profile", "gpu_decompression_enabled", "frame_window"]:
+		assert_true(health.has(key), "health has " + key)
+	assert_true(health["label"] in ["warm", "mild", "heavy"], "valid pressure label")
+	assert_true(health["ema_ms"] is float)
+	assert_true(health["baseline_ms"] is float)
+	assert_true(health["warm"] is int)
+	assert_true(health["mild"] is int)
+	assert_true(health["heavy"] is int)
+	assert_true(health["background_pacing"] is bool)
+	assert_true(health["profile"] is int)
+	assert_true(health["gpu_decompression_enabled"] is bool)
+	assert_true(health["frame_window"] is Dictionary)
+	_pressure_events.clear()
+	rt.streaming_pressure_changed.connect(_on_streaming_pressure)
+	rt.call("get_streaming_health")
+	assert_true(_pressure_events.is_empty(), "pull snapshot never emits pressure")
+	rt.streaming_pressure_changed.disconnect(_on_streaming_pressure)
+
+
+func test_streaming_health_reflects_internal_state() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	rt.set("_slice_ema_ms", 23.5)
+	rt.set("_baseline_ema_ms", 8.25)
+	rt.set("_warm_slices", 2)
+	rt.set("_mild_slices", 3)
+	rt.set("_heavy_slices", 4)
+	rt.call("apply_streaming_profile", PROFILE_SMOOTH)
+	var was_pacing: bool = bool(rt.call("is_background_pacing"))
+	rt.call("set_background_pacing", true)
+	var health: Dictionary = rt.call("get_streaming_health")
+	rt.call("set_background_pacing", was_pacing)
+	assert_eq(health["ema_ms"], 23.5)
+	assert_eq(health["baseline_ms"], 8.25)
+	assert_eq(health["warm"], 2)
+	assert_eq(health["mild"], 3)
+	assert_eq(health["heavy"], 4)
+	assert_eq(int(health["profile"]), PROFILE_SMOOTH)
+	assert_true(bool(health["background_pacing"]))
+	var ctx = Engine.get_singleton("DSContext")
+	if ctx != null and ctx.has_method("is_initialized") and ctx.is_initialized():
+		assert_eq(bool(health["gpu_decompression_enabled"]), bool(ctx.is_gpu_decompression_enabled()))
+
+
+func test_streaming_health_frame_window_is_empty_without_api() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	rt.set("_profiler_probed", true)
+	rt.set("_profiler", null)
+	rt.set("_has_frame_window_stats", false)
+	var health: Dictionary = rt.call("get_streaming_health")
+	assert_eq(health["frame_window"], {})
+
+
+func test_profile_and_slice_reset_do_not_emit_pressure() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	_pressure_events.clear()
+	rt.streaming_pressure_changed.connect(_on_streaming_pressure)
+	rt.call("apply_streaming_profile", PROFILE_FAST)
+	rt.call("set_pacing_config", {"gpu_bg_budget_usec": 1000})
+	rt.call("reset_slice_stats")
+	assert_true(_pressure_events.is_empty(), "profile/pacing/reset never emit pressure")
+	rt.streaming_pressure_changed.disconnect(_on_streaming_pressure)
 
 
 func _pump_requests_only(ctx: Object, tag: int) -> bool:
