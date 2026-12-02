@@ -199,6 +199,24 @@ def safe_copy_file(src_file, dst_file, dry_run=False):
             raise
 
 
+def is_copy_blocked(exc):
+    """Whether an OS error means the destination refuses the write right now.
+
+    A write-guarded addon (the benchmark applies an NTFS write/delete-deny ACL
+    to its DLLs and scripts) raises PermissionError/EACCES, and a Godot process
+    holding a destination DLL open raises a sharing violation. Both are
+    environmental: the artifacts are fine, the destination just cannot be
+    written at this instant. They are reported as skips, never as fatal target
+    errors, so a guarded mirror cannot cancel the whole build pipeline.
+    """
+    if isinstance(exc, PermissionError):
+        return True
+    code = getattr(exc, "winerror", None)
+    if code is None:
+        code = getattr(exc, "errno", None)
+    return code in (5, 13, 32)
+
+
 def file_contents_equal(left_path, right_path, chunk_size=1 << 20):
     """Byte-for-byte comparison, for when mtimes cannot be trusted."""
     with open(left_path, "rb") as left, open(right_path, "rb") as right:
@@ -232,9 +250,14 @@ def should_copy_file(src_file, dst_file, content_compare=False):
         return True
 
 
-def sync_changed_files(src_dir, dst_dir, file_filter=None, dry_run=False, log=None, content_compare=False):
-    """Copy files that are new, different in size, or newer; return the count."""
+def sync_changed_files(src_dir, dst_dir, file_filter=None, dry_run=False, log=None, content_compare=False, stats=None):
+    """Copy files that are new, different in size, or newer; return the count.
+
+    ``stats`` is an optional dict that accumulates ``blocked`` writes (refused
+    by an ACL or an open handle) separately from the successful-copy count.
+    """
     log = log or Log()
+    stats = stats if stats is not None else {}
     copied_count = 0
     for root, dirs, files in os.walk(src_dir):
         # The Godot import cache is never deployed.
@@ -243,7 +266,14 @@ def sync_changed_files(src_dir, dst_dir, file_filter=None, dry_run=False, log=No
         rel_path = os.path.relpath(root, src_dir)
         target_root = os.path.join(dst_dir, rel_path) if rel_path != "." else dst_dir
         if not dry_run:
-            os.makedirs(target_root, exist_ok=True)
+            try:
+                os.makedirs(target_root, exist_ok=True)
+            except Exception as exc:
+                if is_copy_blocked(exc):
+                    stats["blocked"] = stats.get("blocked", 0) + 1
+                    log.warn(f"destination directory is write-protected ({target_root}); skipped: {exc}")
+                    continue
+                raise
 
         for f in files:
             if f.startswith("~") or f.lower().endswith((".tmp", ".old")):
@@ -262,7 +292,11 @@ def sync_changed_files(src_dir, dst_dir, file_filter=None, dry_run=False, log=No
                     copied_count += 1
                     log.detail(f"copy {rel_file_path}")
                 except Exception as exc:
-                    log.warn(f"failed to copy {src_file} -> {dst_file}: {exc}")
+                    if is_copy_blocked(exc):
+                        stats["blocked"] = stats.get("blocked", 0) + 1
+                        log.warn(f"write-protected, skipped {rel_file_path}: {exc}")
+                    else:
+                        log.warn(f"failed to copy {src_file} -> {dst_file}: {exc}")
     return copied_count
 
 
@@ -369,6 +403,7 @@ class TargetResult:
         self.copied = 0
         self.src_target_path = ""
         self.src_copied = 0
+        self.blocked = 0
         self.error = ""
         self.attempted = True
 
@@ -440,17 +475,35 @@ def _sync_single_addon_target(addon_dir, target, log, dry_run, content_compare=F
         return result
 
     copy_filter = without_manifest(addon_files_filter) if content_compare else addon_files_filter
+    stats = {}
     try:
         if not dry_run:
-            os.makedirs(target, exist_ok=True)
+            try:
+                os.makedirs(target, exist_ok=True)
+            except Exception as exc:
+                if is_copy_blocked(exc):
+                    stats["blocked"] = stats.get("blocked", 0) + 1
+                    log.warn(f"addon target is write-protected ({target}); skipped: {exc}")
+                    return result
+                raise
         clean_excluded_files(target, addon_files_filter, dry_run, log)
-        result.copied = sync_changed_files(addon_dir, target, copy_filter, dry_run, log, content_compare)
-        result.synced = True
+        result.copied = sync_changed_files(addon_dir, target, copy_filter, dry_run, log, content_compare, stats)
+        result.blocked = int(stats.get("blocked", 0))
+        result.synced = result.blocked == 0
         state = "would copy" if dry_run else "copied"
         log.info(f"addon    : {state} {result.copied} file(s) -> {target}")
     except Exception as exc:
-        result.error = str(exc)
-        log.warn(f"addon target failed ({target}): {exc}")
+        if is_copy_blocked(exc):
+            result.blocked = max(1, int(stats.get("blocked", 0)))
+            log.warn(f"addon target is write-protected ({target}); skipped: {exc}")
+        else:
+            result.error = str(exc)
+            log.warn(f"addon target failed ({target}): {exc}")
+    if result.blocked:
+        log.warn(
+            f"addon    : {result.blocked} file(s) blocked in {target} (write-protected or locked). "
+            "This mirror was skipped; the build continues."
+        )
     return result
 
 
@@ -488,24 +541,32 @@ def sync_copyable_target(addon_dir, src_dir, env, log, dry_run, content_compare=
         return result
 
     copy_filter = without_manifest(addon_files_filter) if content_compare else addon_files_filter
+    stats = {}
     try:
         if not dry_run:
             os.makedirs(addon_target, exist_ok=True)
         clean_excluded_files(addon_target, addon_files_filter, dry_run, log)
-        result.copied = sync_changed_files(addon_dir, addon_target, copy_filter, dry_run, log, content_compare)
+        result.copied = sync_changed_files(addon_dir, addon_target, copy_filter, dry_run, log, content_compare, stats)
 
         if not dry_run:
             os.makedirs(src_target, exist_ok=True)
         clean_excluded_files(src_target, src_files_filter, dry_run, log)
-        result.src_copied = sync_changed_files(src_dir, src_target, src_files_filter, dry_run, log, content_compare)
+        result.src_copied = sync_changed_files(src_dir, src_target, src_files_filter, dry_run, log, content_compare, stats)
 
-        result.synced = True
+        result.blocked = int(stats.get("blocked", 0))
+        result.synced = result.blocked == 0
         state = "would copy" if dry_run else "copied"
         log.info(f"copyable : {state} {result.copied} addon file(s) -> {addon_target}")
         log.info(f"copyable : {state} {result.src_copied} src file(s) -> {src_target}")
+        if result.blocked:
+            log.warn(f"copyable : {result.blocked} file(s) blocked by write protection; mirror skipped, build continues")
     except Exception as exc:
-        result.error = str(exc)
-        log.warn(f"copyable target failed ({base}): {exc}")
+        if is_copy_blocked(exc):
+            result.blocked = max(1, int(stats.get("blocked", 0)))
+            log.warn(f"copyable target is write-protected ({base}); skipped: {exc}")
+        else:
+            result.error = str(exc)
+            log.warn(f"copyable target failed ({base}): {exc}")
     return result
 
 
@@ -518,17 +579,25 @@ def sync_test_target(project_dir, env, log, dry_run, content_compare=False):
         log.info("test     : skipped (SYNC_TEST_DIR is not configured)")
         return result
 
+    stats = {}
     try:
         if not dry_run:
             os.makedirs(target, exist_ok=True)
         copy_filter = without_manifest(lambda rel_path, filename: True) if content_compare else None
-        result.copied = sync_changed_files(project_dir, target, copy_filter, dry_run, log, content_compare)
-        result.synced = True
+        result.copied = sync_changed_files(project_dir, target, copy_filter, dry_run, log, content_compare, stats)
+        result.blocked = int(stats.get("blocked", 0))
+        result.synced = result.blocked == 0
         state = "would copy" if dry_run else "copied"
         log.info(f"test     : {state} {result.copied} file(s) -> {target}")
+        if result.blocked:
+            log.warn(f"test     : {result.blocked} file(s) blocked by write protection; mirror skipped, build continues")
     except Exception as exc:
-        result.error = str(exc)
-        log.warn(f"test target failed ({target}): {exc}")
+        if is_copy_blocked(exc):
+            result.blocked = max(1, int(stats.get("blocked", 0)))
+            log.warn(f"test target is write-protected ({target}); skipped: {exc}")
+        else:
+            result.error = str(exc)
+            log.warn(f"test target failed ({target}): {exc}")
     return result
 
 
@@ -778,7 +847,11 @@ def main(argv=None):
     if "addon" in targets:
         addon_results = [r for r in results if r.name == "addon" and r.synced and os.path.isdir(r.target_path)]
         for addon_result in addon_results:
-            orphans = find_orphans(addon_dir, addon_result.target_path)
+            try:
+                orphans = find_orphans(addon_dir, addon_result.target_path)
+            except Exception as exc:
+                log.warn(f"orphan scan skipped for {addon_result.target_path}: {exc}")
+                continue
             if orphans:
                 scope = f" in {addon_result.target_path}" if len(addon_results) > 1 else ""
                 log.info(f"orphaned file(s) in mirror{scope} ({len(orphans)}) - no longer in the addon:")
@@ -794,13 +867,15 @@ def main(argv=None):
     failed = list(dict.fromkeys(r.name for r in attempted if r.error))
     copied_total = sum(r.copied for r in attempted)
     src_total = sum(r.src_copied for r in attempted)
+    blocked_total = sum(r.blocked for r in attempted)
 
     if not attempted:
         log.info("no sync target configured (SYNC_TEST_DIR / SYNC_ADDON_COPYABLE_DIR / SYNC_ADDON_DIR)")
 
     print(
         f"[sync] SUMMARY targets={','.join(target_names)} "
-        f"copied={copied_total} src_copied={src_total} failed={','.join(failed) or 'none'}"
+        f"copied={copied_total} src_copied={src_total} blocked={blocked_total} "
+        f"failed={','.join(failed) or 'none'}"
         + (f" source={source_label}" if content_compare else ""),
         flush=True,
     )
