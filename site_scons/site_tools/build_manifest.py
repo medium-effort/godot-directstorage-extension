@@ -99,8 +99,8 @@ def _sha256_file(path):
         return None
 
 
-def _binary_source_id():
-    """Identity of the source state that produced a binary, or None.
+def _binary_source_state():
+    """Return (source id, binary sources clean), or None on git failure.
 
     HEAD alone is not enough: a dirty tree compiles uncommitted code, and two
     different dirty trees at the same commit must not compare equal. The diff is
@@ -108,6 +108,12 @@ def _binary_source_id():
     invalidate an otherwise matching pair. Untracked files contribute their path,
     not their content (their content is not in `git diff`), which still notices a
     file appearing or disappearing.
+
+    The clean flag answers a different question from the id: whether the binary
+    can be reproduced from its recorded commit. It is true only when both git
+    outputs for the binary-forming paths are empty. Consumers that gate official
+    results on a clean, published source snapshot should use this flag rather
+    than the repo-wide `dirty` status, which also trips on GDScript and docs.
     """
     try:
         def _git(*args):
@@ -119,12 +125,20 @@ def _binary_source_id():
             )
 
         head = _git("rev-parse", "HEAD").strip()
-        payload = head + "\n"
-        payload += _git("diff", "HEAD", "--binary", "--", *_BINARY_SOURCE_PATHS)
-        payload += _git("status", "--porcelain", "--untracked-files=all", "--", *_BINARY_SOURCE_PATHS)
-        return hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
+        diff_out = _git("diff", "HEAD", "--binary", "--", *_BINARY_SOURCE_PATHS)
+        status_out = _git("status", "--porcelain", "--untracked-files=all", "--", *_BINARY_SOURCE_PATHS)
+        payload = head + "\n" + diff_out + status_out
+        source_id = hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
+        clean = not diff_out.strip() and not status_out.strip()
+        return source_id, clean
     except Exception:
         return None
+
+
+def _binary_source_id():
+    """Backward-compatible source id only, or None on git failure."""
+    state = _binary_source_state()
+    return state[0] if state else None
 
 
 def _write():
@@ -162,7 +176,8 @@ def _write():
     except Exception:
         pass
 
-    source_id = _binary_source_id()
+    source_state = _binary_source_state()
+    source_id = source_state[0] if source_state else None
 
     status = "FAILED" if failures else "SUCCESS"
 
@@ -255,8 +270,9 @@ def _write():
     # time zone belongs to a different machine.
     curr_entry["last_built_unix"] = int(build_finish_time.timestamp())
     curr_entry["last_dirty"] = is_dirty
-    if source_id:
+    if source_state:
         curr_entry["source_id"] = source_id
+        curr_entry["binary_sources_clean"] = source_state[1]
     curr_entry["last_build_duration_seconds"] = duration_seconds
 
     # Per-target "built in this run" test instead of the run-global status: a
