@@ -2036,4 +2036,98 @@ GDEX_TEST_T(gpu_prewarm, chunked_bcn_full_mip_chain_tail_mips_succeed, TAG_INTEG
     GDEX_EXPECT_TRUE(loader_rd.is_valid());
 }
 
+GDEX_TEST_T(gpu_prewarm, live_gpu_toggle_drains_unposted_chunks, TAG_INTEGRATION | TAG_SLOW) {
+    if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
+        GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (godot::DSContext *pre = godot::DSContext::get_singleton()) {
+        pre->shutdown_ds();
+    }
+    godot::DSContext *ds = require_singleton_context(ctx);
+    if (!ds->initialize_ds() || !ds->is_initialized()) {
+        GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
+    }
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    godot::DSTextureCache *cache = new_test_cache(ctx);
+    godot::DSPreloader::shutdown();
+
+    const char *dstex_path = "user://gdextest_gpu_live_toggle.dstex";
+    const char *dspkg_path = "user://gdextest_gpu_live_toggle.dspkg";
+    const char *virtual_path = "res://gdextest_gpu_live_toggle.png";
+    const char *control_path = "res://gdextest_gpu_live_toggle_ctl.png";
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    if (ps != nullptr) {
+        ps->set_setting("dsgd_extension/force_archive_resolution", true);
+    }
+    cache->set_background_pacing(true);
+    ds->set_stream_background_pacing(true);
+    ctx.add_teardown([ds, cache, ps]() {
+        if (ps != nullptr) {
+            ps->set_setting("dsgd_extension/force_archive_resolution", false);
+        }
+        cache->set_background_pacing(false);
+        ds->set_stream_background_pacing(false);
+        ds->shutdown_ds();
+        remove_abs("res://textures.dspkg");
+        remove_abs("user://gdextest_gpu_live_toggle.dstex");
+        remove_abs("user://gdextest_gpu_live_toggle.dspkg");
+        godot::DSPreloader::shutdown();
+    });
+    if (!stage_gpu_dspkg(dstex_path, dspkg_path, virtual_path, control_path)) {
+        GDEX_ABORT_TEST("textures.dspkg staging failed");
+    }
+
+    // Two entries, one chunk each. In background pacing mode a single pump
+    // posts at most one chunk, so the second is still queued when we toggle.
+    godot::PackedStringArray paths;
+    paths.push_back(godot::String(virtual_path));
+    paths.push_back(godot::String(control_path));
+    const uint64_t tag = cache->prewarm_gpu_async(paths, 1, true);
+    GDEX_ASSERT_TRUE(tag != 0);
+    cache->pump_gpu_prewarm();
+
+    // Preset change while an unposted chunk is still waiting.
+    ds->set_disable_gpu_decompression(true);
+
+    const uint64_t deadline = godot::Time::get_singleton()->get_ticks_msec() + 20000;
+    bool settled = false;
+    try {
+        settled = drive_prewarm_to_settled(ds, cache, tag, deadline);
+    } catch (const std::exception &e) {
+        GDEX_FAIL(std::string("drive loop threw: ") + e.what());
+    } catch (...) {
+        GDEX_FAIL("drive loop threw an unknown exception.");
+    }
+    if (!settled) {
+        godot::Vector2i progress = ds->get_prewarm_progress(tag);
+        GDEX_FAIL(std::string("GPU prewarm tag wedged after live toggle (done=") +
+                std::to_string(progress.x) + ", total=" + std::to_string(progress.y) + ").");
+    }
+    GDEX_EXPECT_EQ(godot::DSPreloader::get_unbuilt_prewarm_count(tag), 0);
+    // The first chunk (virtual_path) was posted before the toggle and may
+    // legitimately complete on GPU. The second chunk (control_path) is the one
+    // that was still queued when routing was disabled.
+    godot::Ref<godot::Texture2D> no_gpu = cache->get_cached(
+            godot::String(control_path), godot::DSTextureCache::CACHE_MODE_REUSE);
+    GDEX_EXPECT_TRUE(no_gpu.is_null());
+
+    // Subsequent load must take the CPU path and record the reason.
+    godot::Ref<godot::DSResourceFormatLoader> loader;
+    loader.instantiate();
+    GDEX_ASSERT_TRUE(loader.is_valid());
+    godot::Dictionary cap_before = ds->get_capability_report();
+    godot::Dictionary fb_before = cap_before.get("loader_cpu_fallbacks", godot::Dictionary());
+    const int64_t gpu_disabled_before = static_cast<int64_t>(fb_before.get("gpu_disabled", 0));
+    godot::Variant result = loader->_load(godot::String(control_path), godot::String(""), false,
+            godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+    godot::Ref<godot::Texture2D> cpu_tex(result);
+    GDEX_ASSERT_TRUE(cpu_tex.is_valid());
+    godot::Dictionary cap_after = ds->get_capability_report();
+    godot::Dictionary fb_after = cap_after.get("loader_cpu_fallbacks", godot::Dictionary());
+    const int64_t gpu_disabled_after = static_cast<int64_t>(fb_after.get("gpu_disabled", 0));
+    GDEX_EXPECT_GT(gpu_disabled_after, gpu_disabled_before);
+}
+
 

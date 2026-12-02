@@ -2061,17 +2061,32 @@ void DSPreloader::pump_gpu_prewarm() {
 		std::lock_guard<std::mutex> lock(state().mutex);
 		State &s = state();
 		DSContext *ctx = DSContext::get_singleton();
-		while (!s.gpu_chunks.empty() && ctx != nullptr && ctx->is_tag_cancelled(s.gpu_chunks.front().tag)) {
-			GpuChunk dead_chunk = s.gpu_chunks.front();
-			s.gpu_chunks.pop_front();
-			for (size_t i = 0; i < dead_chunk.items.size(); ++i) {
-				std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(dead_chunk.items[i].pending_id);
+		// Cancellation and a live GPU-routing change both leave chunks that
+		// were never posted to the render thread. Drain them with the same
+		// shortfall accounting so is_prewarm_complete() can never wait on work
+		// that no backend will ever finish.
+		auto drain_unposted_chunk = [&](const GpuChunk &p_chunk) {
+			for (size_t i = 0; i < p_chunk.items.size(); ++i) {
+				std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(p_chunk.items[i].pending_id);
 				if (it != s.pending.end()) {
 					it->second.gpu_failed = true;
 				}
-				count_gpu_shortfall(ctx, dead_chunk.tag,
-						count_gpu_requests_for_payload(dead_chunk.items[i].meta));
+				count_gpu_shortfall(ctx, p_chunk.tag,
+						count_gpu_requests_for_payload(p_chunk.items[i].meta));
 			}
+		};
+		while (!s.gpu_chunks.empty() && ctx != nullptr && ctx->is_tag_cancelled(s.gpu_chunks.front().tag)) {
+			GpuChunk dead_chunk = s.gpu_chunks.front();
+			s.gpu_chunks.pop_front();
+			drain_unposted_chunk(dead_chunk);
+		}
+		// is_gpu_prewarm_available() gates NEW admission only. Chunks already
+		// posted are drained by process_gpu_chunk_on_render_thread(); chunks
+		// still queued here must be failed now, or the tag wedges forever.
+		while (ctx != nullptr && !is_gpu_prewarm_available() && !s.gpu_chunks.empty()) {
+			GpuChunk dead_chunk = s.gpu_chunks.front();
+			s.gpu_chunks.pop_front();
+			drain_unposted_chunk(dead_chunk);
 		}
 		const size_t max_in_flight_chunks = s.background_pacing.load(std::memory_order_relaxed) ? 4 : 8;
 		if (s.gpu_posted_chunks.size() < max_in_flight_chunks && !s.gpu_chunks.empty() && is_gpu_prewarm_available()) {
