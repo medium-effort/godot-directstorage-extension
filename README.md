@@ -108,6 +108,7 @@ The DirectStorage runtime DLLs are installed under `bin/x64/` or `bin/arm64/` to
 - [x] Windows on ARM support (build, CI, and a WARP backend-init smoke are in place; GPU decompression and hardware behavior on ARM64 remain untested)
 - [x] Support Embed PCK binary format (desktop; `textures.dspkg` stays a standalone file beside the executable; the pack scan reports `status=unverified` when the executable cannot be resolved)
 - [x] Zstd asset compression export for MacOS/Linux for faster CPU decompression
+- [ ] Support mip-level texture streaming (Godot 4.8.x)
 - [ ] Full on GPU Zstd decompression support (DirectStorage 1.4)
 
 ## Contributing

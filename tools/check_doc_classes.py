@@ -5,7 +5,10 @@ tools/check_doc_classes.py
 Automates verification of Godot class documentation. C++ GDExtension bindings are
 checked against hand-written doc_classes XML; GDScript class_name classes are
 checked against their ## doc comments, which are the documentation source Godot
-reads for script classes, so no XML doc is required for them. Detects:
+reads for script classes, so no XML doc is required for them. The exception is
+EditorImportPlugin scripts: Godot does not surface script docs in the Import
+dock, so those keep an XML doc whose import-option members are synced against
+the script's _get_import_options. Detects:
   - Undocumented or obsolete methods, properties, signals, and constants
   - Signature drift (parameter count, names, default values, qualifiers)
   - Property setter/getter mismatches
@@ -103,6 +106,7 @@ class ClassInfoDef:
     description: str = ""
     methods: Dict[str, MethodInfoDef] = field(default_factory=dict)
     properties: Dict[str, PropertyInfoDef] = field(default_factory=dict)
+    import_options: Dict[str, PropertyInfoDef] = field(default_factory=dict)
     signals: Dict[str, SignalInfoDef] = field(default_factory=dict)
     constants: Dict[str, ConstantInfoDef] = field(default_factory=dict)
     xml_path: Optional[str] = None
@@ -428,14 +432,17 @@ class GDScriptParser:
         class_name = None
         inherits = ""
 
-        # First pass: find class_name
+        # First pass: find class_name and a top-level extends, which may be on
+        # the same line or on a later line of its own.
         for line in lines:
+            if line.startswith((" ", "\t")):
+                continue
             line_str = line.strip()
             cn_match = re.match(r"^class_name\s+([A-Za-z0-9_]+)(?:\s+extends\s+([A-Za-z0-9_]+))?", line_str)
             if cn_match:
                 class_name = cn_match.group(1)
                 inherits = cn_match.group(2) or ""
-                break
+                continue
             ext_match = re.match(r"^extends\s+([A-Za-z0-9_]+)", line_str)
             if ext_match and not inherits:
                 inherits = ext_match.group(1)
@@ -473,14 +480,15 @@ class GDScriptParser:
         classes[class_name] = cdef
 
         full_script = "".join(lines)
-        # If class implements _get_import_options, extract options as properties
+        # If class implements _get_import_options, extract its option names for
+        # the importer XML sync check. These are importer options, not script
+        # properties, so they stay separate from cdef.properties.
         if "_get_import_options" in full_script:
             import_opts = re.findall(r'"name":\s*"([^"]+)"', full_script)
             for opt_name in import_opts:
-                cdef.properties[opt_name] = PropertyInfoDef(
+                cdef.import_options[opt_name] = PropertyInfoDef(
                     name=opt_name,
                     class_name=class_name,
-                    description="Documented by the option dictionary in _get_import_options.",
                 )
 
         # Second pass: methods, properties, signals, constants
@@ -777,10 +785,25 @@ class DocValidator:
             xml_c = self.xml_classes.get(cname)
 
             if code_c and code_c.is_gdscript:
-                # GDScript classes take their documentation from ## comments in the
-                # script itself. Godot generates editor help from those comments,
-                # so a doc_classes XML entry is neither required nor checked here.
-                self._validate_gdscript_class(code_c)
+                if self._is_importer_class(code_c):
+                    # Godot does not show script docs for custom importers in the
+                    # Import dock, so these keep an XML doc synced to the script's
+                    # _get_import_options instead of relying on ## comments.
+                    if not xml_c:
+                        self.issues.append(Issue(
+                            severity="WARNING",
+                            code="MISSING_IMPORTER_DOC",
+                            class_name=cname,
+                            item_name=cname,
+                            message=f"Importer '{cname}' is defined in {code_c.source_path} but has no XML doc in doc_classes/.",
+                            file_path=code_c.source_path,
+                        ))
+                    else:
+                        self._validate_importer_doc(code_c, xml_c)
+                else:
+                    # Godot generates editor help for script classes from their ##
+                    # comments, so no XML doc is required or checked here.
+                    self._validate_gdscript_class(code_c)
                 continue
 
             if not xml_c and code_c:
@@ -810,6 +833,70 @@ class DocValidator:
             self._validate_class(code_c, xml_c, changed_lines)
 
         return self.issues
+
+    def _is_importer_class(self, code_c: ClassInfoDef) -> bool:
+        seen: Set[str] = set()
+        current = code_c
+        for _ in range(8):
+            if current is None or current.name in seen:
+                return False
+            seen.add(current.name)
+            if current.inherits in ("EditorImportPlugin", "ResourceImporter"):
+                return True
+            current = self.code_classes.get(current.inherits)
+        return False
+
+    def _validate_importer_doc(self, code_c: ClassInfoDef, xml_c: ClassInfoDef):
+        if not xml_c.brief_description:
+            self.issues.append(Issue(
+                severity="WARNING",
+                code="EMPTY_BRIEF_DESC",
+                class_name=code_c.name,
+                item_name=code_c.name,
+                message=f"Importer '{code_c.name}' has empty <brief_description> in XML.",
+                file_path=xml_c.xml_path,
+            ))
+        if not xml_c.description:
+            self.issues.append(Issue(
+                severity="WARNING",
+                code="EMPTY_CLASS_DESC",
+                class_name=code_c.name,
+                item_name=code_c.name,
+                message=f"Importer '{code_c.name}' has empty <description> in XML.",
+                file_path=xml_c.xml_path,
+            ))
+
+        script_options = set(code_c.import_options)
+        xml_options = set(xml_c.properties)
+
+        for name in sorted(script_options - xml_options):
+            self.issues.append(Issue(
+                severity="WARNING",
+                code="MISSING_IMPORTER_OPTION_DOC",
+                class_name=code_c.name,
+                item_name=name,
+                message=f"Import option '{name}' in {code_c.source_path} has no <member> in {os.path.basename(xml_c.xml_path)}.",
+                file_path=xml_c.xml_path,
+            ))
+        for name in sorted(xml_options - script_options):
+            self.issues.append(Issue(
+                severity="WARNING",
+                code="OBSOLETE_IMPORTER_OPTION_DOC",
+                class_name=code_c.name,
+                item_name=name,
+                message=f"XML documents import option '{name}' but the importer script no longer defines it.",
+                file_path=xml_c.xml_path,
+            ))
+        for name in sorted(script_options & xml_options):
+            if not xml_c.properties[name].description:
+                self.issues.append(Issue(
+                    severity="WARNING",
+                    code="EMPTY_PROPERTY_DESC",
+                    class_name=code_c.name,
+                    item_name=name,
+                    message=f"Import option '{name}' has empty description in XML.",
+                    file_path=xml_c.xml_path,
+                ))
 
     def _validate_gdscript_class(self, code_c: ClassInfoDef):
         if not code_c.description:

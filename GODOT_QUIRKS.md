@@ -1,6 +1,6 @@
 # Godot Architectural Quirks, Edge Cases & Real-World Lessons
 
-Last updated: 26 November 2026
+Last updated: 02 December 2026
 
 Sourced from Godot 4.7 docs and source code.
 
@@ -63,6 +63,8 @@ This CPU memory pathway decompressing into [ImageTexture](https://docs.godotengi
 
 ### Correction (2026-10-07): the Gate Passes on the Main Thread
 `RenderingServer::is_on_render_thread()` returns `Thread::get_caller_id() == server_thread` (`servers/rendering/rendering_server_default.h:1212`), and `server_thread` initializes to `Thread::MAIN_ID` (`rendering_server_default.h:82`) — so the gate is TRUE on the main thread and only worker/foreign threads divert. Proven by `project/headless_tests/test_thread_affinity.gd` (windowed D3D12, GTX 1050 Ti): a main-thread sync `ResourceLoader.load()` executed the GPU branch end-to-end (GDeflate dispatch, `STATUS_COMPLETED`, byte-exact mip 0/1 readback), while `load_threaded_request(use_sub_threads=true)` diverted to `ImageTexture` in 0ms. ARCH-01's "100% dead code" verdict therefore applies to worker-thread loads only. The gate above stays as written — it passes main, diverts workers.
+
+The main-thread note applies only to `thread_model = 1` (Safe); under `2` (Separate) main is off-render (see Q89).
 
 ---
 
@@ -2142,4 +2144,17 @@ await get_tree().process_frame
 ```
 
 Implemented in `project/demo/editor_scripts/generate_demo_assets_tool.gd` (alongside setting `detect_3d/compress_to = 0` on generated Vanilla `.import` sidecars in `demo_asset_generator.gd` so saving 3D scenes does not trigger a second reimport). Related: Q74, Q47.
+
+## 89. Separate Thread Model Hides GPU Path From Sync Load
+
+### The Engine Reality
+`rendering/driver/threads/thread_model = 1` (Safe, the 4.7 default) runs rendering on the main thread, so `RenderingServer::is_on_render_thread()` is true there. Setting it to `2` (Separate) moves rendering to its own thread and the same call returns false on main. `DSResourceFormatLoader::_load_texture_payload()` gates GPU DirectStorage decompression on `rs->is_on_render_thread()` (`src/integration/ds_resource_format_loader.cpp:622-626`) and records `LOADER_FALLBACK_SEPARATE_THREAD`. godot-proposals#14578 proposes making Separate the default for new projects, with Safe as the fallback.
+
+### The Trap / Symptom
+Set the project setting to `2`, call `load("res://texture.dstex")` from `_ready()`, and the loader records `LOADER_FALLBACK_SEPARATE_THREAD` instead of a GPU load. A DSGD-committed project therefore loses GPU decompression silently, with no error. Upstream reports under Separate also mention texture_2d errors and non-deterministic `call_on_render_thread` timing; making the current default switch would turn this from an opt-in edge case into the common path.
+
+### The Rule
+Never assume a main-thread `load()` reaches the GPU DirectStorage path under `rendering/driver/threads/thread_model = 2` (Separate); `is_on_render_thread()` is false on main there and `_load_texture_payload()` takes `LOADER_FALLBACK_SEPARATE_THREAD`. Safe (1, default) is unaffected.
+
+Fail closed with a clear diagnostic or route GPU loads through the prewarm path / `DSGD.load_async()` under Separate; never post one blocking `call_on_render_thread` per load (Q02). Related: Q02, Q25, Q09.
 
