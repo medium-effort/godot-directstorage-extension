@@ -217,15 +217,24 @@ String DSPreloader::resolve_archive_path() {
 		return String();
 	}
 
+	const String archive_filename = dsgd_texture_pipeline::resolve_configured_archive_filename();
+	bool name_changed = false;
 	{
 		std::lock_guard<std::mutex> lock(state().archive_mutex);
 		State &s = state();
 		if (s.resolved_archive_probed) {
-			return s.resolved_archive_path;
+			if (s.resolved_archive_filename == archive_filename) {
+				return s.resolved_archive_path;
+			}
+			name_changed = true;
 		}
 	}
+	if (name_changed) {
+		// dsgd_extension/archive_name changed at runtime. Drop the old
+		// resolution and the headers read from it, then re-probe below.
+		rescan_archive();
+	}
 
-	const String archive_filename = dsgd_texture_pipeline::resolve_configured_archive_filename();
 	const String logical = "res://" + archive_filename;
 
 	String found;
@@ -241,6 +250,7 @@ String DSPreloader::resolve_archive_path() {
 		State &s = state();
 		if (!s.resolved_archive_probed) {
 			s.resolved_archive_path = found;
+			s.resolved_archive_filename = archive_filename;
 			s.resolved_archive_probed = true;
 		} else {
 			found = s.resolved_archive_path;
@@ -253,6 +263,7 @@ void DSPreloader::rescan_archive() {
 	std::lock_guard<std::mutex> lock(state().archive_mutex);
 	State &s = state();
 	s.resolved_archive_path = String();
+	s.resolved_archive_filename = String();
 	s.resolved_archive_probed = false;
 	s.archive_generation++;
 	// Archive set may have changed: dstex files (re)imported alongside the
@@ -3297,6 +3308,7 @@ void DSPreloader::shutdown() {
 		// copied while the module was live (or between sessions) must be
 		// re-probed on the next prewarm instead of serving a stale miss.
 		state().resolved_archive_path = String();
+		state().resolved_archive_filename = String();
 		state().resolved_archive_probed = false;
 		state().archive_generation++;
 		// Teardown must not serve stale headers next session: bump the header

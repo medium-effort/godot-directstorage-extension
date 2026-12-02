@@ -384,8 +384,10 @@ private:
 		// the empty miss (false-fast: zero FileAccess::file_exists probes
 		// on repeat unresolvable-path prewarms). Invalidated by
 		// rescan_archive() / shutdown() via resolved_archive_probed=false
-		// + generation bump.
+		// + generation bump. Keyed by the configured archive_name so a
+		// runtime rename re-probes instead of serving the old archive.
 		String resolved_archive_path;
+		String resolved_archive_filename;
 		bool resolved_archive_probed = false;
 		uint64_t archive_generation = 0;
 		// Enqueue fast-path header cache (positive entries + failure

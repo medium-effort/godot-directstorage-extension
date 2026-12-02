@@ -3,6 +3,7 @@
 
 #include "core/ds_context.h"
 #include "core/ds_request.h"
+#include "formats/dspkg_format.h"
 #include "formats/dstex_format.h"
 #include "integration/ds_preloader.h"
 #include "integration/ds_texture_cache.h"
@@ -14,6 +15,7 @@
 #include <godot_cpp/core/memory.hpp>
 
 #include <godot_cpp/classes/dir_access.hpp>
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -23,6 +25,7 @@
 #include <godot_cpp/variant/vector2i.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
@@ -1479,4 +1482,107 @@ GDEX_TEST_T(preloader_gpu, one_slice_array_is_not_gpu_eligible, TAG_UNIT) {
 	payload.mip_uncompressed_sizes.push_back(16384);
 	payload.layered = true;
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(payload));
+}
+
+// --- Runtime archive_name changes must reach the async preloader too ------------
+
+namespace {
+
+bool write_renamed_test_dstex(const godot::String &p_path, int p_width) {
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	godot::PackedByteArray data;
+	data.resize(p_width * 4 * 4);
+	for (int i = 0; i < data.size(); ++i) {
+		data[i] = static_cast<uint8_t>(i & 0xFF);
+	}
+	return writer.is_valid() && writer->write_to_file(p_path, data, p_width, 4,
+			godot::Image::FORMAT_RGBA8, 1, 1) == godot::OK;
+}
+
+bool build_renamed_test_archive(const godot::String &p_path, const godot::String &p_dstex,
+		const godot::String &p_virtual) {
+	(void)godot::DirAccess::remove_absolute(p_path);
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	if (builder.is_null() || builder->create(p_path) != godot::OK ||
+			builder->add_texture(p_virtual, p_dstex) != godot::OK || builder->finalize() != godot::OK) {
+		return false;
+	}
+	godot::Ref<godot::DSPkg> verify;
+	verify.instantiate();
+	return verify.is_valid() && verify->open(p_path) == godot::OK && verify->has_texture(p_virtual);
+}
+
+void reinit_ds_for_archive_rename() {
+	godot::Engine *engine = godot::Engine::get_singleton();
+	if (engine == nullptr || !engine->has_singleton(godot::StringName("DSContext"))) {
+		return;
+	}
+	godot::Object *ds = engine->get_singleton(godot::StringName("DSContext"));
+	if (ds != nullptr) {
+		ds->call(godot::StringName("shutdown_ds"));
+		ds->call(godot::StringName("initialize_ds"));
+	}
+}
+
+} // namespace
+
+GDEX_TEST_T(preloader_archive, runtime_name_change_is_observed, TAG_INTEGRATION) {
+	const godot::String default_pkg("res://textures.dspkg");
+	const godot::String custom_pkg("res://textures_raw.dspkg");
+	const godot::String a_src("user://gdextest_preloader_name_a.dstex");
+	const godot::String b_src("user://gdextest_preloader_name_b.dstex");
+	const godot::String a_virtual("res://gdextest_preloader_name_a.png");
+	const godot::String b_virtual("res://gdextest_preloader_name_b.png");
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	const bool had_force = ps != nullptr && ps->has_setting("dsgd_extension/force_archive_resolution");
+	const godot::Variant prev_force = had_force ? ps->get_setting("dsgd_extension/force_archive_resolution") : godot::Variant();
+	const bool had_name = ps != nullptr && ps->has_setting("dsgd_extension/archive_name");
+	const godot::Variant prev_name = had_name ? ps->get_setting("dsgd_extension/archive_name") : godot::Variant();
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/force_archive_resolution", true);
+		ps->set_setting("dsgd_extension/archive_name", "textures.dspkg");
+	}
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name, default_pkg, custom_pkg, a_src, b_src]() {
+		reinit_ds_for_archive_rename();
+		godot::DSPreloader::shutdown();
+		(void)godot::DirAccess::remove_absolute(default_pkg);
+		(void)godot::DirAccess::remove_absolute(custom_pkg);
+		(void)godot::DirAccess::remove_absolute(a_src);
+		(void)godot::DirAccess::remove_absolute(b_src);
+		if (ps != nullptr) {
+			if (had_force) {
+				ps->set_setting("dsgd_extension/force_archive_resolution", prev_force);
+			} else {
+				ps->clear("dsgd_extension/force_archive_resolution");
+			}
+			if (had_name) {
+				ps->set_setting("dsgd_extension/archive_name", prev_name);
+			} else {
+				ps->clear("dsgd_extension/archive_name");
+			}
+		}
+	});
+
+	if (!write_renamed_test_dstex(a_src, 64) || !write_renamed_test_dstex(b_src, 32) ||
+			!build_renamed_test_archive(default_pkg, a_src, a_virtual) ||
+			!build_renamed_test_archive(custom_pkg, b_src, b_virtual)) {
+		GDEX_ABORT_TEST("renamed archive fixtures failed");
+	}
+
+	godot::DSPreloader::Payload first;
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::resolve(a_virtual, first));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(first.width), static_cast<int64_t>(64));
+
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/archive_name", "textures_raw.dspkg");
+	}
+	reinit_ds_for_archive_rename();
+
+	godot::DSPreloader::Payload second;
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::resolve(a_virtual, second));
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::resolve(b_virtual, second));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(second.width), static_cast<int64_t>(32));
 }
