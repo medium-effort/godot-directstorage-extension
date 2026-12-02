@@ -24,7 +24,9 @@ CANONICAL_BINARIES = (
     "libdsgd_64.dylib",
 )
 
-REQUIRED_ADDON_FILES = (
+TARGETS = ("github", "asset-store")
+
+COMMON_REQUIRED_ADDON_FILES = (
     "directstorage_accelerator.gdextension",
     "directstorage_accelerator.gdextension.uid",
     "plugin.cfg",
@@ -33,14 +35,16 @@ REQUIRED_ADDON_FILES = (
     "LICENSE-MIT",
     "THIRD_PARTY_NOTICES.txt",
     "runtime_versions.json",
-    ".gitignore",
 )
+GITHUB_ONLY_REQUIRED_FILES = (".gitignore",)
 
 FORBIDDEN_DIR_NAMES = frozenset({
     "bin",
     ".migration_backup",
     ".versions",
     "__pycache__",
+    "__macosx",
+    ".github",
 })
 
 FORBIDDEN_FILE_NAMES = frozenset({
@@ -49,7 +53,12 @@ FORBIDDEN_FILE_NAMES = frozenset({
     "build_manifest.json",
     ".runtime.json",
     ".pending.json",
+    "packages.config",
+    "thumbs.db",
+    ".ds_store",
 })
+
+ASSET_STORE_ONLY_FORBIDDEN_FILE_NAMES = frozenset({".gitignore", ".gitattributes"})
 
 FORBIDDEN_EXTENSIONS = frozenset({
     ".pdb",
@@ -57,10 +66,22 @@ FORBIDDEN_EXTENSIONS = frozenset({
     ".exp",
     ".lib",
     ".old",
+    ".nupkg",
+    ".nuspec",
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".ps1",
+    ".sh",
+    ".msi",
 })
 
 KEYED_TAG_RE = re.compile(rb"dspkg-key-id=(?!none\b)[0-9a-fA-F]+")
 KEYLESS_TAG = b"dspkg-key-id=none"
+SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+QUOTED_RE = re.compile(r'"([^",:]+)"')
+COPYRIGHT_LINE_RE = re.compile(r"^Copyright\b.*\b20\d{2}\b.*\S+", re.IGNORECASE | re.MULTILINE)
+MANIFEST_ARCNAME = f"{ARCHIVE_PREFIX}/directstorage_accelerator.gdextension"
 
 
 def parse_plugin_cfg(cfg_path: Path) -> dict[str, str]:
@@ -94,13 +115,76 @@ def verify_keyless_binary(bin_path: Path) -> None:
         raise RuntimeError(f"Binary is missing required keyless tag 'dspkg-key-id=none': {bin_path}")
 
 
-def is_forbidden_addon_path(rel_parts: tuple[str, ...]) -> bool:
+def required_files_for(target: str) -> tuple[str, ...]:
+    """Required addon files for the selected packaging target."""
+    if target == "github":
+        return COMMON_REQUIRED_ADDON_FILES + GITHUB_ONLY_REQUIRED_FILES
+    return COMMON_REQUIRED_ADDON_FILES
+
+
+def manifest_sections(manifest_text: str) -> set[str]:
+    """Return the lowercased section names present in a manifest."""
+    sections: set[str] = set()
+    for line in manifest_text.splitlines():
+        match = SECTION_RE.match(line)
+        if match:
+            sections.add(match.group(1).strip().lower())
+    return sections
+
+
+def strip_gdextension_dependencies(manifest_text: str) -> str:
+    """Return a manifest copy with [dependencies] removed, preserving every other line."""
+    section_counts: dict[str, int] = {}
+    current = ""
+    kept: list[str] = []
+    for line in manifest_text.splitlines():
+        match = SECTION_RE.match(line)
+        if match:
+            current = match.group(1).strip().lower()
+            section_counts.setdefault(current, 0)
+            if current != "dependencies":
+                kept.append(line)
+            continue
+        if current == "dependencies":
+            continue
+        kept.append(line)
+        if current and line.strip() and not line.lstrip().startswith(";"):
+            section_counts[current] += 1
+    for section in ("configuration", "libraries"):
+        if section_counts.get(section, 0) == 0:
+            raise RuntimeError(f"Manifest has no usable [{section}] section after stripping dependencies")
+    return "\n".join(kept).rstrip("\n") + "\n"
+
+
+def parse_gdextension_shared_libs(manifest_text: str) -> tuple[set[str], set[str]]:
+    """Return (library paths, dependency paths) declared in a manifest."""
+    libraries: set[str] = set()
+    dependencies: set[str] = set()
+    current = ""
+    for line in manifest_text.splitlines():
+        match = SECTION_RE.match(line)
+        if match:
+            current = match.group(1).strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        values = [value for value in QUOTED_RE.findall(line) if value.startswith("bin/")]
+        if current == "libraries":
+            libraries.update(values)
+        elif current == "dependencies":
+            dependencies.update(values)
+    return libraries, dependencies
+
+
+def is_forbidden_addon_path(rel_parts: tuple[str, ...], target: str = "github") -> bool:
     """Return True if an addon-relative path must be excluded from the zip."""
     if any(part in FORBIDDEN_DIR_NAMES for part in rel_parts[:-1]):
         return True
     name = rel_parts[-1]
     lower_name = name.lower()
     if lower_name in FORBIDDEN_FILE_NAMES:
+        return True
+    if target == "asset-store" and lower_name in ASSET_STORE_ONLY_FORBIDDEN_FILE_NAMES:
         return True
     if name.startswith("~"):
         return True
@@ -135,7 +219,7 @@ def _git_tracked_addon_files(addon_dir: Path) -> list[Path] | None:
     return sorted(paths)
 
 
-def collect_addon_entries(addon_dir: Path) -> list[tuple[Path, str]]:
+def collect_addon_entries(addon_dir: Path, target: str = "github") -> list[tuple[Path, str]]:
     """Collect tracked non-binary addon files and their archive paths."""
     if not addon_dir.is_dir():
         raise RuntimeError(f"Addon directory not found: {addon_dir}")
@@ -148,7 +232,7 @@ def collect_addon_entries(addon_dir: Path) -> list[tuple[Path, str]]:
         if not path.is_file():
             continue
         rel = path.relative_to(addon_dir)
-        if is_forbidden_addon_path(rel.parts):
+        if is_forbidden_addon_path(rel.parts, target):
             continue
         arcname = f"{ARCHIVE_PREFIX}/{rel.as_posix()}"
         entries.append((path, arcname))
@@ -157,7 +241,7 @@ def collect_addon_entries(addon_dir: Path) -> list[tuple[Path, str]]:
         path.relative_to(addon_dir).as_posix()
         for path, _ in entries
     }
-    missing_required = [req for req in REQUIRED_ADDON_FILES if req not in present_rels]
+    missing_required = [req for req in required_files_for(target) if req not in present_rels]
     if missing_required:
         raise RuntimeError(f"Missing required addon file(s): {', '.join(missing_required)}")
     return entries
@@ -188,14 +272,22 @@ def collect_binary_entries(binaries_dir: Path, allow_partial: bool) -> list[tupl
     return entries
 
 
-def audit_zip(zip_path: Path, expected_binaries: list[str]) -> None:
-    """Re-open the generated zip and audit its layout, required files, and exclusions."""
+def audit_zip(
+    zip_path: Path,
+    expected_binaries: list[str],
+    *,
+    target: str = "github",
+    allow_partial: bool = False,
+) -> None:
+    """Re-open the generated zip and audit its layout, manifest, and exclusions."""
     with zipfile.ZipFile(zip_path, "r") as zf:
         names = zf.namelist()
         if not names:
             raise RuntimeError(f"Zip audit failed: archive is empty ({zip_path})")
 
         name_set = set(names)
+        forbidden_dirs = FORBIDDEN_DIR_NAMES - {"bin"}
+        expected_binary_names = {Path(binary).name for binary in expected_binaries}
         for name in names:
             if not name.startswith(f"{ARCHIVE_PREFIX}/"):
                 raise RuntimeError(f"Zip audit failed: entry outside {ARCHIVE_PREFIX}/: {name}")
@@ -203,16 +295,19 @@ def audit_zip(zip_path: Path, expected_binaries: list[str]) -> None:
             parts = tuple(rel.split("/"))
             if parts[0] == "bin" and (len(parts) != 2 or parts[1] not in CANONICAL_BINARIES):
                 raise RuntimeError(f"Zip audit failed: non-canonical entry in bin/: {name}")
-            if any(part in (".migration_backup", ".versions", "__pycache__") for part in parts[:-1]):
+            if any(part.lower() in forbidden_dirs for part in parts[:-1]):
                 raise RuntimeError(f"Zip audit failed: forbidden directory in entry: {name}")
             base = parts[-1]
             lower_base = base.lower()
-            if lower_base in FORBIDDEN_FILE_NAMES:
+            forbidden_file = lower_base in FORBIDDEN_FILE_NAMES or (
+                target == "asset-store" and lower_base in ASSET_STORE_ONLY_FORBIDDEN_FILE_NAMES
+            )
+            if forbidden_file:
                 raise RuntimeError(f"Zip audit failed: forbidden file in archive: {name}")
             if base.startswith("~") or Path(lower_base).suffix in FORBIDDEN_EXTENSIONS:
                 raise RuntimeError(f"Zip audit failed: forbidden artifact in archive: {name}")
 
-        for req in REQUIRED_ADDON_FILES:
+        for req in required_files_for(target):
             expected = f"{ARCHIVE_PREFIX}/{req}"
             if expected not in name_set:
                 raise RuntimeError(f"Zip audit failed: missing required entry {expected}")
@@ -223,6 +318,31 @@ def audit_zip(zip_path: Path, expected_binaries: list[str]) -> None:
             info = zf.getinfo(bin_arcname)
             if info.file_size <= 0:
                 raise RuntimeError(f"Zip audit failed: zero-byte binary {bin_arcname}")
+
+        if MANIFEST_ARCNAME not in name_set:
+            raise RuntimeError(f"Zip audit failed: missing manifest {MANIFEST_ARCNAME}")
+        manifest_text = zf.read(MANIFEST_ARCNAME).decode("utf-8", errors="replace")
+        libraries, dependencies = parse_gdextension_shared_libs(manifest_text)
+        if target == "asset-store":
+            if "dependencies" in manifest_sections(manifest_text) or dependencies:
+                raise RuntimeError("Zip audit failed: asset-store manifest still declares [dependencies]")
+            for license_name, header in (
+                ("LICENSE", "Mozilla Public License Version 2.0"),
+                ("LICENSE-MIT", "MIT License"),
+            ):
+                license_arcname = f"{ARCHIVE_PREFIX}/{license_name}"
+                text = zf.read(license_arcname).decode("utf-8", errors="replace")
+                if header not in text or not COPYRIGHT_LINE_RE.search(text):
+                    raise RuntimeError(f"Zip audit failed: {license_name} lacks a license header or copyright statement")
+        for library in sorted(libraries):
+            library_arcname = f"{ARCHIVE_PREFIX}/{library}"
+            info = zf.getinfo(library_arcname) if library_arcname in name_set else None
+            if allow_partial and info is None and Path(library).name not in expected_binary_names:
+                continue
+            if info is None:
+                raise RuntimeError(f"Zip audit failed: missing library declared in manifest: {library_arcname}")
+            if info.file_size <= 0:
+                raise RuntimeError(f"Zip audit failed: zero-byte library declared in manifest: {library_arcname}")
 
 
 def write_sha256_file(zip_path: Path) -> Path:
@@ -238,6 +358,12 @@ def write_sha256_file(zip_path: Path) -> Path:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Package the DirectStorage GDExtension addon.")
+    parser.add_argument(
+        "--target",
+        choices=TARGETS,
+        default="github",
+        help="Packaging target: github (default) keeps dependencies and gitignore; asset-store strips both.",
+    )
     parser.add_argument(
         "--binaries-dir",
         type=Path,
@@ -284,18 +410,35 @@ def main() -> int:
                 f"Version mismatch: requested '{normalized}' != plugin.cfg version '{plugin_version}'"
             )
 
-    output_path: Path = args.output if args.output is not None else ROOT / "dist" / f"dsgd-{plugin_version}.zip"
+    if args.output is not None:
+        output_path: Path = args.output
+    elif args.target == "asset-store":
+        output_path = ROOT / "dist" / "asset-store" / f"dsgd-{plugin_version}-asset-store.zip"
+    else:
+        output_path = ROOT / "dist" / f"dsgd-{plugin_version}.zip"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    addon_entries = collect_addon_entries(ADDON_SRC)
+    addon_entries = collect_addon_entries(ADDON_SRC, args.target)
     binary_entries = collect_binary_entries(args.binaries_dir, allow_partial=args.allow_partial)
     all_entries = sorted(addon_entries + binary_entries, key=lambda item: item[1])
 
     with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for src_path, arcname in all_entries:
-            zf.write(src_path, arcname)
+            if args.target == "asset-store" and arcname == MANIFEST_ARCNAME:
+                manifest_text = strip_gdextension_dependencies(src_path.read_text(encoding="utf-8"))
+                info = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.external_attr = (src_path.stat().st_mode & 0xFFFF) << 16
+                zf.writestr(info, manifest_text.encode("utf-8"))
+            else:
+                zf.write(src_path, arcname)
 
-    audit_zip(output_path, [arc for _, arc in binary_entries])
+    audit_zip(
+        output_path,
+        [arc for _, arc in binary_entries],
+        target=args.target,
+        allow_partial=args.allow_partial,
+    )
 
     sha_msg = ""
     if args.write_sha256:

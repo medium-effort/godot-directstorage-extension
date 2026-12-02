@@ -149,6 +149,10 @@ jobs:
         shell: bash
         run: python3 tools/check_doc_classes.py
 
+      - name: Run packaging unit tests
+        shell: bash
+        run: python3 -m unittest discover -s tools -p "test_*.py"
+
       - name: Download platform binaries
         uses: actions/download-artifact@v4
         with:
@@ -160,7 +164,7 @@ jobs:
         shell: bash
         run: ls -la staging/bin
 
-      - name: Pack addon archive
+      - name: Pack addon archives
         shell: bash
         run: |
           set -euo pipefail
@@ -170,8 +174,9 @@ jobs:
           elif [ -n "${{ inputs.tag }}" ]; then
             ARGS+=(--version "${{ inputs.tag }}")
           fi
-          python3 tools/pack_addon.py "${ARGS[@]}"
-          ls -la dist/
+          python3 tools/pack_addon.py --target github "${ARGS[@]}"
+          python3 tools/pack_addon.py --target asset-store "${ARGS[@]}"
+          ls -laR dist/
 
       - name: Upload packaged addon artifacts
         uses: actions/upload-artifact@v4
@@ -180,6 +185,15 @@ jobs:
           path: |
             dist/dsgd-*.zip
             dist/dsgd-*.zip.sha256
+          if-no-files-found: error
+
+      - name: Upload asset store packaged artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsgd-addon-asset-store
+          path: |
+            dist/asset-store/*.zip
+            dist/asset-store/*.zip.sha256
           if-no-files-found: error
 
       - name: Create Draft GitHub Release
