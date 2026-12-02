@@ -65,6 +65,9 @@ private:
 	std::function<void(int)> debug_archive_io_hook;
 #endif
 
+	// Logical res:// path of the currently configured dsgd_extension/archive_name.
+	// Read live so a runtime rename is observed by every archive probe.
+	String _configured_archive_logical() const;
 	String _resolve_archive_path(const String &p_logical_path) const;
 	Ref<DSPkg> _get_or_open_archive(const String &p_archive_path) const;
 	// Opens p_archive_path into a caller-owned instance. Never reads or writes

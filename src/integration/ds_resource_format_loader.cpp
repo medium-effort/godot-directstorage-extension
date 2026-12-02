@@ -75,18 +75,20 @@ void log_gpu_load_fallback(const String &p_cache_key, const String &p_failure_re
 
 // Loader-local archive-path cache. Has its own guard and generation and
 // shares no state with the preloader, so the sync and async queues stay
-// separate. Caches BOTH outcomes of the "res://textures.dspkg" probe
+// separate. Caches BOTH outcomes of the configured archive probe
 // (project path + executable-directory join + globalized path): a hit
 // serves the found path, a miss serves empty with zero
-// FileAccess::file_exists probes (false-fast). Staleness contract (mirrors
-// DSPreloader::rescan_archive): a textures.dspkg created after a miss was
-// cached is picked up on the next loader teardown (destructor invalidates
-// + bumps generation); the positive open-handle cache in
-// _get_or_open_archive is untouched.
+// FileAccess::file_exists probes (false-fast). The answer is keyed by
+// dsgd_extension/archive_name: that setting can change at runtime, so a
+// resolution made under the old name must never be served after a rename.
+// A newly created archive is picked up on the next loader teardown
+// (destructor invalidates + bumps generation); the positive open-handle
+// cache in _get_or_open_archive is untouched.
 
 struct LoaderArchiveResolution {
 	std::mutex mutex;
 	String resolved_path;
+	String archive_filename;
 	bool probed = false;
 	uint64_t generation = 0;
 };
@@ -117,6 +119,7 @@ DSResourceFormatLoader::~DSResourceFormatLoader() {
 	LoaderArchiveResolution &res = loader_archive_resolution();
 	std::lock_guard<std::mutex> res_lock(res.mutex);
 	res.resolved_path = String();
+	res.archive_filename = String();
 	res.probed = false;
 	res.generation++;
 }
@@ -179,7 +182,7 @@ String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 		// Exported builds exclude loose .dstex files and keep the payload only
 		// in textures.dspkg. Probe the archive so a layered entry still reports
 		// Texture2DArray instead of silently claiming Texture2D.
-		const String archive_path = _resolve_archive_path("res://textures.dspkg");
+		const String archive_path = _resolve_archive_path(_configured_archive_logical());
 		if (!archive_path.is_empty()) {
 			Ref<DSPkg> pkg = _get_or_open_archive(archive_path);
 			if (pkg.is_valid()) {
@@ -199,6 +202,10 @@ String DSResourceFormatLoader::_get_resource_type(const String &p_path) const {
 		return "Texture2D";
 	}
 	return "";
+}
+
+String DSResourceFormatLoader::_configured_archive_logical() const {
+	return String("res://") + dsgd_texture_pipeline::resolve_configured_archive_filename();
 }
 
 String DSResourceFormatLoader::_resolve_archive_path(const String &p_logical_path) const {
@@ -233,8 +240,9 @@ String DSResourceFormatLoader::_resolve_archive_path(const String &p_logical_pat
 	// a cached hit skips straight to the caller.
 	{
 		std::lock_guard<std::mutex> lock(loader_archive_resolution().mutex);
-		if (loader_archive_resolution().probed) {
-			return loader_archive_resolution().resolved_path;
+		LoaderArchiveResolution &res = loader_archive_resolution();
+		if (res.probed && res.archive_filename == archive_filename) {
+			return res.resolved_path;
 		}
 	}
 
@@ -243,9 +251,11 @@ String DSResourceFormatLoader::_resolve_archive_path(const String &p_logical_pat
 	{
 		std::lock_guard<std::mutex> lock(loader_archive_resolution().mutex);
 		LoaderArchiveResolution &res = loader_archive_resolution();
-		if (!res.probed) {
-			// First publisher wins; callers in this generation agree.
+		if (!res.probed || res.archive_filename != archive_filename) {
+			// First publisher wins within one archive_name generation; a
+			// runtime rename starts a fresh probe with the new name.
 			res.resolved_path = found;
+			res.archive_filename = archive_filename;
 			res.probed = true;
 		} else {
 			// Lost a probe race while unlocked: honor the winner.
@@ -363,7 +373,7 @@ Ref<DSPkg> DSResourceFormatLoader::_open_archive_instance(const String &p_archiv
 }
 
 bool DSResourceFormatLoader::_is_texture_archive_entry(const String &p_path) const {
-	Ref<DSPkg> archive = _get_or_open_archive(_resolve_archive_path("res://textures.dspkg"));
+	Ref<DSPkg> archive = _get_or_open_archive(_resolve_archive_path(_configured_archive_logical()));
 	return archive.is_valid() && archive->has_texture(p_path);
 }
 
@@ -1560,7 +1570,7 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 	}
 
 	if (!FileAccess::file_exists(p_path)) {
-		resolved_archive_path = _resolve_archive_path("res://textures.dspkg");
+		resolved_archive_path = _resolve_archive_path(_configured_archive_logical());
 		if (!resolved_archive_path.is_empty()) {
 			dspkg_instance = _get_or_open_archive(resolved_archive_path);
 			if (dspkg_instance.is_valid()) {

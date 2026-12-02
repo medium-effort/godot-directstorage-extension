@@ -1667,6 +1667,190 @@ GDEX_TEST_T(loader, archive_replacement_after_load_is_observed, TAG_INTEGRATION)
 	remove_user_file(b_dspkg);
 }
 
+// --- Runtime archive_name changes must be observed by the sync loader ---------------
+
+namespace {
+
+// Builds an archive at user:// and copies it to a named res:// archive. Mirrors
+// stage_textures_dspkg's proven remove + copy + reopen-verify shape.
+bool stage_named_archive(const char *p_user_archive, const char *p_res_archive,
+		const char *p_dstex_path, const char *p_virtual_path) {
+	remove_user_file(p_user_archive);
+	(void)godot::DirAccess::remove_absolute(godot::String(p_res_archive));
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	if (builder.is_null() || builder->create(godot::String(p_user_archive)) != godot::OK ||
+			builder->add_texture(godot::String(p_virtual_path), godot::String(p_dstex_path)) != godot::OK ||
+			builder->finalize() != godot::OK) {
+		return false;
+	}
+	if (godot::DirAccess::copy_absolute(godot::String(p_user_archive), godot::String(p_res_archive)) != godot::OK) {
+		return false;
+	}
+	godot::Ref<godot::DSPkg> verify;
+	verify.instantiate();
+	return verify.is_valid() && verify->open(godot::String(p_res_archive)) == godot::OK &&
+			verify->has_texture(godot::String(p_virtual_path));
+}
+
+void call_ds_reinit() {
+	godot::Engine *engine = godot::Engine::get_singleton();
+	if (engine == nullptr || !engine->has_singleton(godot::StringName("DSContext"))) {
+		return;
+	}
+	godot::Object *ds = engine->get_singleton(godot::StringName("DSContext"));
+	if (ds != nullptr) {
+		ds->call(godot::StringName("shutdown_ds"));
+		ds->call(godot::StringName("initialize_ds"));
+	}
+}
+
+godot::Object *ds_singleton_object() {
+	godot::Engine *engine = godot::Engine::get_singleton();
+	if (engine == nullptr || !engine->has_singleton(godot::StringName("DSContext"))) {
+		return nullptr;
+	}
+	return engine->get_singleton(godot::StringName("DSContext"));
+}
+
+void restore_archive_settings(godot::ProjectSettings *ps, bool p_had_force,
+		const godot::Variant &p_prev_force, bool p_had_name, const godot::Variant &p_prev_name) {
+	if (ps == nullptr) {
+		return;
+	}
+	if (p_had_force) {
+		ps->set_setting("dsgd_extension/force_archive_resolution", p_prev_force);
+	} else {
+		ps->clear("dsgd_extension/force_archive_resolution");
+	}
+	if (p_had_name) {
+		ps->set_setting("dsgd_extension/archive_name", p_prev_name);
+	} else {
+		ps->clear("dsgd_extension/archive_name");
+	}
+}
+
+} // namespace
+
+GDEX_TEST_T(loader, archive_name_change_switches_resolved_archive, TAG_INTEGRATION) {
+	const char *a_dstex = "user://gdextest_loader_name_a.dstex";
+	const char *a_user_pkg = "user://gdextest_loader_name_a.dspkg";
+	const char *a_virtual = "res://gdextest_loader_name_a.png";
+	const char *b_dstex = "user://gdextest_loader_name_b.dstex";
+	const char *b_user_pkg = "user://gdextest_loader_name_raw.dspkg";
+	const char *b_res_pkg = "res://textures_raw.dspkg";
+	const char *b_virtual = "res://gdextest_loader_name_b.png";
+
+	if (!stage_textures_dspkg(ctx, a_dstex, a_user_pkg, a_virtual)) {
+		remove_user_file(a_dstex);
+		GDEX_ABORT_TEST("default archive staging failed");
+	}
+	if (!write_loose_dstex(b_dstex) || !stage_named_archive(b_user_pkg, b_res_pkg, b_dstex, b_virtual)) {
+		remove_user_file(a_dstex);
+		remove_user_file(b_dstex);
+		GDEX_ABORT_TEST("custom archive staging failed");
+	}
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	const bool had_force = ps != nullptr && ps->has_setting("dsgd_extension/force_archive_resolution");
+	const godot::Variant prev_force = had_force ? ps->get_setting("dsgd_extension/force_archive_resolution") : godot::Variant();
+	const bool had_name = ps != nullptr && ps->has_setting("dsgd_extension/archive_name");
+	const godot::Variant prev_name = had_name ? ps->get_setting("dsgd_extension/archive_name") : godot::Variant();
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/force_archive_resolution", true);
+		ps->set_setting("dsgd_extension/archive_name", "textures.dspkg");
+	}
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name, a_dstex, b_dstex]() {
+		godot::Object *ds = ds_singleton_object();
+		if (ds != nullptr) {
+			ds->call(godot::StringName("shutdown_ds"));
+		}
+		(void)godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
+		(void)godot::DirAccess::remove_absolute(godot::String("res://textures_raw.dspkg"));
+		remove_user_file(a_dstex);
+		remove_user_file(b_dstex);
+		restore_archive_settings(ps, had_force, prev_force, had_name, prev_name);
+		if (ds != nullptr) {
+			ds->call(godot::StringName("initialize_ds"));
+		}
+	});
+
+	// One loader instance across both legs: the reported case is a live object
+	// that must observe a runtime rename without being reconstructed.
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	GDEX_EXPECT_TRUE(loader->_exists(godot::String(a_virtual)));
+	GDEX_EXPECT_FALSE(loader->_exists(godot::String(b_virtual)));
+
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/archive_name", "textures_raw.dspkg");
+	}
+	call_ds_reinit();
+
+	GDEX_EXPECT_FALSE(loader->_exists(godot::String(a_virtual)));
+	GDEX_EXPECT_TRUE(loader->_exists(godot::String(b_virtual)));
+	godot::Ref<godot::Texture2D> tex(loader->_load(godot::String(b_virtual), godot::String(""), false,
+			godot::ResourceLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(tex.is_valid());
+	GDEX_EXPECT_EQ(tex->get_width(), LOADER_TEX_WIDTH);
+	GDEX_EXPECT_EQ(tex->get_height(), LOADER_TEX_HEIGHT);
+}
+
+GDEX_TEST_T(loader, archive_name_change_invalidates_cached_miss, TAG_INTEGRATION) {
+	const char *src = "user://gdextest_loader_name_miss.dstex";
+	const char *user_pkg = "user://gdextest_loader_name_miss_raw.dspkg";
+	const char *res_pkg = "res://textures_raw.dspkg";
+	const char *virtual_path = "res://gdextest_loader_name_miss.png";
+
+	// No archive at any candidate: the first probe caches an empty resolution.
+	(void)godot::DirAccess::remove_absolute(godot::String("res://textures.dspkg"));
+	(void)godot::DirAccess::remove_absolute(godot::String(res_pkg));
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	const bool had_force = ps != nullptr && ps->has_setting("dsgd_extension/force_archive_resolution");
+	const godot::Variant prev_force = had_force ? ps->get_setting("dsgd_extension/force_archive_resolution") : godot::Variant();
+	const bool had_name = ps != nullptr && ps->has_setting("dsgd_extension/archive_name");
+	const godot::Variant prev_name = had_name ? ps->get_setting("dsgd_extension/archive_name") : godot::Variant();
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/force_archive_resolution", true);
+		ps->set_setting("dsgd_extension/archive_name", "textures.dspkg");
+	}
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name, src, user_pkg, res_pkg]() {
+		godot::Object *ds = ds_singleton_object();
+		if (ds != nullptr) {
+			ds->call(godot::StringName("shutdown_ds"));
+		}
+		(void)godot::DirAccess::remove_absolute(godot::String(res_pkg));
+		remove_user_file(src);
+		remove_user_file(user_pkg);
+		restore_archive_settings(ps, had_force, prev_force, had_name, prev_name);
+		if (ds != nullptr) {
+			ds->call(godot::StringName("initialize_ds"));
+		}
+	});
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	GDEX_EXPECT_FALSE(loader->_exists(godot::String(virtual_path)));
+
+	if (!write_loose_dstex(src) || !stage_named_archive(user_pkg, res_pkg, src, virtual_path)) {
+		remove_user_file(src);
+		GDEX_ABORT_TEST("custom archive staging failed after cached miss");
+	}
+
+	if (ps != nullptr) {
+		ps->set_setting("dsgd_extension/archive_name", "textures_raw.dspkg");
+	}
+	call_ds_reinit();
+
+	GDEX_EXPECT_TRUE(loader->_exists(godot::String(virtual_path)));
+	godot::Ref<godot::Texture2D> tex(loader->_load(godot::String(virtual_path), godot::String(""), false,
+			godot::ResourceLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(tex.is_valid());
+}
+
 // --- .dspkg branch: _load returns the archive resource ---------------------------------
 
 GDEX_TEST_T(loader, load_dspkg_returns_archive_resource, TAG_INTEGRATION) {
