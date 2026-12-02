@@ -3,8 +3,8 @@ extends RefCounted
 
 ## Example 0: Synchronous ResourceLoader.load() (blocks main thread until finished).
 
-static func run(ctx: DemoLoadContext) -> void:
-	ctx.loading_screen.set_phase("Vanilla Sync Load (blocking main thread)...", 0.1, "Reading .ctex scene...")
+static func run(ctx: DemoLoadContext, phase_label: String = "Vanilla Sync Load (blocking main thread)...", detail_label: String = "Reading .ctex scene...") -> void:
+	ctx.loading_screen.set_phase(phase_label, 0.1, detail_label)
 
 	var t0 := Time.get_ticks_usec()
 	ctx.loaded_scene = ResourceLoader.load(

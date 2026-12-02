@@ -6,6 +6,8 @@ extends Control
 ##   2: DS (CPU Prewarm) (DSPreloader.prewarm_async -> CACHE_MODE_REUSE)
 ##   3: DS (GPU Prewarm) (DSPreloader.prewarm_gpu_async -> CACHE_MODE_REUSE)
 ##   4: DS (GPU Prewarm + Threaded Scene) (DSPreloader.start_scene_prewarm -> CACHE_MODE_REUSE)
+##   5: DS (No Prewarm - Sync) (ResourceLoader.load on .dstex scene)
+##   6: DS (No Prewarm - Threaded) (ResourceLoader.load_threaded_request on .dstex scene)
 
 enum LoadMode {
 	VANILLA_SYNC = 0,
@@ -13,6 +15,8 @@ enum LoadMode {
 	DS_CPU_PREWARM = 2,
 	DS_GPU_PREWARM = 3,
 	DS_GPU_PACED = 4,
+	DS_NO_PREWARM_SYNC = 5,
+	DS_NO_PREWARM_THREADED = 6,
 }
 
 const MODE_LABELS := {
@@ -21,6 +25,8 @@ const MODE_LABELS := {
 	LoadMode.DS_CPU_PREWARM: "DS (CPU Prewarm)",
 	LoadMode.DS_GPU_PREWARM: "DS (GPU Prewarm)",
 	LoadMode.DS_GPU_PACED: "DS (GPU Prewarm + Threaded Scene)",
+	LoadMode.DS_NO_PREWARM_SYNC: "DS (No Prewarm - Sync)",
+	LoadMode.DS_NO_PREWARM_THREADED: "DS (No Prewarm - Threaded)",
 }
 
 const MAIN_AB_SCENE := "res://main.tscn"
@@ -251,7 +257,7 @@ func _on_launch_pressed() -> void:
 	var before_report := _snapshot_capability_report()
 	var t_start_usec := Time.get_ticks_usec()
 	_active_ctx = DemoLoadContext.new(get_tree(), target_scene, _loading_screen)
-	_loading_screen.set_cancel_enabled(mode != LoadMode.VANILLA_SYNC)
+	_loading_screen.set_cancel_enabled(mode != LoadMode.VANILLA_SYNC and mode != LoadMode.DS_NO_PREWARM_SYNC)
 
 	match mode:
 		LoadMode.VANILLA_SYNC:
@@ -264,6 +270,10 @@ func _on_launch_pressed() -> void:
 			await DSPrewarmLoader.run(_active_ctx, true)
 		LoadMode.DS_GPU_PACED:
 			await DSGpuPacedLoader.run(_active_ctx)
+		LoadMode.DS_NO_PREWARM_SYNC:
+			VanillaSyncLoader.run(_active_ctx, "DS Sync Load (No Prewarm)...", "Reading .dstex scene...")
+		LoadMode.DS_NO_PREWARM_THREADED:
+			await VanillaThreadedLoader.run(_active_ctx, "DS Threaded Load (No Prewarm)...")
 
 	if not _active_ctx.error_msg.is_empty():
 		_log("[color=red]%s[/color]" % _active_ctx.error_msg)

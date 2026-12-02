@@ -3,8 +3,8 @@ extends RefCounted
 
 ## Example 1: Standard Godot async loading screen via ResourceLoader.load_threaded_request().
 
-static func run(ctx: DemoLoadContext) -> void:
-	ctx.loading_screen.set_phase("Vanilla Threaded Load...", 0.0, "Starting load_threaded_request...")
+static func run(ctx: DemoLoadContext, phase_label: String = "Vanilla Threaded Load...") -> void:
+	ctx.loading_screen.set_phase(phase_label, 0.0, "Starting load_threaded_request...")
 	var t0 := Time.get_ticks_usec()
 	var req_err := ResourceLoader.load_threaded_request(
 		ctx.scene_path, "PackedScene", false, ResourceLoader.CACHE_MODE_REUSE
@@ -27,7 +27,7 @@ static func run(ctx: DemoLoadContext) -> void:
 			break
 
 		var pct := float(progress[0]) if progress.size() > 0 else 0.0
-		ctx.loading_screen.set_phase("Vanilla Threaded Load...", pct, "Progress: %.0f%%" % (pct * 100.0))
+		ctx.loading_screen.set_phase(phase_label, pct, "Progress: %.0f%%" % (pct * 100.0))
 		if status == ResourceLoader.THREAD_LOAD_LOADED:
 			var t_get0 := Time.get_ticks_usec()
 			ctx.loaded_scene = ResourceLoader.load_threaded_get(ctx.scene_path) as PackedScene

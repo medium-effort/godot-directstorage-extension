@@ -2,6 +2,7 @@
 
 [ext_resource type="Script" uid="uid://b51rgk0msocos" path="res://demo/loading_demo_menu.gd" id="1_menu"]
 [ext_resource type="PackedScene" path="res://demo/loading_screen.tscn" id="2_ls"]
+[ext_resource type="PackedScene" uid="uid://kwfu8iijqsry" path="res://addons/directstorage_accelerator/tools/ds_debug_overlay.tscn" id="3_hud"]
 
 [node name="LoadingDemoMenu" type="Control" unique_id=768224241]
 layout_mode = 3
@@ -69,7 +70,7 @@ unique_name_in_owner = true
 custom_minimum_size = Vector2(260, 0)
 layout_mode = 2
 selected = 4
-item_count = 5
+item_count = 7
 popup/item_0/text = "Vanilla Load (Sync)"
 popup/item_0/id = 0
 popup/item_1/text = "Vanilla Optimized (Threaded)"
@@ -80,6 +81,10 @@ popup/item_3/text = "DS (GPU Prewarm)"
 popup/item_3/id = 3
 popup/item_4/text = "DS (GPU Prewarm + Threaded Scene)"
 popup/item_4/id = 4
+popup/item_5/text = "DS (No Prewarm - Sync)"
+popup/item_5/id = 5
+popup/item_6/text = "DS (No Prewarm - Threaded)"
+popup/item_6/id = 6
 
 [node name="LaunchButton" type="Button" parent="MenuRoot/VBox/Controls" unique_id=143281677]
 unique_name_in_owner = true
@@ -102,3 +107,5 @@ scroll_following = true
 unique_name_in_owner = true
 visible = false
 layout_mode = 1
+
+[node name="DSDebugOverlay" parent="." unique_id=655020826 instance=ExtResource("3_hud")]
