@@ -3196,3 +3196,68 @@ GDEX_TEST_T(dspkg, zstd_repack_keeps_explicit_none_source, TAG_INTEGRATION) {
 	GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
 #endif
 }
+
+// Regression test for bistro_v2 ds_zstd 0xC0000005 crash: when a GDeflate
+// source fails to shrink on at least one mip under Zstd repack and falls back
+// to NONE, finalize() must still instantiate the decompressor and stream the
+// uncompressed mip footprints without dereferencing a null Ref.
+GDEX_TEST_T(dspkg, zstd_repack_none_fallback_decompresses_gdeflate_source, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	const char *dstex_path = "user://gdextest_zstd_fallback_none.dstex";
+	const char *pkg_path = "user://gdextest_zstd_fallback_none.dspkg";
+	const char *entry_path = "res://gdextest_zstd_fallback_none.png";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	// 128x128 RGBA8 with 2 mips (128x128 and 64x64, both >= 256 B/row so zero
+	// D3D12 row-pitch padding): compressible mip 0 so DSTex stores GDEFLATE,
+	// plus an incompressible 64x64 mip 1 so Zstd repack cannot shrink every mip
+	// and falls back to NONE.
+	const int64_t top_bytes = (128 * 128) * 4;
+	const int64_t tail_bytes = (64 * 64) * 4;
+	godot::PackedByteArray raw;
+	raw.resize(top_bytes + tail_bytes);
+	uint8_t *w = raw.ptrw();
+	memset(w, 0x3C, static_cast<size_t>(top_bytes));
+	uint32_t rng = 0x9E3779B9u;
+	for (int64_t i = 0; i < tail_bytes; ++i) {
+		rng ^= rng << 13;
+		rng ^= rng >> 17;
+		rng ^= rng << 5;
+		w[top_bytes + i] = static_cast<uint8_t>(rng & 0xFFu);
+	}
+
+	godot::Ref<godot::DSTex> tex_writer;
+	tex_writer.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+						   godot::String(dstex_path), raw, 128, 128, godot::Image::FORMAT_RGBA8, 2, 6)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary src_hdr = tex_writer->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_EQ((int)src_hdr["compression_format"], static_cast<int>(godot::DSCompressionFormat::GDEFLATE));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x11223344ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+						   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String(entry_path), godot::String(dstex_path), src_hdr)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x11223344ULL)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary info = reader->get_entry_info(godot::String(entry_path));
+	GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
+#endif
+}

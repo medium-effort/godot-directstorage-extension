@@ -2101,10 +2101,15 @@ Error DSPkg::finalize() {
 		return true;
 	};
 	Ref<GDeflateDecompressor> repack_decompressor;
-	if (repack_uncompressed) {
-		repack_decompressor.instantiate();
-	}
-	auto stream_decompressed_range = [&](FileAccess *p_source, uint64_t p_source_offset, uint64_t p_compressed_size, uint64_t p_uncompressed_size) -> bool {
+	struct RepackZstdGuard {
+		zstd_codec::DecodeContext *ctx = nullptr;
+		~RepackZstdGuard() {
+			if (ctx != nullptr) {
+				zstd_codec::free_decode_context(ctx);
+			}
+		}
+	} repack_zstd_guard;
+	auto stream_decompressed_range = [&](FileAccess *p_source, uint8_t p_source_format, uint64_t p_source_offset, uint64_t p_compressed_size, uint64_t p_uncompressed_size) -> bool {
 		if (p_uncompressed_size == 0) {
 			return true;
 		}
@@ -2120,13 +2125,31 @@ Error DSPkg::finalize() {
 		p_source->seek(static_cast<int64_t>(p_source_offset));
 		PackedByteArray compressed = p_source->get_buffer(static_cast<int64_t>(p_compressed_size));
 		if (static_cast<uint64_t>(compressed.size()) != p_compressed_size) {
-			UtilityFunctions::push_error("DSPkg: Source texture ended while reading GDeflate payload for repack.");
+			UtilityFunctions::push_error("DSPkg: Source texture ended while reading payload for repack.");
 			return false;
 		}
-		PackedByteArray decompressed = repack_decompressor->decompress(compressed, static_cast<int>(p_uncompressed_size));
-		if (static_cast<uint64_t>(decompressed.size()) != p_uncompressed_size) {
-			UtilityFunctions::push_error("DSPkg: Failed to decompress GDeflate payload while repacking uncompressed.");
-			return false;
+		PackedByteArray decompressed;
+		if (p_source_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+			if (repack_zstd_guard.ctx == nullptr) {
+				repack_zstd_guard.ctx = zstd_codec::create_decode_context();
+			}
+			decompressed.resize(static_cast<int64_t>(p_uncompressed_size));
+			const Error err = zstd_codec::decompress(repack_zstd_guard.ctx, compressed.ptr(),
+					static_cast<size_t>(compressed.size()), decompressed.ptrw(), static_cast<size_t>(decompressed.size()),
+					p_uncompressed_size, nullptr);
+			if (err != OK || static_cast<uint64_t>(decompressed.size()) != p_uncompressed_size) {
+				UtilityFunctions::push_error("DSPkg: Failed to decompress Zstd payload while repacking uncompressed.");
+				return false;
+			}
+		} else {
+			if (repack_decompressor.is_null()) {
+				repack_decompressor.instantiate();
+			}
+			decompressed = repack_decompressor->decompress(compressed, static_cast<int>(p_uncompressed_size));
+			if (static_cast<uint64_t>(decompressed.size()) != p_uncompressed_size) {
+				UtilityFunctions::push_error("DSPkg: Failed to decompress GDeflate payload while repacking uncompressed.");
+				return false;
+			}
 		}
 		if (!write_bytes(decompressed.ptr(), p_uncompressed_size)) {
 			write_failed = true;
@@ -2226,7 +2249,7 @@ Error DSPkg::finalize() {
 							? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip]))
 							: mip_size;
 					const bool ok = repack_entry
-							? stream_decompressed_range(source.ptr(), static_cast<uint64_t>(item.source_mip_offsets[mip]), mip_size, out_size)
+							? stream_decompressed_range(source.ptr(), item.compression_format, static_cast<uint64_t>(item.source_mip_offsets[mip]), mip_size, out_size)
 							: stream_source_range(source.ptr(), static_cast<uint64_t>(item.source_mip_offsets[mip]), mip_size);
 					if (!ok) {
 						source->close();
@@ -2270,7 +2293,7 @@ Error DSPkg::finalize() {
 							? static_cast<uint64_t>(static_cast<uint32_t>(item.source_chunk_uncompressed_sizes[chunk_cursor]))
 							: chunk_size;
 					const bool ok = repack_entry
-							? stream_decompressed_range(source.ptr(), static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size, out_chunk_size)
+							? stream_decompressed_range(source.ptr(), item.compression_format, static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size, out_chunk_size)
 							: stream_source_range(source.ptr(), static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size);
 					if (!ok) {
 						source->close();
@@ -2331,7 +2354,7 @@ Error DSPkg::finalize() {
 					}
 				} else {
 					ok = repack_entry
-							? stream_decompressed_range(source.ptr(), slice_offset, mip_size, out_size)
+							? stream_decompressed_range(source.ptr(), item.compression_format, slice_offset, mip_size, out_size)
 							: stream_source_range(source.ptr(), slice_offset, mip_size);
 				}
 				if (!ok) {
@@ -2370,7 +2393,7 @@ Error DSPkg::finalize() {
 					}
 				} else {
 					ok = repack_entry
-							? stream_decompressed_range(source.ptr(), slice_offset, slice_size, out_size)
+							? stream_decompressed_range(source.ptr(), item.compression_format, slice_offset, slice_size, out_size)
 							: stream_source_range(source.ptr(), slice_offset, slice_size);
 				}
 				if (!ok) {
