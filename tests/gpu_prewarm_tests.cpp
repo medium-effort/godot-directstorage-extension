@@ -2052,6 +2052,7 @@ GDEX_TEST_T(gpu_prewarm, live_gpu_toggle_drains_unposted_chunks, TAG_INTEGRATION
     }
     godot::DSTextureCache *cache = new_test_cache(ctx);
     godot::DSPreloader::shutdown();
+    const bool original_gpu_toggle = ds->get_disable_gpu_decompression();
 
     const char *dstex_path = "user://gdextest_gpu_live_toggle.dstex";
     const char *dspkg_path = "user://gdextest_gpu_live_toggle.dspkg";
@@ -2063,12 +2064,16 @@ GDEX_TEST_T(gpu_prewarm, live_gpu_toggle_drains_unposted_chunks, TAG_INTEGRATION
     }
     cache->set_background_pacing(true);
     ds->set_stream_background_pacing(true);
-    ctx.add_teardown([ds, cache, ps]() {
+    ctx.add_teardown([ds, cache, ps, original_gpu_toggle]() {
         if (ps != nullptr) {
             ps->set_setting("dsgd_extension/force_archive_resolution", false);
         }
         cache->set_background_pacing(false);
         ds->set_stream_background_pacing(false);
+        // This test toggles GPU decompression off mid-prewarm. Restore it and
+        // clear the latch so later GPU cases do not inherit a disabled backend.
+        ds->set_disable_gpu_decompression(original_gpu_toggle);
+        ds->reset_runtime_overrides();
         ds->shutdown_ds();
         remove_abs("res://textures.dspkg");
         remove_abs("user://gdextest_gpu_live_toggle.dstex");
