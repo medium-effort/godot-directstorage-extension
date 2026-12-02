@@ -64,6 +64,10 @@ bool ds_win32_debug_probe_texture_region(const RID &p_texture, uint32_t p_subres
 
 class Win32Backend : public PlatformBackend {
 private:
+	// Set when a fresh DirectStorage configuration is applied to the loaded
+	// runtime instance. Static because apply_dstorage_configuration() is static;
+	// unconditional so the virtual override is safe on every platform.
+	static std::atomic<bool> gpu_decompression_config_locked_off;
 #ifdef _WIN32
 	static constexpr int QUEUE_COUNT = 3;
 	static constexpr int BATCH_SLOT_COUNT = 2;
@@ -392,6 +396,8 @@ private:
 public:
 	Win32Backend() = default;
 	~Win32Backend() override { shutdown(); }
+
+	bool is_gpu_decompression_config_locked_off() const override;
 
 	static void apply_dstorage_configuration();
 	static bool probe_system_support();

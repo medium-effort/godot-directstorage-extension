@@ -44,6 +44,11 @@ Microsoft::WRL::ComPtr<ID3D12Device> ds_win32_get_d3d12_device();
 // bound applies to any reader queued behind the pending writer.
 static constexpr uint32_t COMPLETION_WAIT_SLICE_MS = 250;
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+// Deterministic observation for the one-shot SDK-lock warning; never bound.
+static std::atomic<int64_t> s_live_gpu_reenable_warning_count{ 0 };
+#endif
+
 // In template_release (!DEBUG_ENABLED), godot-cpp's RenderingServer::get_singleton()
 // passes nullptr to object_get_instance_binding() when RenderingServer is not
 // registered yet (e.g. MODULE_INITIALIZATION_LEVEL_SCENE), crashing with 0xC0000005.
@@ -280,13 +285,20 @@ template <typename T>
 struct ds_is_atomic_type<std::atomic<T>> : std::true_type {};
 
 #ifdef _WIN32
+// File-scope so an epoch change can drop the cached result. The early returns
+// below are still not latched: "no renderer yet" or "no device yet" is not an
+// answer, so a later call must be able to ask again.
+static std::mutex s_support_cache_mutex;
+static DSTORAGE_COMPRESSION_SUPPORT s_cached_support = DSTORAGE_COMPRESSION_SUPPORT_NONE;
+static bool s_support_cached = false;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+static std::atomic<int64_t> s_support_cache_reset_count{ 0 };
+#endif
+
 static DSTORAGE_COMPRESSION_SUPPORT query_gpu_decompression_support(uint16_t p_queue_capacity) {
 	// Guarded, and deliberately not latched on the early returns below: "no renderer
 	// yet" or "no device yet" is not an answer, so a later call must be able to ask
 	// again. An unguarded pair of statics here let two callers race on the cache.
-	static std::mutex s_support_cache_mutex;
-	static DSTORAGE_COMPRESSION_SUPPORT s_cached_support = DSTORAGE_COMPRESSION_SUPPORT_NONE;
-	static bool s_support_cached = false;
 	{
 		std::lock_guard<std::mutex> lock(s_support_cache_mutex);
 		if (s_support_cached) {
@@ -518,12 +530,28 @@ static const DSD3D12AdapterProbe &query_d3d12_adapter() {
 
 } // namespace
 
+void DSContext::clear_gpu_decompression_support_cache() {
+#ifdef _WIN32
+	{
+		std::lock_guard<std::mutex> lock(s_support_cache_mutex);
+		s_support_cached = false;
+		s_cached_support = DSTORAGE_COMPRESSION_SUPPORT_NONE;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_support_cache_reset_count.fetch_add(1, std::memory_order_release);
+#endif
+#endif
+}
+
 bool DSContext::is_gpu_decompression_available() const {
 	return get_gpu_decompression_support_tier() > 0;
 }
 
 bool DSContext::is_gpu_decompression_enabled() const {
-	return is_gpu_decompression_available() && !disable_gpu_decompression.load();
+	// An SDK instance configured with GPU decompression off cannot be flipped
+	// back on without a fresh initialize(), even if the user setting changed.
+	return !backend_gpu_decompression_locked_off.load(std::memory_order_acquire) &&
+			is_gpu_decompression_available() && !disable_gpu_decompression.load();
 }
 
 int DSContext::get_gpu_decompression_support_tier() const {
@@ -1266,6 +1294,8 @@ bool DSContext::initialize_ds_locked() {
 			{
 				std::unique_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
 				active_backend = backend;
+				backend_gpu_decompression_locked_off.store(
+						active_backend->is_gpu_decompression_config_locked_off(), std::memory_order_release);
 			}
 			init_status.store(INIT_STATUS_DIRECTSTORAGE_D3D12, std::memory_order_release);
 			initialized.store(true, std::memory_order_release);
@@ -1297,6 +1327,8 @@ bool DSContext::initialize_ds_locked() {
 	{
 		std::unique_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
 		active_backend = fallback_backend;
+		backend_gpu_decompression_locked_off.store(
+				active_backend->is_gpu_decompression_config_locked_off(), std::memory_order_release);
 	}
 #ifdef _WIN32
 	// A background-thread initialization that ends up on the software backend while
@@ -2204,6 +2236,27 @@ uint32_t DSContext::get_staging_buffer_size_mb() const {
 void DSContext::set_disable_gpu_decompression(bool p_disable) {
 	disable_gpu_decompression.store(p_disable);
 	runtime_override_mask.fetch_or(OVERRIDE_DISABLE_GPU_DECOMPRESSION, std::memory_order_release);
+	if (!p_disable) {
+		// Re-enabling is live only when the SDK instance was configured with GPU
+		// support. A locked-off instance needs a fresh initialize() cycle.
+		bool locked_off = false;
+		{
+			std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+			locked_off = initialized.load(std::memory_order_acquire) &&
+					!shut_down.load(std::memory_order_acquire) && active_backend &&
+					active_backend->is_gpu_decompression_config_locked_off();
+		}
+		static std::atomic<bool> warned{ false };
+		if (locked_off && !warned.exchange(true)) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			s_live_gpu_reenable_warning_count.fetch_add(1, std::memory_order_release);
+#endif
+			UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) +
+					"GPU decompression was locked off when the DirectStorage runtime was configured. "
+					"Set dsgd_extension/disable_gpu_decompression=false before startup, then call "
+					"shutdown_ds() + initialize_ds() to re-enable it for this runtime instance.");
+		}
+	}
 }
 
 bool DSContext::get_disable_gpu_decompression() const {
@@ -2287,6 +2340,18 @@ void DSContext::_debug_skip_next_flush_submission_for_testing() {
 
 int64_t DSContext::_debug_last_finalized_gpu_attribution_for_testing() const {
 	return last_finalized_gpu_attribution.load(std::memory_order_acquire);
+}
+
+int64_t DSContext::_get_live_gpu_reenable_warning_count_for_testing() const {
+	return s_live_gpu_reenable_warning_count.load(std::memory_order_acquire);
+}
+
+int64_t DSContext::_get_gpu_decompression_support_cache_reset_count_for_testing() const {
+#if defined(_WIN32) && (defined(DEBUG_ENABLED) || defined(DEV_ENABLED))
+	return s_support_cache_reset_count.load(std::memory_order_acquire);
+#else
+	return 0;
+#endif
 }
 
 bool DSContext::_debug_config_fields_are_atomic_for_testing() const {

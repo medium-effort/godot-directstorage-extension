@@ -133,6 +133,9 @@ private:
 	// Bits from RuntimeOverride, set by the explicit setters. Guarded by the
 	// atomic itself; no init_mutex needed for setters or the init reader.
 	std::atomic<uint32_t> runtime_override_mask{ 0 };
+	// Mirrors the applied DirectStorage configuration so is_gpu_decompression_enabled()
+	// stays false until a fresh initialize() after a locked-off boot.
+	std::atomic<bool> backend_gpu_decompression_locked_off{ false };
 
 	PlatformBackend *active_backend = nullptr;
 	// Backends whose shutdown() could not drain: their completion thread was detached
@@ -428,6 +431,11 @@ public:
 	// ProjectSettings again. Does not change current values immediately.
 	void reset_runtime_overrides();
 
+	// C++-only: called by Win32Backend when a fresh DirectStorage instance is
+	// configured, so a cached capability result from the old instance is not
+	// reused. Never bound in _bind_methods().
+	static void clear_gpu_decompression_support_cache();
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only seam: installs (or clears, with an empty function) the hook that
 	// initialize_ds_locked() fires at the publication point. Never bound in
@@ -459,6 +467,10 @@ public:
 	// Test-only observation of the final GPU-decompression attribution for the
 	// most recent finalized report. Never bound in _bind_methods().
 	int64_t _debug_last_finalized_gpu_attribution_for_testing() const;
+	// Test-only observation counts: one-shot re-enable warning and support-cache
+	// resets. Never bound in _bind_methods().
+	int64_t _get_live_gpu_reenable_warning_count_for_testing() const;
+	int64_t _get_gpu_decompression_support_cache_reset_count_for_testing() const;
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;

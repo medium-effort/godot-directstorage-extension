@@ -4726,3 +4726,72 @@ GDEX_TEST_T(win32_remediation, drain_partial_arm_failure_is_not_clean, TAG_INTEG
 #endif
 }
 
+GDEX_TEST_T(win32_remediation, sdk_locked_gpu_reinit_warning_and_cache_reset, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("The SDK-lock observation counters are compiled out of release builds.");
+#else
+    if (!godot::Win32Backend::probe_system_support()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        GDEX_SKIP("DSContext singleton absent: real extension not loaded in this fixture.");
+    }
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    const godot::String key("dsgd_extension/disable_gpu_decompression");
+    const bool had_setting = ps != nullptr && ps->has_setting(key);
+    const godot::Variant previous_setting = had_setting ? ps->get_setting(key) : godot::Variant();
+    const bool original_toggle = ds->get_disable_gpu_decompression();
+    ctx.add_teardown([ds, ps, key, had_setting, previous_setting, original_toggle]() {
+        if (ps != nullptr) {
+            if (had_setting) {
+                ps->set_setting(key, previous_setting);
+            } else {
+                ps->clear(key);
+            }
+        }
+        ds->set_disable_gpu_decompression(original_toggle);
+        ds->reset_runtime_overrides();
+        ds->shutdown_ds();
+        ds->initialize_ds();
+    });
+
+    // Preflight on a capable host: GPU decompression must work before we lock it off.
+    ds->shutdown_ds();
+    ds->set_disable_gpu_decompression(false);
+    GDEX_ASSERT_TRUE(ds->initialize_ds());
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver).");
+    }
+    ds->shutdown_ds();
+
+    const int64_t warnings_before = ds->_get_live_gpu_reenable_warning_count_for_testing();
+    ds->set_disable_gpu_decompression(true);
+    GDEX_ASSERT_TRUE(ds->initialize_ds());
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled());
+
+    // Re-enabling the same SDK instance cannot work, and must warn only once.
+    ds->set_disable_gpu_decompression(false);
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled());
+    GDEX_EXPECT_EQ(ds->_get_live_gpu_reenable_warning_count_for_testing(), warnings_before + 1);
+    ds->set_disable_gpu_decompression(false);
+    GDEX_EXPECT_EQ(ds->_get_live_gpu_reenable_warning_count_for_testing(), warnings_before + 1);
+
+    // A fresh configuration restores support and drops the cached probe result.
+    const int64_t resets_before = ds->_get_gpu_decompression_support_cache_reset_count_for_testing();
+    const int64_t epoch_before = godot::Win32Backend::_debug_dstorage_load_epoch();
+    ds->shutdown_ds();
+    GDEX_ASSERT_TRUE(ds->initialize_ds());
+    const int64_t epoch_delta = godot::Win32Backend::_debug_dstorage_load_epoch() - epoch_before;
+    const int64_t reset_delta = ds->_get_gpu_decompression_support_cache_reset_count_for_testing() - resets_before;
+    GDEX_EXPECT_EQ(reset_delta, epoch_delta);
+    GDEX_EXPECT_TRUE(ds->is_gpu_decompression_enabled());
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+

@@ -34,6 +34,9 @@ public:
 	// such telemetry return an empty Dictionary and the key is omitted, so the
 	// report shape stays stable on every platform.
 	virtual Dictionary get_backend_diagnostics() const { return Dictionary(); }
+	// True when the live backend instance was configured with DirectStorage GPU
+	// decompression locked off. Re-enabling that instance needs a fresh init.
+	virtual bool is_gpu_decompression_config_locked_off() const { return false; }
 
 	// How a backend refusal should be treated by the caller's retry loop.
 	// STAGED is "accepted". TRANSIENT is "resource busy, retry once the slot

@@ -298,7 +298,7 @@
 		<method name="set_disable_gpu_decompression">
 			<return type="void" />
 			<param index="0" name="disable" type="bool" />
-			<description>Enables or disables GPU decompression for subsequent initialization and requests. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
+			<description>Enables or disables GPU decompression for subsequent requests. When GPU support was active at initialization this toggles routing live. If the DirectStorage runtime was configured with GPU decompression locked off at boot, setting [code]false[/code] here only takes effect after [method shutdown_ds] and [method initialize_ds]; a one-shot warning reports that case. Calling this method latches a runtime override that wins over ProjectSettings on the next initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_disable_gpu_decompression_metacommand">
 			<return type="void" />

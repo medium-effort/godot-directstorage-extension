@@ -3293,6 +3293,12 @@ Dictionary Win32Backend::get_drive_info_for_path(const String &p_path) {
 	return res;
 }
 
+std::atomic<bool> Win32Backend::gpu_decompression_config_locked_off{ false };
+
+bool Win32Backend::is_gpu_decompression_config_locked_off() const {
+	return gpu_decompression_config_locked_off.load(std::memory_order_acquire);
+}
+
 #ifdef _WIN32
 void Win32Backend::apply_dstorage_configuration() {
 	DSContext *ctx = DSContext::get_singleton();
@@ -3338,6 +3344,13 @@ void Win32Backend::apply_dstorage_configuration() {
 		}
 		return;
 	}
+
+	// This is a fresh configuration for the loaded instance: remember its GPU
+	// switch and invalidate any cached capability result from the old instance.
+	// query_gpu_decompression_support() calls this before it probes, so the
+	// following query re-probes instead of reusing a stale NONE.
+	gpu_decompression_config_locked_off.store(resolved.disable_gpu_decompression, std::memory_order_release);
+	DSContext::clear_gpu_decompression_support_cache();
 
 	HRESULT hr = E_FAIL;
 	if (resolved.force_file_buffering || resolved.disable_bypass_io) {
