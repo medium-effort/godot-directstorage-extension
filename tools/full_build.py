@@ -20,8 +20,9 @@ def run(cmd, **kw):
 
 def fmt(ts):
     if ts.total_seconds() >= 60:
-        mins = int(ts.total_seconds() // 60)
-        return f"{mins}m {ts.seconds:02d}s ({ts.total_seconds():.1f}s total)"
+        total_secs = int(ts.total_seconds())
+        mins, secs = divmod(total_secs, 60)
+        return f"{mins}m {secs:02d}s ({ts.total_seconds():.1f}s total)"
     return f"{ts.total_seconds():.1f}s"
 
 
