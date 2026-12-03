@@ -3309,3 +3309,70 @@ GDEX_TEST(dspkg, get_archive_info_reports_header_and_capabilities) {
 	GDEX_EXPECT_FALSE(static_cast<bool>(arch_info["is_encrypted"]));
 	GDEX_EXPECT_TRUE(static_cast<int64_t>(arch_info["capabilities"]) >= 0);
 }
+
+GDEX_TEST(dspkg, gdeflate_validated_flag_set_when_valid_and_cleared_on_mismatch) {
+	const char *dstex_path = "user://gdextest_gdeflate_val.dstex";
+	const char *valid_pkg_path = "user://gdextest_gdeflate_val_ok.dspkg";
+	const char *mismatch_pkg_path = "user://gdextest_gdeflate_val_bad.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(valid_pkg_path);
+	remove_temp_file(mismatch_pkg_path);
+	ctx.add_teardown([dstex_path, valid_pkg_path, mismatch_pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(valid_pkg_path);
+		remove_temp_file(mismatch_pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+	godot::Ref<godot::DSTex> tex_reader;
+	tex_reader.instantiate();
+	godot::Dictionary hdr = tex_reader->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_FALSE(hdr.is_empty());
+
+	// 1. Valid GDeflate archive: DSPKG_FLAG_GDEFLATE_VALIDATED must be set.
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(valid_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://gdeflate_val_ok.png"), godot::String(dstex_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))), static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
+		godot::Dictionary info = reader->get_archive_info();
+		GDEX_EXPECT_TRUE((static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0);
+	}
+
+	// 2. Mismatched mip_uncompressed_sizes override: finalize() still succeeds,
+	//    but DSPKG_FLAG_GDEFLATE_VALIDATED is cleared so runtime validates per-stream.
+	{
+		godot::PackedInt32Array override_unc;
+		override_unc.resize(2);
+		override_unc[0] = 512;
+		override_unc[1] = 1024;
+		godot::Dictionary override_md;
+		override_md["version"] = hdr["version"];
+		override_md["mip_sizes"] = hdr.get("mip_sizes", godot::PackedInt32Array());
+		override_md["mip_uncompressed_sizes"] = override_unc;
+		override_md["mip_row_pitches"] = hdr.get("mip_row_pitches", godot::PackedInt32Array());
+
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(mismatch_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://gdeflate_val_bad.png"), godot::String(dstex_path), override_md)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(mismatch_pkg_path))), static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
+		godot::Dictionary info = reader->get_archive_info();
+		GDEX_EXPECT_EQ(static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED), 0);
+	}
+}
