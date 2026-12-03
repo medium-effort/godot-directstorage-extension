@@ -2076,6 +2076,7 @@ Error DSPkg::finalize() {
 	// Payloads are streamed in bounded chunks straight from the source, so the
 	// builder's peak memory is the entry metadata plus one chunk, never the
 	// whole project's compressed texture bytes.
+	bool all_gdeflate_validated = true;
 	constexpr uint64_t STREAM_CHUNK_SIZE = 1024ULL * 1024ULL;
 	auto stream_source_range = [&](FileAccess *p_source, uint64_t p_source_offset, uint64_t p_size,
 			bool p_validate_gdeflate = false, uint64_t p_expected_uncompressed = 0, const String &p_source_path = String()) -> bool {
@@ -2096,13 +2097,12 @@ Error DSPkg::finalize() {
 				UtilityFunctions::push_error("DSPkg: Source texture ended while streaming its payload.");
 				return false;
 			}
-			if (first_chunk && p_validate_gdeflate) {
+			if (first_chunk && p_validate_gdeflate && all_gdeflate_validated) {
 				String error;
 				if (!dsgd_gdeflate::validate_stream_header(
 							chunk.ptr(), static_cast<size_t>(chunk.size()),
 							p_source_offset, p_expected_uncompressed, "DSPkg: ", p_source_path, error)) {
-					UtilityFunctions::push_error(error);
-					return false;
+					all_gdeflate_validated = false;
 				}
 			}
 			first_chunk = false;
@@ -2366,23 +2366,20 @@ Error DSPkg::finalize() {
 				const uint64_t out_size = write_stored
 						? static_cast<uint64_t>(repack_frames[i][mip].size())
 						: (repack_entry ? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])) : mip_size);
-				bool ok = true;
+				bool ok;
 				if (write_stored) {
-					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::GDEFLATE) && all_gdeflate_validated) {
 						String error;
 						if (!dsgd_gdeflate::validate_stream_header(
 									repack_frames[i][mip].ptr(), static_cast<size_t>(repack_frames[i][mip].size()),
 									0, static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])),
 									"DSPkg: ", item.dstex_path, error)) {
-							UtilityFunctions::push_error(error);
-							ok = false;
+							all_gdeflate_validated = false;
 						}
 					}
-					if (ok) {
-						ok = write_bytes(repack_frames[i][mip].ptr(), static_cast<uint64_t>(repack_frames[i][mip].size()));
-						if (!ok) {
-							write_failed = true;
-						}
+					ok = write_bytes(repack_frames[i][mip].ptr(), static_cast<uint64_t>(repack_frames[i][mip].size()));
+					if (!ok) {
+						write_failed = true;
 					}
 				} else {
 					ok = repack_entry
@@ -2420,23 +2417,20 @@ Error DSPkg::finalize() {
 				const uint64_t out_size = write_stored
 						? static_cast<uint64_t>(repack_frames[i][slice].size())
 						: (repack_entry ? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[slice])) : slice_size);
-				bool ok = true;
+				bool ok;
 				if (write_stored) {
-					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::GDEFLATE) && all_gdeflate_validated) {
 						String error;
 						if (!dsgd_gdeflate::validate_stream_header(
 									repack_frames[i][slice].ptr(), static_cast<size_t>(repack_frames[i][slice].size()),
 									0, static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[slice])),
 									"DSPkg: ", item.dstex_path, error)) {
-							UtilityFunctions::push_error(error);
-							ok = false;
+							all_gdeflate_validated = false;
 						}
 					}
-					if (ok) {
-						ok = write_bytes(repack_frames[i][slice].ptr(), static_cast<uint64_t>(repack_frames[i][slice].size()));
-						if (!ok) {
-							write_failed = true;
-						}
+					ok = write_bytes(repack_frames[i][slice].ptr(), static_cast<uint64_t>(repack_frames[i][slice].size()));
+					if (!ok) {
+						write_failed = true;
 					}
 				} else {
 					const uint64_t expected_uncompressed = (item.source_version == 2 || item.source_version == 3)
@@ -2489,6 +2483,34 @@ Error DSPkg::finalize() {
 		file->close();
 		DirAccess::remove_absolute(build_output_path);
 		return ERR_FILE_CANT_WRITE;
+	}
+
+	if (!all_gdeflate_validated) {
+		*header_flags &= static_cast<uint16_t>(~DSPKG_FLAG_GDEFLATE_VALIDATED);
+		if (m_encryption_enabled) {
+			const uint64_t ciphertext_len = total_data_offset - header_envelope_size;
+			uint8_t nonce[DSPKG_ENCRYPTION_NONCE_SIZE] = { 0 };
+			memcpy(nonce, header_salt, 16);
+			memcpy(nonce + 16, write_v5 ? DOMAIN_SEPARATOR_V5 : DOMAIN_SEPARATOR, 8);
+			std::array<uint8_t, 32> local_key = m_encryption_key;
+			PackedByteArray ciphertext;
+			ciphertext.resize(ciphertext_len);
+			uint8_t mac[DSPKG_ENCRYPTION_MAC_SIZE] = { 0 };
+			crypto_aead_lock(ciphertext.ptrw(), mac, local_key.data(), nonce,
+					header_bytes, header_len, entries_buf.ptr(), ciphertext_len);
+			crypto_wipe(local_key.data(), 32);
+			file->seek(0);
+			if (!write_bytes(header_bytes, header_len) ||
+					!write_bytes(mac, DSPKG_ENCRYPTION_MAC_SIZE) ||
+					!write_bytes(ciphertext.ptr(), ciphertext_len)) {
+				return fail_write("header");
+			}
+		} else {
+			file->seek(static_cast<int64_t>(offsetof(DSPkgHeader, flags)));
+			if (!write_bytes(reinterpret_cast<const uint8_t *>(header_flags), sizeof(uint16_t))) {
+				return fail_write("header");
+			}
+		}
 	}
 
 	file->close();
