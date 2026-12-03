@@ -53,7 +53,9 @@ on:
       - '.gitignore'
 
 concurrency:
-  group: gdextest-${{ github.workflow }}-${{ github.ref }}
+  # Include dispatch inputs so different runner selections coexist; repeats of
+  # the same selection still supersede the older run. Push/PR inputs are empty.
+  group: gdextest-${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner_os }}-${{ inputs.runner_os_list }}
   cancel-in-progress: true
 
 permissions:
