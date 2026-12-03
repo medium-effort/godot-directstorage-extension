@@ -340,7 +340,10 @@ jobs:
           else
             if [ "${{ steps.gdextest.outcome }}" = "failure" ]; then
               echo "Publishing gdextest failure summary from gdextest.log"
-              python .github/scripts/extract_build_errors.py gdextest.log --kind test
+              # Compiler diagnostics for the failing source lines live in the
+              # build log, not the test log. Attach them so the summary carries
+              # the root cause (e.g. Clang -Wdangling) without opening the run.
+              python .github/scripts/extract_build_errors.py gdextest.log --kind test --context-log scons-build.log
             fi
             if [ "${{ steps.gut.outcome }}" = "failure" ]; then
               echo "Publishing GUT failure summary from gut.log"

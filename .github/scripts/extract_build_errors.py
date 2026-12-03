@@ -23,6 +23,16 @@ TEST_FAILURE_PATTERN = re.compile(r"^\s*(?:❌|\[\s*FAILED\s*\])", re.IGNORECASE
 TEST_FAILURE_SUMMARY_HEADER = re.compile(r"^\s*\[\s*FAILED\s*\]\s+\d+\s+tests?,\s+listed below:", re.IGNORECASE)
 TEST_RESULT_LINE = re.compile(r"^\s*\[(?:\s*(?:RUN|OK|FAILED|PASSED|SKIPPED)\s*|[-=]{4,})\]", re.IGNORECASE)
 
+# Source locations named by failing-test detail lines ("foo.cpp:123: expected ...")
+# and by compiler diagnostics ("foo.cpp:123:45: warning: ..."). std::min-style
+# temporaries bound by the gdextest macros produce dangling-reference warnings
+# only in the build log, so test failures need to be joined to those diagnostics.
+SOURCE_LOCATION_PATTERN = re.compile(r"(?P<path>[A-Za-z0-9_./\\-]+\.(?:cpp|cc|h|gd)):(?P<line>\d+):")
+COMPILER_DIAGNOSTIC_PATTERN = re.compile(
+    r"^(?P<path>[A-Za-z0-9_./\\-]+\.(?:cpp|cc|h|gd)):(?P<line>\d+):(?:\d+:)?\s*(?:warning|error):",
+    re.IGNORECASE,
+)
+
 # Patterns that indicate an actual error line
 ERROR_PATTERNS = [
     re.compile(r":\s*(fatal error|error)\s*:", re.IGNORECASE),          # GCC / Clang
@@ -207,9 +217,59 @@ def extract_error_blocks(log_content: str, max_blocks: int = 20, kind: str = "bu
     return (blocks, total_errors)
 
 
-def format_markdown(log_content: str, os_name: str, kind: str = "build") -> str:
+def normalise_path(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def parse_failure_locations(log_content: str) -> set:
+    """Source (path, line) pairs named by indented failing-test detail lines."""
+    locations = set()
+    for line in log_content.splitlines():
+        if not line.startswith((" ", "\t")) and not TEST_FAILURE_PATTERN.search(line):
+            continue
+        for match in SOURCE_LOCATION_PATTERN.finditer(line):
+            locations.add((normalise_path(match.group("path")), int(match.group("line"))))
+    return locations
+
+
+def extract_matching_diagnostics(context_log: str, locations: set, max_blocks: int = 10) -> List[str]:
+    """Compiler diagnostics emitted at the exact locations of failing tests."""
+    if not locations or not context_log:
+        return []
+    lines = context_log.splitlines(keepends=True)
+    blocks: List[str] = []
+    seen = set()
+    for idx, line in enumerate(lines):
+        match = COMPILER_DIAGNOSTIC_PATTERN.match(line)
+        if not match:
+            continue
+        path = normalise_path(match.group("path"))
+        line_no = int(match.group("line"))
+        if not any(line_no == wanted_line and (path == wanted or path.endswith("/" + wanted))
+                   for wanted, wanted_line in locations):
+            continue
+        key = (path, line_no, line.strip())
+        if key in seen:
+            continue
+        seen.add(key)
+        end = idx + 1
+        while end < len(lines) and (end - idx) < 12 and is_continuation_line(lines[end]):
+            if COMPILER_DIAGNOSTIC_PATTERN.match(lines[end]) or is_error_line(lines[end]):
+                break
+            end += 1
+        block = "".join(lines[idx:end]).rstrip()
+        if block not in blocks:
+            blocks.append(block)
+        if len(blocks) >= max_blocks:
+            break
+    return blocks
+
+
+def format_markdown(log_content: str, os_name: str, kind: str = "build", context_log: str = "") -> str:
     labels = FAILURE_KINDS.get(kind, FAILURE_KINDS["build"])
     blocks, total_errors = extract_error_blocks(log_content, kind=kind)
+    context_blocks = extract_matching_diagnostics(context_log, parse_failure_locations(log_content)) \
+        if kind == "test" else []
     lines = log_content.splitlines()
     tail_lines = lines[-40:] if len(lines) > 40 else lines
     tail_text = "\n".join(tail_lines)
@@ -231,6 +291,18 @@ def format_markdown(log_content: str, os_name: str, kind: str = "build") -> str:
         md.append(f"**Notice:** {labels['empty']}")
         md.append("")
 
+    if kind == "test" and context_log:
+        if context_blocks:
+            md.append("<details open><summary><b>Compiler Diagnostics At Failing Test Locations</b></summary>")
+            md.append("")
+            md.append("```text")
+            md.append("\n\n---\n\n".join(context_blocks))
+            md.append("```")
+            md.append("</details>")
+        else:
+            md.append("**Notice:** No compiler diagnostics matched the failing test locations in the build log.")
+        md.append("")
+
     md.append(f"<details><summary><b>{labels['tail']} (Tail - Last 40 lines)</b></summary>")
     md.append("")
     md.append("```text")
@@ -248,6 +320,8 @@ def main():
     parser.add_argument("os_name", nargs="?", default=None)
     parser.add_argument("--kind", choices=sorted(FAILURE_KINDS), default="build",
                         help="Which step failed; selects the summary heading and wording.")
+    parser.add_argument("--context-log", default=None,
+                        help="Build log to mine for compiler diagnostics at failing test locations (--kind test).")
     args = parser.parse_args()
 
     log_file = args.log_file
@@ -265,7 +339,15 @@ def main():
     with open(log_file, "r", encoding="utf-8", errors="replace") as f:
         log_content = ANSI_ESCAPE.sub("", f.read())
 
-    markdown_output = format_markdown(log_content, os_name, args.kind)
+    context_content = ""
+    if args.context_log:
+        if os.path.exists(args.context_log):
+            with open(args.context_log, "r", encoding="utf-8", errors="replace") as f:
+                context_content = ANSI_ESCAPE.sub("", f.read())
+        else:
+            print(f"Warning: context log file '{args.context_log}' not found.", file=sys.stderr)
+
+    markdown_output = format_markdown(log_content, os_name, args.kind, context_content)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:
