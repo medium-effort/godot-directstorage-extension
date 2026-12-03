@@ -2072,6 +2072,7 @@ bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
 		if (stream_driver == nullptr) {
 			stream_driver = new DSStreamDriver();
 			stream_driver->set_background_pacing(is_stream_background_pacing());
+			stream_driver->set_slice_debug(stream_slice_debug);
 			stream_driver->apply_pacing_config(stream_pacing_config);
 		}
 		driver = stream_driver;
@@ -2115,6 +2116,18 @@ Dictionary DSContext::get_stream_pacing_config() const {
 		return stream_driver->get_pacing_config();
 	}
 	return stream_pacing_config;
+}
+
+void DSContext::set_stream_slice_debug(bool p_enabled) {
+	std::lock_guard<std::mutex> lock(init_mutex);
+	stream_slice_debug = p_enabled;
+	if (stream_driver != nullptr) {
+		stream_driver->set_slice_debug(p_enabled);
+	}
+}
+
+bool DSContext::is_stream_slice_debug() const {
+	return stream_slice_debug;
 }
 
 void DSContext::reset_stream_slice_stats() {
@@ -2526,8 +2539,12 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_stream_slice_stats"), &DSContext::get_stream_slice_stats);
 	ClassDB::bind_method(D_METHOD("get_stream_pressure_label"), &DSContext::get_stream_pressure_label);
 	ClassDB::bind_method(D_METHOD("get_stream_slice_ema_ms"), &DSContext::get_stream_slice_ema_ms);
+	ClassDB::bind_method(D_METHOD("set_stream_slice_debug", "enabled"), &DSContext::set_stream_slice_debug);
+	ClassDB::bind_method(D_METHOD("is_stream_slice_debug"), &DSContext::is_stream_slice_debug);
 	ClassDB::bind_method(D_METHOD("set_stream_pacing_config", "config"), &DSContext::set_stream_pacing_config);
 	ClassDB::bind_method(D_METHOD("get_stream_pacing_config"), &DSContext::get_stream_pacing_config);
+	ClassDB::bind_method(D_METHOD("set_stream_background_pacing", "enabled"), &DSContext::set_stream_background_pacing);
+	ClassDB::bind_method(D_METHOD("is_stream_background_pacing"), &DSContext::is_stream_background_pacing);
 	ClassDB::bind_method(D_METHOD("reset_stream_slice_stats"), &DSContext::reset_stream_slice_stats);
 	ClassDB::bind_method(D_METHOD("queue_scene_prep", "scene_tag", "paths", "chunk_size", "prefer_gpu", "max_chunk_bytes", "paced_cpu"), &DSContext::queue_scene_prep);
 	ClassDB::bind_method(D_METHOD("take_completed_scene_preps"), &DSContext::take_completed_scene_preps);

@@ -148,6 +148,7 @@ private:
 	DSStreamDriver *stream_driver = nullptr;
 	// Last pacing config pushed from DSRuntime; applied if a driver is created later.
 	Dictionary stream_pacing_config;
+	bool stream_slice_debug = false;
 	// Backends whose shutdown() could not drain: their completion thread was detached
 	// and still holds `this`, so the object must never be freed. Parked here for the
 	// life of the process on purpose - a deliberate leak, reported through
@@ -407,6 +408,8 @@ public:
 	double get_stream_slice_ema_ms() const;
 	void set_stream_pacing_config(const Dictionary &p_config);
 	Dictionary get_stream_pacing_config() const;
+	void set_stream_slice_debug(bool p_enabled);
+	bool is_stream_slice_debug() const;
 	void reset_stream_slice_stats();
 	// Stage 1 native scene-prewarm prep, owned by DSPreloader.
 	int64_t queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,

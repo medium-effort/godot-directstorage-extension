@@ -18,6 +18,7 @@
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
 
@@ -92,9 +93,12 @@ void DSStreamDriver::update_pressure_label(const String &p_label, double p_ema_m
 	if (p_label == slice_label) {
 		return;
 	}
+	if (pacing.slice_debug) {
+		UtilityFunctions::print(String("[dsgd Extension] DSRuntime slice: ") + slice_label + " -> " + p_label +
+				" (ema " + String::num(p_ema_ms, 1) + " ms)");
+	}
 	slice_label = p_label;
 	pressure_label_changed = true;
-	(void)p_ema_ms;
 }
 
 Dictionary DSStreamDriver::get_slice_stats() const {
@@ -176,6 +180,18 @@ void DSStreamDriver::reset_stats() {
 	// EMA and baseline deliberately survive, matching DSRuntime.reset_slice_stats().
 }
 
+void DSStreamDriver::set_background_pacing(bool p_enabled) {
+	pacing.background_pacing = p_enabled;
+	// Match the old DSRuntime.set_background_pacing() reset so stale AIMD state
+	// from loading mode cannot carry into gameplay mode or vice versa.
+	gpu_pump_frames_since = 0;
+	gpu_pump_cooldown_frames = 0;
+	cpu_poll_cooldown_frames = 0;
+	cpu_pump_cooldown_frames = 0;
+	gpu_window_chunks = 1;
+	cpu_window_init = false;
+}
+
 int DSStreamDriver::get_active_task_count() const {
 	int count = 0;
 	if (stream_flush_task != nullptr) {
@@ -249,7 +265,7 @@ void DSStreamDriver::compute_thresholds(double &r_mild_at, double &r_heavy_at, d
 }
 
 void DSStreamDriver::execute_task(TaskPayload *p_task) {
-	if (p_task == nullptr || p_task->driver == nullptr || p_task->driver->shutting_down.load()) {
+	if (p_task == nullptr || p_task->shutting_down == nullptr || p_task->shutting_down->load()) {
 		return;
 	}
 	DSContext *ctx = DSContext::get_singleton();
@@ -288,13 +304,18 @@ void DSStreamDriver::dispatch(TaskPayload *&r_slot, TaskKind p_kind, int p_items
 	}
 	TaskPayload *payload = new TaskPayload();
 	payload->kind = p_kind;
-	payload->driver = this;
+	payload->shutting_down = shutting_down;
 	payload->items = p_items;
 	payload->bytes = p_bytes;
 	payload->usec = p_usec;
 	const String name = p_kind == TaskKind::STREAM_FLUSH ? "DS_StreamFlush" :
 			(p_kind == TaskKind::CPU_PUMP ? "DS_CpuPrewarmPump" : "DS_PollCompleted");
 	payload->id = pool->add_native_task(&DSStreamDriver::task_entry, payload, false, name);
+	if (payload->id == static_cast<int64_t>(WorkerThreadPool::INVALID_TASK_ID)) {
+		// No task was started; leaving the slot set would wedge it forever.
+		delete payload;
+		return;
+	}
 	r_slot = payload;
 }
 
@@ -314,7 +335,7 @@ bool DSStreamDriver::reap(TaskPayload *&r_slot) {
 }
 
 void DSStreamDriver::shutdown() {
-	if (shutting_down.exchange(true)) {
+	if (shutting_down->exchange(true)) {
 		return;
 	}
 	Time *time = Time::get_singleton();
@@ -343,7 +364,7 @@ void DSStreamDriver::shutdown() {
 }
 
 bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
-	if (shutting_down.load()) {
+	if (shutting_down->load()) {
 		return false;
 	}
 	DSContext *ctx = DSContext::get_singleton();
@@ -401,14 +422,14 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	const int loading_items = std::clamp(cores, 6, 24);
 	int slice_items = 2;
 	int slice_usec = 4000;
-	String slice_label = "mild";
+	String next_label = "mild";
 	if (slice_ema_ms > heavy_at) {
 		slice_items = 1;
-		slice_label = "heavy";
+		next_label = "heavy";
 		smooth_streak = 0;
 	} else if (slice_ema_ms > mild_at) {
 		slice_items = 2;
-		slice_label = "mild";
+		next_label = "mild";
 		smooth_streak = 0;
 	} else {
 		smooth_streak++;
@@ -420,14 +441,14 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 				slice_items = pacing.background_pacing ? 2 : std::max(3, loading_items / 2);
 				slice_usec = pacing.background_pacing ? 4000 : 6000;
 			}
-			slice_label = "warm";
+			next_label = "warm";
 		}
 	}
-	update_pressure_label(slice_label, slice_ema_ms);
+	update_pressure_label(next_label, slice_ema_ms);
 
 	// 4. GPU chunk pumping.
 	const bool has_gpu_unbuilt = cache->get_unbuilt_gpu_prewarm_count(0) > 0;
-	const String gpu_slice_label = effective_gpu_slice_label(slice_label, frame_ms, gpu_mild_budget, gpu_heavy_budget);
+	const String gpu_slice_label = effective_gpu_slice_label(next_label, frame_ms, gpu_mild_budget, gpu_heavy_budget);
 	Time *time = Time::get_singleton();
 	if (pacing.background_pacing) {
 		const bool gpu_in_flight = cache->has_gpu_requests_in_flight(0);
@@ -459,7 +480,9 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 				cache->pump_gpu_prewarm();
 			}
 		}
-	} else if (has_gpu_unbuilt) {
+	} else {
+		// Loading-screen mode always attempted a pump; pump_gpu_prewarm() is a
+		// no-op when no chunk is queued, so do not gate it on the count snapshot.
 		const uint64_t start = time != nullptr ? time->get_ticks_usec() : 0;
 		for (int i = 0; i < pacing.gpu_loading_max_chunks_per_frame; i++) {
 			cache->pump_gpu_prewarm();
@@ -483,12 +506,12 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			const int64_t in_flight_bytes = cache->get_in_flight_cpu_prewarm_bytes(0);
 			const bool did_pump = cpu_pump_cooldown_frames == 0 && cpu_pump_task == nullptr &&
 					cpu_window_items > in_flight_items && cpu_window_bytes > in_flight_bytes;
-			step_cpu_aimd(slice_label, frame_ms, mild_at, heavy_at, cores, did_pump);
+			step_cpu_aimd(next_label, frame_ms, mild_at, heavy_at, cores, did_pump);
 			if (cpu_pump_cooldown_frames > 0) {
 				cpu_pump_cooldown_frames--;
 			} else {
-				const int avail_items = cpu_window_items - cache->get_in_flight_cpu_prewarm_count(0);
-				const int64_t avail_bytes = cpu_window_bytes - cache->get_in_flight_cpu_prewarm_bytes(0);
+				const int avail_items = cpu_window_items - in_flight_items;
+				const int64_t avail_bytes = cpu_window_bytes - in_flight_bytes;
 				if (avail_items > 0 && avail_bytes > 0 && cpu_pump_task == nullptr) {
 					dispatch(cpu_pump_task, TaskKind::CPU_PUMP, avail_items,
 							std::min<int64_t>(avail_bytes, pacing.cpu_bg_max_bytes_per_call), 0);
@@ -515,11 +538,11 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			const bool dummy_renderer = dsgd_texture_pipeline::is_dummy_renderer();
 			if (dummy_renderer) {
 				cache->poll_completed(0, slice_items, 0, false);
-				record_slice_stat(slice_label);
+				record_slice_stat(next_label);
 				recorded_slice = true;
 			} else {
 				dispatch(cpu_poll_task, TaskKind::CPU_POLL, slice_items, 0, slice_usec);
-				record_slice_stat(slice_label);
+				record_slice_stat(next_label);
 				recorded_slice = true;
 			}
 		}
@@ -529,6 +552,11 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	}
 	if (!drain_reported && cpu_poll_task == nullptr && cache->get_unbuilt_prewarm_count(0) == 0) {
 		drain_reported = true;
+		if (pacing.slice_debug) {
+			UtilityFunctions::print(String("[dsgd Extension] DSRuntime prewarm drained: warm=") +
+					String::num(warm_slices) + " mild=" + String::num(mild_slices) +
+					" heavy=" + String::num(heavy_slices));
+		}
 	}
 
 	// 7. Frame-time window: sample every frame, bracket only active streams.

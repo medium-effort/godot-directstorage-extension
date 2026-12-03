@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 
 namespace godot {
 
@@ -51,7 +52,9 @@ public:
 
 	const DSStreamPacingConfig &get_pacing() const { return pacing; }
 	void set_pacing(const DSStreamPacingConfig &p_config) { pacing = p_config; }
-	void set_background_pacing(bool p_enabled) { pacing.background_pacing = p_enabled; }
+	void set_background_pacing(bool p_enabled);
+	void set_slice_debug(bool p_enabled) { pacing.slice_debug = p_enabled; }
+	bool is_slice_debug() const { return pacing.slice_debug; }
 	void apply_pacing_config(const Dictionary &p_config);
 	Dictionary get_pacing_config() const;
 
@@ -96,7 +99,8 @@ private:
 
 	struct TaskPayload {
 		TaskKind kind = TaskKind::STREAM_FLUSH;
-		DSStreamDriver *driver = nullptr;
+		// Shared with the driver so a late worker never dereferences a destroyed driver.
+		std::shared_ptr<std::atomic<bool>> shutting_down;
 		int items = 0;
 		int64_t bytes = 0;
 		int usec = 0;
@@ -143,7 +147,7 @@ private:
 	TaskPayload *cpu_pump_task = nullptr;
 	TaskPayload *cpu_poll_task = nullptr;
 
-	std::atomic<bool> shutting_down{ false };
+	std::shared_ptr<std::atomic<bool>> shutting_down = std::make_shared<std::atomic<bool>>(false);
 	bool frame_window_open = false;
 };
 

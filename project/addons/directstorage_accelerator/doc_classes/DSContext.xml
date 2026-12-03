@@ -216,6 +216,22 @@
 			<return type="float" />
 			<description>Returns the native frame-time EMA in milliseconds for the current pressure label. Call only when [method tick_stream] reports a transition.</description>
 		</method>
+		<method name="set_stream_background_pacing">
+			<param index="0" name="enabled" type="bool" />
+			<description>Enables or disables active-gameplay background pacing in the native stream coordinator.</description>
+		</method>
+		<method name="is_stream_background_pacing">
+			<return type="bool" />
+			<description>Returns whether native background pacing is enabled.</description>
+		</method>
+		<method name="set_stream_slice_debug">
+			<param index="0" name="enabled" type="bool" />
+			<description>Enables native logging of pressure-label transitions and prewarm drain events.</description>
+		</method>
+		<method name="is_stream_slice_debug">
+			<return type="bool" />
+			<description>Returns whether native slice logging is enabled.</description>
+		</method>
 		<method name="get_stream_slice_stats">
 			<return type="Dictionary" />
 			<description>Returns the native coordinator's slice counters and state: [code]warm[/code], [code]mild[/code], [code]heavy[/code], [code]label[/code], [code]ema_ms[/code], and [code]baseline_ms[/code]. Empty before the first [method tick_stream] call.</description>

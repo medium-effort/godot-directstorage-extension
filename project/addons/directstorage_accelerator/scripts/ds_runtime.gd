@@ -5,6 +5,14 @@
 
 extends Node
 
+## DirectStorage runtime coordinator and watchdog autoload.
+##
+## [b]Overview:[/b] Owns the startup watchdog that checks the native binary and asset archive, drives the async texture prewarm queue once per frame without blocking the main thread, and reports per-tag progress. [br][br]
+## [b]Processing:[/b] [method _process] only drives the native stream pump through [method DSContext.tick_stream]. A busy backend keeps its requests for the next frame; completion is never waited on, so synchronous loads stay unaffected. When the extension is missing or uninitialized, processing is a no-op. [br][br]
+## [b]Completion and progress:[/b] Finished batches are harvested without blocking and completed textures are built with [method DSTextureCache.poll_completed]. Progress is reported by [signal prewarm_progress] and [signal prewarm_finished]; the current state is available from [method DSPreloader.get_prewarm_progress] and [method DSPreloader.is_prewarm_complete]. Use [method track_prewarm] after [method DSPreloader.prewarm_async] returns a tag. Untracked tags still load in the background but emit no signals. [br][br]
+## [b]Scene prewarming:[/b] [method start_scene_prewarm] chains native texture prewarming with [code]ResourceLoader.load_threaded_request()[/code] and reports [signal scene_prewarm_progress] and [signal scene_prewarm_finished]. [br][br]
+## [b]Boot verdict:[/b] Exported builds print one [code]DSPKG_BOOT[/code] line. Failures print on every boot; success prints only when validation or verbose output was requested. The release gate reads that line instead of the exit code.
+
 const LOG_PREFIX: String = "[dsgd Extension] "
 const RUNTIME_INSTALLER_PATH: String = "res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd"
 
@@ -14,31 +22,6 @@ const RUNTIME_INSTALLER_PATH: String = "res://addons/directstorage_accelerator/s
 ## (`ds_preloader.gd`), so the autoload's signal is derived from it instead of
 ## re-implementing half of it.
 const PRELOADER_SCRIPT := preload("uid://h8ts55gju2q4")
-
-## DirectStorage Runtime Coordinator & Watchdog Autoload
-##
-## Author: MediumEffort
-## Description: Owns the DirectStorage startup watchdog (native binary and asset
-## archive integrity checks), drives the async texture prewarm queue once per frame
-## without blocking the main thread, and reports per-tag progress.
-##
-## - `_process` only submits the prewarm queue via `flush_stream_async()`
-##   (non-blocking: when the backend is busy the queue is kept for retry
-##   next frame). It never blocks waiting for completion, so regular
-##   synchronous loads are unaffected.
-## - Finished batches are collected without blocking, and completed prewarm
-##   textures are built into usable textures via
-##   `DSTextureCache.poll_completed()`.
-## - Per-tag progress surfaces as `prewarm_progress(tag, done, total)` /
-##   `prewarm_finished(tag)`, polled from `get_prewarm_progress(tag)` /
-##   `is_prewarm_complete(tag)`. Tags are tracked via `track_prewarm(tag)`
-##   (call after `prewarm_async()` returns a tag); untracked tags still load
-##   in the background, they just emit no progress signals.
-## - When the extension is missing or uninitialized, `_process` does nothing,
-##   so regular `ResourceLoader.load()` calls keep working untouched.
-## - Exported builds print one `DSPKG_BOOT` verdict line: a failure line on
-##   every boot, the success line only when the boot was asked to validate or
-##   to be verbose. The release gate reads that line instead of the exit code.
 
 ## Machine-readable boot verdict. A failure prints on every boot; the success
 ## line prints only in validate/verbose mode so a normal boot stays silent.
@@ -115,21 +98,11 @@ var _has_frame_window_stats: bool = false
 var _stream_api_missing_warned: bool = false
 ## Set once the missing-prewarm-progress-API warning has been emitted (avoids spamming).
 var _prewarm_api_missing_warned: bool = false
-## Cached native context and capability flags. All are derived in one probe pass
-## and refreshed on GDExtension reload, so _process() needs only a validity check.
+## Cached native context and its two capability groups. All native methods from
+## this migration land together, so one probe per group is enough.
 var _native_context: Object = null
-var _can_tick_stream: bool = false
-var _can_scene_prep: bool = false
-var _can_queue_scene_prep: bool = false
-var _can_cancel_scene_prep: bool = false
-var _can_prewarm_progress: bool = false
-var _can_prewarm_complete: bool = false
-var _can_pacing_config: bool = false
-var _can_background_pacing: bool = false
-var _can_reset_stats: bool = false
-var _can_slice_stats: bool = false
-var _can_pressure_label: bool = false
-var _can_gpu_decompression_enabled: bool = false
+var _has_native_driver: bool = false
+var _has_prewarm_api: bool = false
 ## Cached primary autoload node for secondary alias nodes.
 var _primary_runtime: Node = null
 var _reload_signals_connected: bool = false
@@ -194,33 +167,85 @@ var _gpu_pump_frames_since: int = 0
 ## Live-tunable streaming preset. PROFILE_BALANCED reproduces the constants
 ## above exactly; PROFILE_CUSTOM means set_pacing_config() applied overrides.
 enum StreamingProfile {
+	## Smallest background windows and CPU budgets with the longest pump strides; favors a steady frame time over streaming throughput.
 	PROFILE_SMOOTH,
+	## Default preset. Restores the declared pacing constants exactly, including the background window and budget defaults.
 	PROFILE_BALANCED,
+	## Largest background windows and CPU budgets with the shortest pump strides; favors throughput over frame-time headroom. Loading-screen throttles and the per-call CPU dispatch cap keep their PROFILE_BALANCED values.
 	PROFILE_FAST,
+	## State marker set by set_pacing_config() when a recognized override is applied. apply_streaming_profile() ignores it so overrides are not erased.
 	PROFILE_CUSTOM,
 }
 
 var _streaming_profile: int = StreamingProfile.PROFILE_BALANCED
-## Loading-screen GPU chunk ceiling per frame (1..32).
-var gpu_loading_max_chunks_per_frame: int = GPU_LOADING_PUMP_MAX_CHUNKS_PER_FRAME
+## Suppresses per-key native pushes while a preset applies all ten keys.
+var _pacing_push_suppressed: bool = false
+
+## Loading-screen GPU chunks per frame (1..32). Writes push into the native driver.
+var gpu_loading_max_chunks_per_frame: int = GPU_LOADING_PUMP_MAX_CHUNKS_PER_FRAME : set = set_gpu_loading_max_chunks_per_frame
 ## Loading-screen GPU pump time budget in microseconds (500..20000).
-var gpu_loading_budget_usec: int = GPU_LOADING_PUMP_BUDGET_USEC
+var gpu_loading_budget_usec: int = GPU_LOADING_PUMP_BUDGET_USEC : set = set_gpu_loading_budget_usec
 ## Background GPU window chunk cap (1..16).
-var gpu_bg_max_window_chunks: int = GPU_BG_MAX_WINDOW_CHUNKS_DEFAULT
+var gpu_bg_max_window_chunks: int = GPU_BG_MAX_WINDOW_CHUNKS_DEFAULT : set = set_gpu_bg_max_window_chunks
 ## Background GPU pump time budget in microseconds (250..10000).
-var gpu_bg_budget_usec: int = GPU_BG_PUMP_BUDGET_USEC_DEFAULT
+var gpu_bg_budget_usec: int = GPU_BG_PUMP_BUDGET_USEC_DEFAULT : set = set_gpu_bg_budget_usec
 ## Default GPU chunk byte cap when background pacing is active (256 KiB..16 MiB).
-var gpu_bg_default_chunk_bytes: int = GPU_BG_DEFAULT_CHUNK_BYTES_DEFAULT
+var gpu_bg_default_chunk_bytes: int = GPU_BG_DEFAULT_CHUNK_BYTES_DEFAULT : set = set_gpu_bg_default_chunk_bytes
 ## Frame stride between GPU pumps in the mild slice (1..16).
-var gpu_pump_stride_mild: int = GPU_PUMP_FRAME_STRIDE_MILD
+var gpu_pump_stride_mild: int = GPU_PUMP_FRAME_STRIDE_MILD : set = set_gpu_pump_stride_mild
 ## Frame stride between GPU pumps in the heavy slice (1..32).
-var gpu_pump_stride_heavy: int = GPU_PUMP_FRAME_STRIDE_HEAVY
+var gpu_pump_stride_heavy: int = GPU_PUMP_FRAME_STRIDE_HEAVY : set = set_gpu_pump_stride_heavy
 ## Background CPU pump item window ceiling (1..128).
-var cpu_bg_max_items: int = CPU_BG_WINDOW_MAX_ITEMS
+var cpu_bg_max_items: int = CPU_BG_WINDOW_MAX_ITEMS : set = set_cpu_bg_max_items
 ## Background CPU pump byte window ceiling (1 MiB..128 MiB).
-var cpu_bg_max_bytes: int = CPU_BG_WINDOW_MAX_BYTES
+var cpu_bg_max_bytes: int = CPU_BG_WINDOW_MAX_BYTES : set = set_cpu_bg_max_bytes
 ## Maximum bytes in one background CPU pump dispatch (1 MiB..64 MiB).
-var cpu_bg_max_bytes_per_call: int = CPU_BG_PUMP_MAX_BYTES_PER_CALL
+var cpu_bg_max_bytes_per_call: int = CPU_BG_PUMP_MAX_BYTES_PER_CALL : set = set_cpu_bg_max_bytes_per_call
+
+## Shared bounds table for the ten public pacing properties.
+func _clamp_pacing_value(key: String, value: Variant) -> int:
+	var bounds: Array = _PACING_BOUNDS[key]
+	return clampi(int(value), int(bounds[0]), int(bounds[1]))
+
+func set_gpu_loading_max_chunks_per_frame(p_value: int) -> void:
+	gpu_loading_max_chunks_per_frame = _clamp_pacing_value("gpu_loading_max_chunks_per_frame", p_value)
+	_push_pacing_config()
+
+func set_gpu_loading_budget_usec(p_value: int) -> void:
+	gpu_loading_budget_usec = _clamp_pacing_value("gpu_loading_budget_usec", p_value)
+	_push_pacing_config()
+
+func set_gpu_bg_max_window_chunks(p_value: int) -> void:
+	gpu_bg_max_window_chunks = _clamp_pacing_value("gpu_bg_max_window_chunks", p_value)
+	_push_pacing_config()
+
+func set_gpu_bg_budget_usec(p_value: int) -> void:
+	gpu_bg_budget_usec = _clamp_pacing_value("gpu_bg_budget_usec", p_value)
+	_push_pacing_config()
+
+func set_gpu_bg_default_chunk_bytes(p_value: int) -> void:
+	gpu_bg_default_chunk_bytes = _clamp_pacing_value("gpu_bg_default_chunk_bytes", p_value)
+	_push_pacing_config()
+
+func set_gpu_pump_stride_mild(p_value: int) -> void:
+	gpu_pump_stride_mild = _clamp_pacing_value("gpu_pump_stride_mild", p_value)
+	_push_pacing_config()
+
+func set_gpu_pump_stride_heavy(p_value: int) -> void:
+	gpu_pump_stride_heavy = _clamp_pacing_value("gpu_pump_stride_heavy", p_value)
+	_push_pacing_config()
+
+func set_cpu_bg_max_items(p_value: int) -> void:
+	cpu_bg_max_items = _clamp_pacing_value("cpu_bg_max_items", p_value)
+	_push_pacing_config()
+
+func set_cpu_bg_max_bytes(p_value: int) -> void:
+	cpu_bg_max_bytes = _clamp_pacing_value("cpu_bg_max_bytes", p_value)
+	_push_pacing_config()
+
+func set_cpu_bg_max_bytes_per_call(p_value: int) -> void:
+	cpu_bg_max_bytes_per_call = _clamp_pacing_value("cpu_bg_max_bytes_per_call", p_value)
+	_push_pacing_config()
 
 
 ## Starts tracking progress for a prewarm tag returned by `prewarm_async()`.
@@ -258,7 +283,7 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 	var prep_task_id: int = -1
 	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available():
 		var ctx: Object = _native_context_for_frame()
-		if ctx != null and _can_queue_scene_prep:
+		if ctx != null and _has_native_driver:
 			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
 			var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 			var resolved_chunk_bytes: int = max_chunk_bytes
@@ -292,7 +317,7 @@ func cancel_scene_prewarm(scene_tag: int) -> void:
 		if tex_tag > 0:
 			PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
 		var ctx: Object = _native_context_for_frame()
-		if ctx != null and _can_cancel_scene_prep:
+		if ctx != null and _has_native_driver:
 			ctx.cancel_scene_prep(scene_tag)
 	elif stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
 		entry["stage"] = _ScenePrewarmStage.STAGE_CANCELLING_SCENE_LOAD
@@ -340,6 +365,9 @@ func take_scene_prewarm_result(scene_tag: int) -> PackedScene:
 ## loads stay silent; the loading benchmark turns it on for the load only.
 func set_slice_debug(enabled: bool) -> void:
 	_slice_debug = enabled
+	var ctx: Object = _native_context_for_frame()
+	if ctx != null and _has_native_driver:
+		ctx.set_stream_slice_debug(enabled)
 
 
 ## Enables/disables active-gameplay background streaming pacing.
@@ -350,18 +378,13 @@ func set_background_pacing(enabled: bool) -> void:
 	if _background_pacing == enabled:
 		return
 	_background_pacing = enabled
-	_gpu_pump_frames_since = 0
-	_cpu_poll_cooldown_frames = 0
-	_gpu_pump_cooldown_frames = 0
-	_gpu_window_chunks = 1
-	_cpu_window_init = false
-	_cpu_pump_cooldown_frames = 0
+	# AIMD/window state now lives in DSStreamDriver, which resets it on toggle.
 	if ClassDB.class_exists("DSTextureCache"):
 		var cache = Engine.get_singleton("DSTextureCache")
 		if cache != null and cache.has_method("set_background_pacing"):
 			cache.set_background_pacing(enabled)
 	var ctx: Object = _native_context_for_frame()
-	if ctx != null and _can_background_pacing:
+	if ctx != null and _has_native_driver:
 		ctx.set_stream_background_pacing(enabled)
 
 
@@ -447,10 +470,12 @@ func get_streaming_profile() -> int:
 ## least one recognized key was supplied. Unknown keys are ignored.
 func set_pacing_config(config: Dictionary) -> void:
 	var applied := false
+	_pacing_push_suppressed = true
 	for key in _PACING_BOUNDS:
 		if config.has(key):
 			set(key, _clamp_pacing_value(key, config[key]))
 			applied = true
+	_pacing_push_suppressed = false
 	var unknown: Array[String] = []
 	for key in config:
 		if not _PACING_BOUNDS.has(key):
@@ -471,24 +496,36 @@ func get_pacing_config() -> Dictionary:
 	return out
 
 
-func _clamp_pacing_value(key: String, value: Variant) -> int:
-	var bounds: Array = _PACING_BOUNDS[key]
-	return clampi(int(value), int(bounds[0]), int(bounds[1]))
-
-
 func _apply_pacing_values(values: Dictionary) -> void:
+	_pacing_push_suppressed = true
 	for key in _PACING_BOUNDS:
 		if values.has(key):
 			set(key, _clamp_pacing_value(key, values[key]))
+	_pacing_push_suppressed = false
 	_clamp_active_windows()
 	_push_pacing_config()
 
 
 ## Mirrors the validated preset values into the C++ stream driver.
 func _push_pacing_config() -> void:
+	if _pacing_push_suppressed:
+		return
 	var ctx: Object = _native_context_for_frame()
-	if ctx != null and _can_pacing_config:
+	if ctx != null and _has_native_driver:
 		ctx.set_stream_pacing_config(get_pacing_config())
+
+
+## Re-applies every caller-controlled native option, at boot and after a reload.
+func _sync_native_state() -> void:
+	var ctx: Object = _native_context_for_frame()
+	if ctx == null:
+		return
+	if _has_native_driver:
+		ctx.set_stream_pacing_config(get_pacing_config())
+	if _has_native_driver:
+		ctx.set_stream_background_pacing(_background_pacing)
+	if _has_native_driver:
+		ctx.set_stream_slice_debug(_slice_debug)
 
 
 func _clamp_active_windows() -> void:
@@ -512,21 +549,26 @@ func reset_slice_stats() -> void:
 	_cpu_window_init = false
 	_cpu_pump_cooldown_frames = 0
 	var ctx: Object = _native_context_for_frame()
-	if ctx != null and _can_reset_stats:
+	if ctx != null and _has_native_driver:
 		ctx.reset_stream_slice_stats()
 
 
 ## Raw native stream stats, or an empty dictionary on older extension builds.
 func _native_stream_stats() -> Dictionary:
 	var ctx: Object = _native_context_for_frame()
-	if ctx == null or not _can_slice_stats:
+	if ctx == null or not _has_native_driver:
 		return {}
 	return ctx.get_stream_slice_stats()
 
 
 ## Returns per-batch slice counts for the benchmark profiler.
 func get_slice_stats() -> Dictionary:
-	var native: Dictionary = _native_stream_stats()
+	return _slice_stats_from(_native_stream_stats())
+
+
+## Shared builder: callers with an already-fetched native snapshot avoid a
+## second pull while keeping the public get_slice_stats() signature unchanged.
+func _slice_stats_from(native: Dictionary) -> Dictionary:
 	if not native.is_empty():
 		return {
 			"warm": int(native.get("warm", 0)),
@@ -540,11 +582,11 @@ func get_slice_stats() -> Dictionary:
 ## Pull snapshot for HUD/menus: frame-time health plus the active preset state.
 func get_streaming_health() -> Dictionary:
 	_ensure_profiler_probed()
-	var stats: Dictionary = get_slice_stats()
 	var native: Dictionary = _native_stream_stats()
+	var stats: Dictionary = _slice_stats_from(native)
 	var gpu_ok: bool = false
 	var ctx: Object = _native_context_for_frame()
-	if ctx != null and ctx.is_initialized() and _can_gpu_decompression_enabled:
+	if ctx != null and ctx.is_initialized() and ctx.has_method("is_gpu_decompression_enabled"):
 		gpu_ok = bool(ctx.is_gpu_decompression_enabled())
 	var frame: Dictionary = {}
 	if _has_frame_window_stats and _profiler != null:
@@ -596,6 +638,17 @@ func _enter_tree() -> void:
 ## enters the scene tree.
 func _ready() -> void:
 	_connect_non_dsgd_lightmap_warning()
+	# If this is a secondary alias node while DSRuntime is active, skip duplicate
+	# init and do not attach a second set of GDExtensionManager listeners.
+	if name != "DSRuntime":
+		var loop: MainLoop = Engine.get_main_loop()
+		if loop is SceneTree:
+			var root: Window = (loop as SceneTree).root
+			if root and root.has_node("DSRuntime"):
+				var primary: Node = root.get_node_or_null("DSRuntime")
+				if primary != null and primary != self:
+					return
+
 	# Invalidate every native cache when the editor reloads the extension.
 	var mgr: Object = Engine.get_singleton("GDExtensionManager")
 	if mgr != null:
@@ -605,15 +658,6 @@ func _ready() -> void:
 		if mgr.has_signal("extensions_reloaded"):
 			mgr.connect("extensions_reloaded", _on_extension_reloaded)
 			_reload_signals_connected = true
-	# If this is a secondary alias node while DSRuntime is active, skip duplicate init
-	if name != "DSRuntime":
-		var loop: MainLoop = Engine.get_main_loop()
-		if loop is SceneTree:
-			var root: Window = (loop as SceneTree).root
-			if root and root.has_node("DSRuntime"):
-				var primary: Node = root.get_node_or_null("DSRuntime")
-				if primary != null and primary != self:
-					return
 
 	if ClassDB.class_exists("DSContext"):
 		# Apply a staged runtime before the first DirectStorage call. No-op
@@ -625,9 +669,7 @@ func _ready() -> void:
 		var ctx = Engine.get_singleton("DSContext")
 		if ctx:
 			ctx.initialize_ds()
-			_push_pacing_config()
-			if ctx.has_method("set_stream_background_pacing"):
-				ctx.set_stream_background_pacing(_background_pacing)
+			_sync_native_state()
 			print(LOG_PREFIX + "Autoload initialized. Active Backend: ", ctx.get_active_backend_name())
 	else:
 		push_error(LOG_PREFIX + "GDExtension ClassDB entry 'DSContext' not found. Ensure GDExtension library is built and deployed.")
@@ -912,7 +954,7 @@ func _process(delta: float) -> void:
 		return
 	# Single compatibility guard for older extension binaries. The native
 	# pump is the only async path now; without it sync loads still work.
-	if not _can_tick_stream:
+	if not _has_native_driver:
 		if not _stream_api_missing_warned:
 			_stream_api_missing_warned = true
 			push_warning(LOG_PREFIX + "DSRuntime: tick_stream API missing; async prewarm disabled, sync loads unaffected.")
@@ -931,18 +973,8 @@ func _process(delta: float) -> void:
 ## Derives every cached capability from one context, called at boot and on reload.
 func _refresh_native_bindings() -> void:
 	_native_context = null
-	_can_tick_stream = false
-	_can_scene_prep = false
-	_can_queue_scene_prep = false
-	_can_cancel_scene_prep = false
-	_can_prewarm_progress = false
-	_can_prewarm_complete = false
-	_can_pacing_config = false
-	_can_background_pacing = false
-	_can_reset_stats = false
-	_can_slice_stats = false
-	_can_pressure_label = false
-	_can_gpu_decompression_enabled = false
+	_has_native_driver = false
+	_has_prewarm_api = false
 	_primary_runtime = null
 	if not ClassDB.class_exists("DSContext"):
 		return
@@ -950,18 +982,8 @@ func _refresh_native_bindings() -> void:
 	if ctx == null:
 		return
 	_native_context = ctx
-	_can_tick_stream = ctx.has_method("tick_stream")
-	_can_scene_prep = ctx.has_method("take_completed_scene_preps")
-	_can_queue_scene_prep = ctx.has_method("queue_scene_prep")
-	_can_cancel_scene_prep = ctx.has_method("cancel_scene_prep")
-	_can_prewarm_progress = ctx.has_method("get_prewarm_progress")
-	_can_prewarm_complete = ctx.has_method("is_prewarm_complete")
-	_can_pacing_config = ctx.has_method("set_stream_pacing_config")
-	_can_background_pacing = ctx.has_method("set_stream_background_pacing")
-	_can_reset_stats = ctx.has_method("reset_stream_slice_stats")
-	_can_slice_stats = ctx.has_method("get_stream_slice_stats")
-	_can_pressure_label = ctx.has_method("get_stream_pressure_label") and ctx.has_method("get_stream_slice_ema_ms")
-	_can_gpu_decompression_enabled = ctx.has_method("is_gpu_decompression_enabled")
+	_has_native_driver = ctx.has_method("tick_stream")
+	_has_prewarm_api = ctx.has_method("get_prewarm_progress") and ctx.has_method("is_prewarm_complete")
 
 
 ## Returns the cached context, refreshing only when it is missing or invalid.
@@ -975,6 +997,7 @@ func _native_context_for_frame() -> Object:
 ## Rebuilds all native caches after an extension reload in the editor.
 func _on_extension_reloaded() -> void:
 	_refresh_native_bindings()
+	_sync_native_state()
 	_profiler = null
 	_profiler_probed = false
 	_has_frame_window = false
@@ -998,7 +1021,7 @@ func _publish_pressure_label(ctx: Object) -> void:
 func _poll_prewarm_progress(ctx: Object) -> void:
 	if _tracked_tags.is_empty():
 		return
-	if not _can_prewarm_progress or not _can_prewarm_complete:
+	if not _has_prewarm_api or not _has_prewarm_api:
 		# A build without the prewarm API can never prove a tag finished, and a
 		# tracked tag keeps `streaming_active` true, which would hold the
 		# frame-time window open for the rest of the session. Progress is
@@ -1047,7 +1070,7 @@ func _harvest_scene_prewarm_prep() -> void:
 	if _scene_prewarms.is_empty():
 		return
 	var ctx: Object = _native_context_for_frame()
-	if ctx == null or not _can_scene_prep:
+	if ctx == null or not _has_native_driver:
 		return
 	var deltas: Array = ctx.take_completed_scene_preps()
 	for delta in deltas:

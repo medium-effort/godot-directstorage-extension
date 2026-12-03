@@ -349,7 +349,7 @@ func test_native_context_cache_rebuilds_after_reload() -> void:
 	rt.call("_refresh_native_bindings")
 	var ctx: Object = rt.call("_native_context_for_frame")
 	assert_not_null(ctx, "native context cached")
-	assert_true(bool(rt.get("_can_tick_stream")), "tick_stream capability cached")
+	assert_true(bool(rt.get("_has_native_driver")), "native driver capability cached")
 	rt.call("_on_extension_reloaded")
 	assert_not_null(rt.call("_native_context_for_frame"), "cache rebuilds after reload")
 
@@ -369,12 +369,69 @@ func test_extension_reload_signals_invalidate_native_cache() -> void:
 	if mgr.has_signal("extensions_reloaded"):
 		assert_true(mgr.is_connected("extensions_reloaded", callback), "extensions_reloaded connected")
 	# Simulate the notification without unloading the DLL that provides DSContext.
-	rt.set("_can_tick_stream", false)
+	rt.set("_has_native_driver", false)
 	rt.set("_profiler_probed", true)
 	if mgr.has_signal("extensions_reloaded"):
 		mgr.emit_signal("extensions_reloaded")
-		assert_eq(bool(rt.get("_can_tick_stream")), true, "signal handler rebuilt capability flag")
+		assert_eq(bool(rt.get("_has_native_driver")), true, "signal handler rebuilt capability flag")
 		assert_eq(bool(rt.get("_profiler_probed")), false, "signal handler reset profiler probe")
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx != null and ctx.has_method("get_stream_pacing_config"):
+		var key := "gpu_pump_stride_mild"
+		var expected: int = int(rt.get(key))
+		var native: Dictionary = ctx.get_stream_pacing_config()
+		assert_eq(int(native.get(key, -1)), expected, "reload re-applied pacing config")
+
+
+func test_direct_pacing_assignment_pushes_to_native_driver() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx == null or not ctx.has_method("get_stream_pacing_config"):
+		return
+	var key := "gpu_pump_stride_mild"
+	var saved: int = int(rt.get(key))
+	var target: int = 5 if saved != 5 else 7
+	rt.set(key, target)
+	var native: Dictionary = ctx.get_stream_pacing_config()
+	assert_eq(int(native.get(key, -1)), target, "direct assignment reached native config")
+	rt.set(key, 999)
+	native = ctx.get_stream_pacing_config()
+	assert_eq(int(rt.get(key)), 16, "direct assignment clamps to declared bound")
+	assert_eq(int(native.get(key, -1)), 16, "clamped value reached native config")
+	rt.set_pacing_config({key: saved})
+
+
+func test_legacy_alias_forwards_to_optimized_runtime() -> void:
+	var root := get_tree().root
+	var rt: Node = root.get_node_or_null("DSRuntime")
+	var alias: Node = root.get_node_or_null("DSBatchManager")
+	assert_not_null(rt, "DSRuntime autoload present")
+	assert_not_null(alias, "legacy DSBatchManager alias present")
+	if rt == null or alias == null:
+		return
+	assert_eq(alias.get_slice_stats(), rt.get_slice_stats(), "alias forwards slice stats")
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx != null and ctx.has_method("is_stream_slice_debug"):
+		alias.set_slice_debug(true)
+		assert_eq(bool(ctx.call("is_stream_slice_debug")), true, "alias forwards slice debug enable")
+		alias.set_slice_debug(false)
+
+
+func test_slice_debug_reaches_native_driver() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx == null or not ctx.has_method("is_stream_slice_debug"):
+		return
+	rt.call("set_slice_debug", true)
+	assert_eq(bool(ctx.call("is_stream_slice_debug")), true, "slice debug enabled in native driver")
+	rt.call("set_slice_debug", false)
+	assert_eq(bool(ctx.call("is_stream_slice_debug")), false, "slice debug disabled in native driver")
 
 
 func test_get_streaming_health_contract() -> void:
