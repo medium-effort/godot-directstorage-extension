@@ -341,6 +341,42 @@ func test_streaming_pressure_signal_emits_only_on_real_transitions() -> void:
 	rt.set_process(was_processing)
 
 
+func test_native_context_cache_rebuilds_after_reload() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	rt.call("_refresh_native_bindings")
+	var ctx: Object = rt.call("_native_context_for_frame")
+	assert_not_null(ctx, "native context cached")
+	assert_true(bool(rt.get("_can_tick_stream")), "tick_stream capability cached")
+	rt.call("_on_extension_reloaded")
+	assert_not_null(rt.call("_native_context_for_frame"), "cache rebuilds after reload")
+
+
+func test_extension_reload_signals_invalidate_native_cache() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	var mgr: Object = Engine.get_singleton("GDExtensionManager")
+	assert_not_null(mgr, "GDExtensionManager singleton present")
+	if mgr == null:
+		return
+	var callback := Callable(rt, "_on_extension_reloaded")
+	if mgr.has_signal("extension_loaded"):
+		assert_true(mgr.is_connected("extension_loaded", callback), "extension_loaded connected")
+	if mgr.has_signal("extensions_reloaded"):
+		assert_true(mgr.is_connected("extensions_reloaded", callback), "extensions_reloaded connected")
+	# Simulate the notification without unloading the DLL that provides DSContext.
+	rt.set("_can_tick_stream", false)
+	rt.set("_profiler_probed", true)
+	if mgr.has_signal("extensions_reloaded"):
+		mgr.emit_signal("extensions_reloaded")
+		assert_eq(bool(rt.get("_can_tick_stream")), true, "signal handler rebuilt capability flag")
+		assert_eq(bool(rt.get("_profiler_probed")), false, "signal handler reset profiler probe")
+
+
 func test_get_streaming_health_contract() -> void:
 	var rt: Node = _runtime_node()
 	assert_not_null(rt, "DSRuntime autoload present")

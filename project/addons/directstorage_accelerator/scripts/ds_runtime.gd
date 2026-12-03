@@ -115,11 +115,24 @@ var _has_frame_window_stats: bool = false
 var _stream_api_missing_warned: bool = false
 ## Set once the missing-prewarm-progress-API warning has been emitted (avoids spamming).
 var _prewarm_api_missing_warned: bool = false
-## Cached native stream context and the single compatibility probe. Probed once
-## so _process() makes no ClassDB / Engine / has_method calls on idle frames.
-var _stream_ctx: Object = null
-var _stream_ctx_probed: bool = false
-var _has_tick_stream: bool = false
+## Cached native context and capability flags. All are derived in one probe pass
+## and refreshed on GDExtension reload, so _process() needs only a validity check.
+var _native_context: Object = null
+var _can_tick_stream: bool = false
+var _can_scene_prep: bool = false
+var _can_queue_scene_prep: bool = false
+var _can_cancel_scene_prep: bool = false
+var _can_prewarm_progress: bool = false
+var _can_prewarm_complete: bool = false
+var _can_pacing_config: bool = false
+var _can_background_pacing: bool = false
+var _can_reset_stats: bool = false
+var _can_slice_stats: bool = false
+var _can_pressure_label: bool = false
+var _can_gpu_decompression_enabled: bool = false
+## Cached primary autoload node for secondary alias nodes.
+var _primary_runtime: Node = null
+var _reload_signals_connected: bool = false
 ## Streaming profile: false = loading screen (max throughput), true = active
 ## gameplay background streaming (completion-gated GPU + adaptive headroom).
 var _background_pacing: bool = false
@@ -243,9 +256,9 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 	var scene_tag: int = _next_scene_tag
 	_next_scene_tag += 1
 	var prep_task_id: int = -1
-	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available() and ClassDB.class_exists("DSContext"):
-		var ctx: Object = Engine.get_singleton("DSContext")
-		if ctx != null and ctx.has_method("queue_scene_prep"):
+	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available():
+		var ctx: Object = _native_context_for_frame()
+		if ctx != null and _can_queue_scene_prep:
 			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
 			var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 			var resolved_chunk_bytes: int = max_chunk_bytes
@@ -278,10 +291,9 @@ func cancel_scene_prewarm(scene_tag: int) -> void:
 		var tex_tag: int = int(entry["tex_tag"])
 		if tex_tag > 0:
 			PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
-		if ClassDB.class_exists("DSContext"):
-			var ctx: Object = Engine.get_singleton("DSContext")
-			if ctx != null and ctx.has_method("cancel_scene_prep"):
-				ctx.cancel_scene_prep(scene_tag)
+		var ctx: Object = _native_context_for_frame()
+		if ctx != null and _can_cancel_scene_prep:
+			ctx.cancel_scene_prep(scene_tag)
 	elif stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
 		entry["stage"] = _ScenePrewarmStage.STAGE_CANCELLING_SCENE_LOAD
 		entry["stage_name"] = "cancelling"
@@ -348,10 +360,9 @@ func set_background_pacing(enabled: bool) -> void:
 		var cache = Engine.get_singleton("DSTextureCache")
 		if cache != null and cache.has_method("set_background_pacing"):
 			cache.set_background_pacing(enabled)
-	if ClassDB.class_exists("DSContext"):
-		var ctx = Engine.get_singleton("DSContext")
-		if ctx != null and ctx.has_method("set_stream_background_pacing"):
-			ctx.set_stream_background_pacing(enabled)
+	var ctx: Object = _native_context_for_frame()
+	if ctx != null and _can_background_pacing:
+		ctx.set_stream_background_pacing(enabled)
 
 
 ## Returns true when active-gameplay background pacing is enabled.
@@ -475,10 +486,8 @@ func _apply_pacing_values(values: Dictionary) -> void:
 
 ## Mirrors the validated preset values into the C++ stream driver.
 func _push_pacing_config() -> void:
-	if not ClassDB.class_exists("DSContext"):
-		return
-	var ctx = Engine.get_singleton("DSContext")
-	if ctx != null and ctx.has_method("set_stream_pacing_config"):
+	var ctx: Object = _native_context_for_frame()
+	if ctx != null and _can_pacing_config:
 		ctx.set_stream_pacing_config(get_pacing_config())
 
 
@@ -502,18 +511,15 @@ func reset_slice_stats() -> void:
 	_gpu_window_chunks = 1
 	_cpu_window_init = false
 	_cpu_pump_cooldown_frames = 0
-	if ClassDB.class_exists("DSContext"):
-		var ctx = Engine.get_singleton("DSContext")
-		if ctx != null and ctx.has_method("reset_stream_slice_stats"):
-			ctx.reset_stream_slice_stats()
+	var ctx: Object = _native_context_for_frame()
+	if ctx != null and _can_reset_stats:
+		ctx.reset_stream_slice_stats()
 
 
 ## Raw native stream stats, or an empty dictionary on older extension builds.
 func _native_stream_stats() -> Dictionary:
-	if not ClassDB.class_exists("DSContext"):
-		return {}
-	var ctx = Engine.get_singleton("DSContext")
-	if ctx == null or not ctx.has_method("get_stream_slice_stats"):
+	var ctx: Object = _native_context_for_frame()
+	if ctx == null or not _can_slice_stats:
 		return {}
 	return ctx.get_stream_slice_stats()
 
@@ -531,26 +537,15 @@ func get_slice_stats() -> Dictionary:
 	return {"warm": _warm_slices, "mild": _mild_slices, "heavy": _heavy_slices, "label": _slice_label}
 
 
-## Applies a slice-label transition once and notifies game-side presets.
-func _update_pressure_label(new_label: String, ema_ms: float) -> void:
-	if new_label == _slice_label:
-		return
-	if _slice_debug:
-		print(LOG_PREFIX + "DSRuntime slice: %s -> %s (ema %.1f ms)" % [_slice_label, new_label, ema_ms])
-	_slice_label = new_label
-	streaming_pressure_changed.emit(new_label, ema_ms)
-
-
 ## Pull snapshot for HUD/menus: frame-time health plus the active preset state.
 func get_streaming_health() -> Dictionary:
 	_ensure_profiler_probed()
 	var stats: Dictionary = get_slice_stats()
 	var native: Dictionary = _native_stream_stats()
 	var gpu_ok: bool = false
-	if ClassDB.class_exists("DSContext"):
-		var ctx = Engine.get_singleton("DSContext")
-		if ctx != null and ctx.has_method("is_initialized") and ctx.is_initialized() and ctx.has_method("is_gpu_decompression_enabled"):
-			gpu_ok = bool(ctx.is_gpu_decompression_enabled())
+	var ctx: Object = _native_context_for_frame()
+	if ctx != null and ctx.is_initialized() and _can_gpu_decompression_enabled:
+		gpu_ok = bool(ctx.is_gpu_decompression_enabled())
 	var frame: Dictionary = {}
 	if _has_frame_window_stats and _profiler != null:
 		var raw: Variant = _profiler.call("get_frame_window_stats")
@@ -601,6 +596,15 @@ func _enter_tree() -> void:
 ## enters the scene tree.
 func _ready() -> void:
 	_connect_non_dsgd_lightmap_warning()
+	# Invalidate every native cache when the editor reloads the extension.
+	var mgr: Object = Engine.get_singleton("GDExtensionManager")
+	if mgr != null:
+		if mgr.has_signal("extension_loaded"):
+			mgr.connect("extension_loaded", _on_extension_reloaded)
+			_reload_signals_connected = true
+		if mgr.has_signal("extensions_reloaded"):
+			mgr.connect("extensions_reloaded", _on_extension_reloaded)
+			_reload_signals_connected = true
 	# If this is a secondary alias node while DSRuntime is active, skip duplicate init
 	if name != "DSRuntime":
 		var loop: MainLoop = Engine.get_main_loop()
@@ -894,22 +898,21 @@ func _is_non_interactive() -> bool:
 func _process(delta: float) -> void:
 	# If this is a secondary alias node while DSRuntime is active, skip duplicate process
 	if name != "DSRuntime":
-		var loop: MainLoop = Engine.get_main_loop()
-		if loop is SceneTree:
-			var root: Window = (loop as SceneTree).root
-			if root and root.has_node("DSRuntime"):
-				var primary: Node = root.get_node_or_null("DSRuntime")
-				if primary != null and primary != self:
-					return
+		if _primary_runtime == null or not is_instance_valid(_primary_runtime):
+			var loop: MainLoop = Engine.get_main_loop()
+			if loop is SceneTree:
+				var root: Window = (loop as SceneTree).root
+				_primary_runtime = root.get_node_or_null("DSRuntime") if root != null else null
+		if _primary_runtime != null and _primary_runtime != self:
+			return
 
-	_ensure_stream_ctx()
-	var ctx: Object = _stream_ctx
+	var ctx: Object = _native_context_for_frame()
 	if ctx == null or not ctx.is_initialized():
 		_poll_scene_prewarms()
 		return
 	# Single compatibility guard for older extension binaries. The native
 	# pump is the only async path now; without it sync loads still work.
-	if not _has_tick_stream:
+	if not _can_tick_stream:
 		if not _stream_api_missing_warned:
 			_stream_api_missing_warned = true
 			push_warning(LOG_PREFIX + "DSRuntime: tick_stream API missing; async prewarm disabled, sync loads unaffected.")
@@ -925,20 +928,57 @@ func _process(delta: float) -> void:
 	_poll_scene_prewarms()
 
 
-## Probes the native stream context once, with a re-probe if a reload replaced it.
-func _ensure_stream_ctx() -> void:
-	if _stream_ctx_probed and _stream_ctx != null and is_instance_valid(_stream_ctx):
-		return
-	_stream_ctx_probed = true
-	_stream_ctx = null
-	_has_tick_stream = false
+## Derives every cached capability from one context, called at boot and on reload.
+func _refresh_native_bindings() -> void:
+	_native_context = null
+	_can_tick_stream = false
+	_can_scene_prep = false
+	_can_queue_scene_prep = false
+	_can_cancel_scene_prep = false
+	_can_prewarm_progress = false
+	_can_prewarm_complete = false
+	_can_pacing_config = false
+	_can_background_pacing = false
+	_can_reset_stats = false
+	_can_slice_stats = false
+	_can_pressure_label = false
+	_can_gpu_decompression_enabled = false
+	_primary_runtime = null
 	if not ClassDB.class_exists("DSContext"):
 		return
 	var ctx: Object = Engine.get_singleton("DSContext")
 	if ctx == null:
 		return
-	_stream_ctx = ctx
-	_has_tick_stream = ctx.has_method("tick_stream")
+	_native_context = ctx
+	_can_tick_stream = ctx.has_method("tick_stream")
+	_can_scene_prep = ctx.has_method("take_completed_scene_preps")
+	_can_queue_scene_prep = ctx.has_method("queue_scene_prep")
+	_can_cancel_scene_prep = ctx.has_method("cancel_scene_prep")
+	_can_prewarm_progress = ctx.has_method("get_prewarm_progress")
+	_can_prewarm_complete = ctx.has_method("is_prewarm_complete")
+	_can_pacing_config = ctx.has_method("set_stream_pacing_config")
+	_can_background_pacing = ctx.has_method("set_stream_background_pacing")
+	_can_reset_stats = ctx.has_method("reset_stream_slice_stats")
+	_can_slice_stats = ctx.has_method("get_stream_slice_stats")
+	_can_pressure_label = ctx.has_method("get_stream_pressure_label") and ctx.has_method("get_stream_slice_ema_ms")
+	_can_gpu_decompression_enabled = ctx.has_method("is_gpu_decompression_enabled")
+
+
+## Returns the cached context, refreshing only when it is missing or invalid.
+func _native_context_for_frame() -> Object:
+	if _native_context != null and is_instance_valid(_native_context):
+		return _native_context
+	_refresh_native_bindings()
+	return _native_context
+
+
+## Rebuilds all native caches after an extension reload in the editor.
+func _on_extension_reloaded() -> void:
+	_refresh_native_bindings()
+	_profiler = null
+	_profiler_probed = false
+	_has_frame_window = false
+	_has_frame_window_stats = false
 
 
 ## Publishes slice-label transitions from the native driver as Godot signals.
@@ -958,7 +998,7 @@ func _publish_pressure_label(ctx: Object) -> void:
 func _poll_prewarm_progress(ctx: Object) -> void:
 	if _tracked_tags.is_empty():
 		return
-	if not ctx.has_method("get_prewarm_progress") or not ctx.has_method("is_prewarm_complete"):
+	if not _can_prewarm_progress or not _can_prewarm_complete:
 		# A build without the prewarm API can never prove a tag finished, and a
 		# tracked tag keeps `streaming_active` true, which would hold the
 		# frame-time window open for the rest of the session. Progress is
@@ -1004,10 +1044,10 @@ func _finish_scene_prewarm(scene_tag: int, scene_path: String, packed: PackedSce
 
 ## Harvests completed WorkerThreadPool prep tasks for active scene prewarms.
 func _harvest_scene_prewarm_prep() -> void:
-	if _scene_prewarms.is_empty() or not ClassDB.class_exists("DSContext"):
+	if _scene_prewarms.is_empty():
 		return
-	var ctx: Object = Engine.get_singleton("DSContext")
-	if ctx == null or not ctx.has_method("take_completed_scene_preps"):
+	var ctx: Object = _native_context_for_frame()
+	if ctx == null or not _can_scene_prep:
 		return
 	var deltas: Array = ctx.take_completed_scene_preps()
 	for delta in deltas:
@@ -1092,6 +1132,14 @@ func _poll_scene_prewarms() -> void:
 ## Shuts down [DSContext] before the autoload is deleted.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
+		if _reload_signals_connected:
+			var mgr: Object = Engine.get_singleton("GDExtensionManager")
+			if mgr != null:
+				if mgr.has_signal("extension_loaded") and mgr.is_connected("extension_loaded", _on_extension_reloaded):
+					mgr.disconnect("extension_loaded", _on_extension_reloaded)
+				if mgr.has_signal("extensions_reloaded") and mgr.is_connected("extensions_reloaded", _on_extension_reloaded):
+					mgr.disconnect("extensions_reloaded", _on_extension_reloaded)
+			_reload_signals_connected = false
 		# Stage 1 prep tasks are owned by DSPreloader and joined in its shutdown.
 		# Stream flush, CPU pump and CPU poll task IDs are owned by the native
 		# stream driver and joined by DSContext::shutdown_ds() below.
