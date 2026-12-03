@@ -44,6 +44,10 @@ BinaryProvenancePair ds_select_binary_provenance(const Dictionary &p_targets, bo
 // True only when both entries carry a source snapshot and the snapshots differ.
 bool ds_binary_provenance_mismatch(const BinaryProvenancePair &p_pair);
 
+// Returns the compile-time embedded provenance tag ("dsgd-build-info=...").
+// Defined in the generated src/gen/ds_build_info.gen.cpp translation unit.
+const char *ds_get_build_info_tag();
+
 // Checks one directory and returns the warning text, or an empty String when the
 // directory has no manifest, the pair cannot be proven, or the binaries match.
 // Exposed so a test can point it at a fixture directory.

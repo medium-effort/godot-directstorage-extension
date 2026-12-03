@@ -947,6 +947,17 @@ def _assert_dll_naming_consistent():
 
 _assert_dll_naming_consistent()
 
+env.Tool("build_manifest")
+_build_prov = None
+if not (SCons.Script.GetOption("clean") or SCons.Script.GetOption("help")):
+    _build_prov = env.GenerateBuildProvenance(
+        target_name=target_name,
+        addon_binary_stem=ADDON_BINARY_STEM,
+    )
+    sources.append(_build_prov["cpp"])
+    if _build_prov.get("rc"):
+        sources.append(env.RES(_build_prov["rc"]))
+
 
 
 # Build GDExtension Shared Library (.dll)
@@ -1107,6 +1118,10 @@ if env["tests"]:
                 for _source in _suite_sources
             ):
                 _suite_sources.append(_zstd_asm)
+        if _build_prov and _build_prov.get("cpp"):
+            _prov_cpp = _build_prov["cpp"]
+            if not any(str(_source).replace("\\", "/").endswith(_prov_cpp) for _source in _suite_sources):
+                _suite_sources.append(_prov_cpp)
         if _suite_sources:
             _gdex_exports["gdextest"] = {"suites": _suite_sources}
         _before_gdex_defaults = len(SCons.Script.DEFAULT_TARGETS)
@@ -1218,7 +1233,6 @@ BUILD_START_TIME = datetime.datetime.now().astimezone()
 # Build provenance is a site tool now: SCons builds artifacts, the tool records
 # which commit and key state produced them. Nothing outside the addon bin is
 # written here - deployment is tools/sync_artifacts.py, driven by the pipeline.
-env.Tool("build_manifest")
 env.RegisterBuildManifest(
     output_dir=output_dir,
     target_name=target_name,

@@ -179,3 +179,15 @@ GDEX_TEST(build_provenance, manifest_warning_requires_matching_hashes) {
     GDEX_EXPECT_TRUE(publish("snapshot-b", "0000000000000000000000000000000000000000000000000000000000000000"));
     GDEX_EXPECT_TRUE(godot::ds_binary_provenance_warning_for_dir(dir).is_empty());
 }
+
+GDEX_TEST(build_provenance, embedded_build_info_tag_is_well_formed) {
+    (void)ctx;
+    const char *raw_tag = godot::ds_get_build_info_tag();
+    GDEX_EXPECT_TRUE(raw_tag != nullptr);
+    const godot::String tag(raw_tag);
+    GDEX_EXPECT_TRUE(tag.begins_with("dsgd-build-info=ver="));
+    GDEX_EXPECT_TRUE(tag.find(";rev=") != -1);
+    GDEX_EXPECT_TRUE(tag.find(";commit=") != -1);
+    GDEX_EXPECT_TRUE(tag.find(";source=") != -1);
+    GDEX_EXPECT_TRUE(tag.find(";dirty=") != -1);
+}

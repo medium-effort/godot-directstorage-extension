@@ -89,6 +89,10 @@ bool _entry_matches_file(const String &p_dir, const String &p_file, const Dictio
 
 String _describe_entry(const String &p_file, const Dictionary &p_entry, const String &p_role) {
 	String line = "  " + p_file + " (" + p_role + "): commit " + String(p_entry.get("last_commit", "unknown"));
+	const int64_t commit_count = p_entry.get("commit_count", 0);
+	if (commit_count > 0) {
+		line += " (rev " + String::num_int64(commit_count) + ")";
+	}
 	const String built = _format_local_time(p_entry.get("last_built_unix", 0));
 	if (!built.is_empty()) {
 		line += ", built " + built;
@@ -165,6 +169,11 @@ bool ds_binary_provenance_mismatch(const BinaryProvenancePair &p_pair) {
 }
 
 void ds_check_binary_provenance() {
+	// Keep the compile-time provenance tag reachable from module init so
+	// /OPT:REF and LTCG never strip it from release binaries.
+	volatile const char *volatile tag_anchor = ds_get_build_info_tag();
+	(void)tag_anchor;
+
 	PackedStringArray dirs;
 	ProjectSettings *project_settings = ProjectSettings::get_singleton();
 	if (project_settings) {
