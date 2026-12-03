@@ -12,6 +12,8 @@
 #include "ds_profiler.h"
 #include "ds_request_budget.h"
 #include "ds_settings.h"
+#include "../integration/ds_preloader.h"
+#include "../integration/ds_stream_driver.h"
 #include "../integration/ds_texture_cache.h"
 #include "../platform/fallback/ds_fallback_backend.h"
 #ifdef _WIN32
@@ -1365,6 +1367,15 @@ void DSContext::shutdown_ds_locked() {
 		return;
 	}
 
+	// Reap the stream coordinator's native tasks before the backend goes away.
+	// Each payload carries a done flag; shutdown() waits only on completed tasks
+	// and deliberately leaks a payload whose worker is still inside it.
+	if (stream_driver != nullptr) {
+		stream_driver->shutdown();
+		delete stream_driver;
+		stream_driver = nullptr;
+	}
+
 	PlatformBackend *backend_to_delete = nullptr;
 	{
 		std::unique_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
@@ -2051,6 +2062,82 @@ bool DSContext::is_stream_background_pacing() const {
 	return stream_background_pacing.load(std::memory_order_relaxed);
 }
 
+bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
+	DSStreamDriver *driver = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(init_mutex);
+		if (!initialized.load(std::memory_order_acquire) || shut_down.load(std::memory_order_acquire)) {
+			return false;
+		}
+		if (stream_driver == nullptr) {
+			stream_driver = new DSStreamDriver();
+			stream_driver->set_background_pacing(is_stream_background_pacing());
+			stream_driver->apply_pacing_config(stream_pacing_config);
+		}
+		driver = stream_driver;
+	}
+	return driver->tick(p_delta, p_streaming_active || has_stream_pending());
+}
+
+String DSContext::get_stream_pressure_label() const {
+	if (stream_driver == nullptr) {
+		return String();
+	}
+	return stream_driver->get_slice_label();
+}
+
+double DSContext::get_stream_slice_ema_ms() const {
+	if (stream_driver == nullptr) {
+		return 0.0;
+	}
+	return stream_driver->get_slice_ema_ms();
+}
+
+Dictionary DSContext::get_stream_slice_stats() const {
+	if (stream_driver == nullptr) {
+		return Dictionary();
+	}
+	return stream_driver->get_slice_stats();
+}
+
+void DSContext::set_stream_pacing_config(const Dictionary &p_config) {
+	{
+		std::lock_guard<std::mutex> lock(init_mutex);
+		stream_pacing_config = p_config;
+		if (stream_driver != nullptr) {
+			stream_driver->apply_pacing_config(p_config);
+		}
+	}
+}
+
+Dictionary DSContext::get_stream_pacing_config() const {
+	if (stream_driver != nullptr) {
+		return stream_driver->get_pacing_config();
+	}
+	return stream_pacing_config;
+}
+
+void DSContext::reset_stream_slice_stats() {
+	std::lock_guard<std::mutex> lock(init_mutex);
+	if (stream_driver != nullptr) {
+		stream_driver->reset_stats();
+	}
+}
+
+int64_t DSContext::queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
+		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu) {
+	return DSPreloader::queue_scene_prep(p_scene_tag, p_paths, p_chunk_size,
+			p_prefer_gpu, p_max_chunk_bytes, p_paced_cpu);
+}
+
+Array DSContext::take_completed_scene_preps() {
+	return DSPreloader::take_completed_scene_preps();
+}
+
+void DSContext::cancel_scene_prep(int64_t p_scene_tag) {
+	DSPreloader::cancel_scene_prep(p_scene_tag);
+}
+
 bool DSContext::is_batch_complete() const {
 	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
 	if (!active_backend) {
@@ -2435,6 +2522,16 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("has_stream_pending"), &DSContext::has_stream_pending);
 	ClassDB::bind_method(D_METHOD("has_stream_gpu_pending"), &DSContext::has_stream_gpu_pending);
 	ClassDB::bind_method(D_METHOD("get_stream_pending_count"), &DSContext::get_stream_pending_count);
+	ClassDB::bind_method(D_METHOD("tick_stream", "delta", "streaming_active"), &DSContext::tick_stream, DEFVAL(false));
+	ClassDB::bind_method(D_METHOD("get_stream_slice_stats"), &DSContext::get_stream_slice_stats);
+	ClassDB::bind_method(D_METHOD("get_stream_pressure_label"), &DSContext::get_stream_pressure_label);
+	ClassDB::bind_method(D_METHOD("get_stream_slice_ema_ms"), &DSContext::get_stream_slice_ema_ms);
+	ClassDB::bind_method(D_METHOD("set_stream_pacing_config", "config"), &DSContext::set_stream_pacing_config);
+	ClassDB::bind_method(D_METHOD("get_stream_pacing_config"), &DSContext::get_stream_pacing_config);
+	ClassDB::bind_method(D_METHOD("reset_stream_slice_stats"), &DSContext::reset_stream_slice_stats);
+	ClassDB::bind_method(D_METHOD("queue_scene_prep", "scene_tag", "paths", "chunk_size", "prefer_gpu", "max_chunk_bytes", "paced_cpu"), &DSContext::queue_scene_prep);
+	ClassDB::bind_method(D_METHOD("take_completed_scene_preps"), &DSContext::take_completed_scene_preps);
+	ClassDB::bind_method(D_METHOD("cancel_scene_prep", "scene_tag"), &DSContext::cancel_scene_prep);
 	ClassDB::bind_method(D_METHOD("prewarm_async", "paths"), &DSContext::prewarm_async);
 	ClassDB::bind_method(D_METHOD("is_prewarm_complete", "tag"), &DSContext::is_prewarm_complete);
 	ClassDB::bind_method(D_METHOD("get_prewarm_progress", "tag"), &DSContext::get_prewarm_progress);

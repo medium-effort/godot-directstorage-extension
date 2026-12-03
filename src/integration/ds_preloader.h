@@ -49,6 +49,8 @@
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/templates/hash_map.hpp>
 #include <godot_cpp/templates/vector.hpp>
+#include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_int64_array.hpp>
@@ -168,6 +170,16 @@ public:
 	// DSContext is unavailable. Never blocks: requests sit in stream_queue
 	// until the batch manager drains them via flush_stream_async().
 	static uint64_t prewarm_async(const PackedStringArray &p_paths);
+
+	// Stage 1 scene-prewarm prep. The resolve + enqueue work runs in a native
+	// WorkerThreadPool task owned here; DSStreamDriver reaps finished tasks
+	// inside tick_stream() before the GPU pump so newly queued textures can be
+	// pumped on the next frame. Stage 2 scene loading stays in GDScript.
+	static int64_t queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
+			int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu);
+	static void reap_scene_prep_tasks();
+	static Array take_completed_scene_preps();
+	static void cancel_scene_prep(int64_t p_scene_tag);
 
 	// Paced CPU/RAM prewarm: resolves payloads and queues them in state().cpu_queue
 	// instead of dumping all requests into DSContext at once. DSRuntime pumps
@@ -341,6 +353,29 @@ private:
 		uint64_t job_bytes = 0;
 		std::atomic<bool> done{false};
 	};
+
+	struct ScenePrepJob {
+		int64_t scene_tag = 0;
+		PackedStringArray paths;
+		int chunk_size = 16;
+		bool prefer_gpu = true;
+		int64_t max_chunk_bytes = 0;
+		bool paced_cpu = false;
+		bool cancelled = false; // guarded by scene_prep_mutex
+		uint64_t tex_tag = 0;
+		int64_t task_id = -1;
+		std::atomic<bool> done{false};
+	};
+
+	struct CompletedScenePrep {
+		int64_t scene_tag = 0;
+		uint64_t tex_tag = 0;
+	};
+
+	static std::mutex scene_prep_mutex;
+	static std::vector<ScenePrepJob *> scene_prep_jobs;
+	static std::vector<CompletedScenePrep> completed_scene_preps;
+	static void scene_prep_entry(void *p_userdata);
 
 	// One GPU chunk: pending-table ids + payloads, allocated + enqueued +
 	// flush-attempted inside a single render-thread callback so backend

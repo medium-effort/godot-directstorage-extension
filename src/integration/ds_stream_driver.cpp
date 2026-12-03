@@ -1,0 +1,550 @@
+// SPDX-FileCopyrightText: 2026 MediumEffort
+// SPDX-License-Identifier: MPL-2.0
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#include "ds_stream_driver.h"
+
+#include "core/ds_context.h"
+#include "core/ds_profiler.h"
+#include "integration/ds_preloader.h"
+#include "integration/ds_texture_cache.h"
+#include "integration/ds_texture_pipeline_common.h"
+
+#include <godot_cpp/classes/display_server.hpp>
+#include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/worker_thread_pool.hpp>
+
+#include <algorithm>
+
+namespace godot {
+
+namespace {
+constexpr double GPU_FRAME_BUDGET_MILD_MS = 16.6;
+constexpr double GPU_FRAME_BUDGET_HEAVY_MS = 33.3;
+constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
+} // namespace
+
+DSStreamDriver::DSStreamDriver() {}
+
+DSStreamDriver::~DSStreamDriver() {
+	shutdown();
+}
+
+String DSStreamDriver::effective_gpu_slice_label(const String &p_label, double p_frame_ms,
+		double p_mild_budget_ms, double p_heavy_budget_ms) {
+	if (p_label == "heavy" || p_frame_ms > p_heavy_budget_ms) {
+		return "heavy";
+	}
+	if (p_label == "mild" || p_frame_ms > p_mild_budget_ms) {
+		return "mild";
+	}
+	return "warm";
+}
+
+bool DSStreamDriver::should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms) {
+	const String effective = effective_gpu_slice_label(slice_label, p_frame_ms, p_mild_budget_ms, p_heavy_budget_ms);
+	int stride = 1;
+	if (effective == "heavy") {
+		stride = pacing.gpu_pump_stride_heavy;
+	} else if (effective == "mild") {
+		stride = pacing.gpu_pump_stride_mild;
+	}
+	gpu_pump_frames_since++;
+	if (gpu_pump_frames_since < stride) {
+		return false;
+	}
+	gpu_pump_frames_since = 0;
+	return true;
+}
+
+void DSStreamDriver::step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
+		double p_heavy_at, int p_cores, bool p_did_pump) {
+	if (p_label == "heavy" || p_frame_ms > p_heavy_at) {
+		cpu_window_items = std::max(1, cpu_window_items / 2);
+		cpu_window_bytes = std::max<int64_t>(1024 * 1024, cpu_window_bytes / 2);
+		cpu_pump_cooldown_frames = std::max(1, cpu_pump_cooldown_frames);
+	} else if (p_label == "mild" || p_frame_ms > p_mild_at) {
+		cpu_window_items = std::max(2, static_cast<int>(static_cast<double>(cpu_window_items) * 0.75));
+		cpu_window_bytes = std::max<int64_t>(2 * 1024 * 1024, static_cast<int64_t>(static_cast<double>(cpu_window_bytes) * 0.75));
+	} else if (p_label == "warm" && p_frame_ms <= p_mild_at && smooth_streak >= 2 && p_did_pump) {
+		cpu_window_items = std::min(pacing.cpu_bg_max_items, cpu_window_items + std::max(1, p_cores / 4));
+		cpu_window_bytes = std::min<int64_t>(pacing.cpu_bg_max_bytes, cpu_window_bytes + 2 * 1024 * 1024);
+	}
+}
+
+void DSStreamDriver::record_slice_stat(const String &p_label) {
+	if (p_label == "heavy") {
+		heavy_slices++;
+	} else if (p_label == "mild") {
+		mild_slices++;
+	} else {
+		warm_slices++;
+	}
+	drain_reported = false;
+}
+
+void DSStreamDriver::update_pressure_label(const String &p_label, double p_ema_ms) {
+	if (p_label == slice_label) {
+		return;
+	}
+	slice_label = p_label;
+	pressure_label_changed = true;
+	(void)p_ema_ms;
+}
+
+Dictionary DSStreamDriver::get_slice_stats() const {
+	Dictionary out;
+	out["warm"] = warm_slices;
+	out["mild"] = mild_slices;
+	out["heavy"] = heavy_slices;
+	out["label"] = slice_label;
+	out["ema_ms"] = slice_ema_ms;
+	out["baseline_ms"] = baseline_ema_ms;
+	return out;
+}
+
+void DSStreamDriver::apply_pacing_config(const Dictionary &p_config) {
+	// Bounds are clamped by the GDScript preset layer; this is a straight copy.
+	if (p_config.has("gpu_loading_max_chunks_per_frame")) {
+		pacing.gpu_loading_max_chunks_per_frame = static_cast<int>(p_config["gpu_loading_max_chunks_per_frame"]);
+	}
+	if (p_config.has("gpu_loading_budget_usec")) {
+		pacing.gpu_loading_budget_usec = static_cast<int>(p_config["gpu_loading_budget_usec"]);
+	}
+	if (p_config.has("gpu_bg_max_window_chunks")) {
+		pacing.gpu_bg_max_window_chunks = static_cast<int>(p_config["gpu_bg_max_window_chunks"]);
+	}
+	if (p_config.has("gpu_bg_budget_usec")) {
+		pacing.gpu_bg_budget_usec = static_cast<int>(p_config["gpu_bg_budget_usec"]);
+	}
+	if (p_config.has("gpu_bg_default_chunk_bytes")) {
+		pacing.gpu_bg_default_chunk_bytes = static_cast<int64_t>(p_config["gpu_bg_default_chunk_bytes"]);
+	}
+	if (p_config.has("gpu_pump_stride_mild")) {
+		pacing.gpu_pump_stride_mild = static_cast<int>(p_config["gpu_pump_stride_mild"]);
+	}
+	if (p_config.has("gpu_pump_stride_heavy")) {
+		pacing.gpu_pump_stride_heavy = static_cast<int>(p_config["gpu_pump_stride_heavy"]);
+	}
+	if (p_config.has("cpu_bg_max_items")) {
+		pacing.cpu_bg_max_items = static_cast<int>(p_config["cpu_bg_max_items"]);
+	}
+	if (p_config.has("cpu_bg_max_bytes")) {
+		pacing.cpu_bg_max_bytes = static_cast<int64_t>(p_config["cpu_bg_max_bytes"]);
+	}
+	if (p_config.has("cpu_bg_max_bytes_per_call")) {
+		pacing.cpu_bg_max_bytes_per_call = static_cast<int64_t>(p_config["cpu_bg_max_bytes_per_call"]);
+	}
+	cpu_window_items = std::min(cpu_window_items, pacing.cpu_bg_max_items);
+	cpu_window_bytes = std::min<int64_t>(cpu_window_bytes, pacing.cpu_bg_max_bytes);
+	gpu_window_chunks = std::min(gpu_window_chunks, pacing.gpu_bg_max_window_chunks);
+}
+
+Dictionary DSStreamDriver::get_pacing_config() const {
+	Dictionary out;
+	out["gpu_loading_max_chunks_per_frame"] = pacing.gpu_loading_max_chunks_per_frame;
+	out["gpu_loading_budget_usec"] = pacing.gpu_loading_budget_usec;
+	out["gpu_bg_max_window_chunks"] = pacing.gpu_bg_max_window_chunks;
+	out["gpu_bg_budget_usec"] = pacing.gpu_bg_budget_usec;
+	out["gpu_bg_default_chunk_bytes"] = pacing.gpu_bg_default_chunk_bytes;
+	out["gpu_pump_stride_mild"] = pacing.gpu_pump_stride_mild;
+	out["gpu_pump_stride_heavy"] = pacing.gpu_pump_stride_heavy;
+	out["cpu_bg_max_items"] = pacing.cpu_bg_max_items;
+	out["cpu_bg_max_bytes"] = pacing.cpu_bg_max_bytes;
+	out["cpu_bg_max_bytes_per_call"] = pacing.cpu_bg_max_bytes_per_call;
+	return out;
+}
+
+void DSStreamDriver::reset_stats() {
+	warm_slices = 0;
+	mild_slices = 0;
+	heavy_slices = 0;
+	drain_reported = true;
+	smooth_streak = 2;
+	gpu_pump_frames_since = 0;
+	gpu_pump_cooldown_frames = 0;
+	gpu_window_chunks = 1;
+	cpu_window_init = false;
+	cpu_pump_cooldown_frames = 0;
+	cpu_poll_cooldown_frames = 0;
+	pressure_label_changed = false;
+	// EMA and baseline deliberately survive, matching DSRuntime.reset_slice_stats().
+}
+
+int DSStreamDriver::get_active_task_count() const {
+	int count = 0;
+	if (stream_flush_task != nullptr) {
+		count++;
+	}
+	if (cpu_pump_task != nullptr) {
+		count++;
+	}
+	if (cpu_poll_task != nullptr) {
+		count++;
+	}
+	return count;
+}
+
+bool DSStreamDriver::is_frame_capped() {
+	Engine *engine = Engine::get_singleton();
+	if (engine != nullptr && engine->get_max_fps() > 0) {
+		return true;
+	}
+	DisplayServer *display = DisplayServer::get_singleton();
+	if (display != nullptr && display->get_name() != "headless") {
+		return display->window_get_vsync_mode() != DisplayServer::VSYNC_DISABLED;
+	}
+	return false;
+}
+
+double DSStreamDriver::target_frame_ms() {
+	Engine *engine = Engine::get_singleton();
+	if (engine != nullptr && engine->get_max_fps() > 0) {
+		return 1000.0 / static_cast<double>(engine->get_max_fps());
+	}
+	DisplayServer *display = DisplayServer::get_singleton();
+	if (display != nullptr && display->get_name() != "headless") {
+		const double hz = static_cast<double>(display->screen_get_refresh_rate());
+		if (hz > 1.0) {
+			return 1000.0 / hz;
+		}
+	}
+	return GPU_FRAME_BUDGET_MILD_MS;
+}
+
+void DSStreamDriver::compute_thresholds(double &r_mild_at, double &r_heavy_at, double &r_warm_at,
+		double &r_gpu_mild_budget, double &r_gpu_heavy_budget) const {
+	if (pacing.background_pacing) {
+		const double target = target_frame_ms();
+		if (is_frame_capped()) {
+			// delta includes frame-pacer sleep: back off only on real overshoot.
+			r_warm_at = std::max(target * 1.05, target + 1.0);
+			r_mild_at = std::max(target * 1.10, target + 1.5);
+			r_heavy_at = std::max(r_mild_at + 4.0, target * 1.35);
+		} else {
+			r_mild_at = baseline_init ? std::min(target * 0.65, std::max(6.0, baseline_ema_ms + 4.0)) : target * 0.65;
+			r_heavy_at = std::max(r_mild_at + 4.0, target * 0.95);
+			r_warm_at = std::max(4.0, r_mild_at * 0.75);
+		}
+		r_gpu_mild_budget = r_mild_at;
+		r_gpu_heavy_budget = r_heavy_at;
+		return;
+	}
+	if (baseline_init) {
+		r_heavy_at = std::max(45.0, baseline_ema_ms * 2.5);
+		r_mild_at = std::max(20.0, baseline_ema_ms * 1.5);
+		r_warm_at = std::max(10.0, baseline_ema_ms * 1.1);
+	} else {
+		r_heavy_at = 45.0;
+		r_mild_at = 20.0;
+		r_warm_at = 10.0;
+	}
+	r_gpu_mild_budget = GPU_FRAME_BUDGET_MILD_MS;
+	r_gpu_heavy_budget = GPU_FRAME_BUDGET_HEAVY_MS;
+}
+
+void DSStreamDriver::execute_task(TaskPayload *p_task) {
+	if (p_task == nullptr || p_task->driver == nullptr || p_task->driver->shutting_down.load()) {
+		return;
+	}
+	DSContext *ctx = DSContext::get_singleton();
+	DSTextureCache *cache = DSTextureCache::get_singleton();
+	switch (p_task->kind) {
+		case TaskKind::STREAM_FLUSH:
+			if (ctx != nullptr) {
+				ctx->flush_stream_async();
+			}
+			break;
+		case TaskKind::CPU_PUMP:
+			if (cache != nullptr) {
+				cache->pump_cpu_prewarm(p_task->items, p_task->bytes);
+			}
+			break;
+		case TaskKind::CPU_POLL:
+			if (cache != nullptr) {
+				cache->poll_completed(0, p_task->items, p_task->usec, false);
+			}
+			break;
+	}
+}
+
+void DSStreamDriver::task_entry(void *p_userdata) {
+	TaskPayload *task = static_cast<TaskPayload *>(p_userdata);
+	execute_task(task);
+	if (task != nullptr) {
+		task->done.store(true);
+	}
+}
+
+void DSStreamDriver::dispatch(TaskPayload *&r_slot, TaskKind p_kind, int p_items, int64_t p_bytes, int p_usec) {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (pool == nullptr) {
+		return;
+	}
+	TaskPayload *payload = new TaskPayload();
+	payload->kind = p_kind;
+	payload->driver = this;
+	payload->items = p_items;
+	payload->bytes = p_bytes;
+	payload->usec = p_usec;
+	const String name = p_kind == TaskKind::STREAM_FLUSH ? "DS_StreamFlush" :
+			(p_kind == TaskKind::CPU_PUMP ? "DS_CpuPrewarmPump" : "DS_PollCompleted");
+	payload->id = pool->add_native_task(&DSStreamDriver::task_entry, payload, false, name);
+	r_slot = payload;
+}
+
+bool DSStreamDriver::reap(TaskPayload *&r_slot) {
+	if (r_slot == nullptr || !r_slot->done.load()) {
+		return false;
+	}
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (pool != nullptr && r_slot->id != -1) {
+		// The id is retired by wait_for_task_completion(); never call
+		// is_task_completed() after this (measured at 368f5cb).
+		pool->wait_for_task_completion(r_slot->id);
+	}
+	delete r_slot;
+	r_slot = nullptr;
+	return true;
+}
+
+void DSStreamDriver::shutdown() {
+	if (shutting_down.exchange(true)) {
+		return;
+	}
+	Time *time = Time::get_singleton();
+	OS *os = OS::get_singleton();
+	const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + SHUTDOWN_JOIN_TIMEOUT_USEC : 0;
+	TaskPayload *slots[3] = { stream_flush_task, cpu_pump_task, cpu_poll_task };
+	TaskPayload **owned[3] = { &stream_flush_task, &cpu_pump_task, &cpu_poll_task };
+	for (int i = 0; i < 3; i++) {
+		TaskPayload *slot = slots[i];
+		if (slot == nullptr) {
+			continue;
+		}
+		while (!slot->done.load() && deadline != 0 && time != nullptr && time->get_ticks_usec() < deadline) {
+			if (os != nullptr) {
+				os->delay_msec(1);
+			}
+		}
+		if (slot->done.load()) {
+			reap(*owned[i]);
+		} else {
+			// The worker may still be inside the payload. Leak it rather than
+			// free memory under a live native task; matches DSPreloader shutdown.
+			*owned[i] = nullptr;
+		}
+	}
+}
+
+bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
+	if (shutting_down.load()) {
+		return false;
+	}
+	DSContext *ctx = DSContext::get_singleton();
+	DSTextureCache *cache = DSTextureCache::get_singleton();
+	if (ctx == nullptr || cache == nullptr || !ctx->is_initialized()) {
+		return false;
+	}
+	pressure_label_changed = false;
+
+	// 1. Harvest finished slots and Stage 1 scene prep tasks before the GPU
+	//    pump, so textures queued by a prep task can pump on the next frame.
+	if (ctx->has_harvestable_results()) {
+		ctx->collect_completed_results();
+	}
+	DSPreloader::reap_scene_prep_tasks();
+
+	// 2. Single-flight stream flush. Memory-only work goes to a native task;
+	// GPU destinations stay on the caller's thread (render-thread waits must
+	// not be joined from a teardown path).
+	reap(stream_flush_task);
+	if (ctx->has_stream_pending() && stream_flush_task == nullptr) {
+		if (!ctx->has_stream_gpu_pending()) {
+			dispatch(stream_flush_task, TaskKind::STREAM_FLUSH, 0, 0, 0);
+		} else {
+			ctx->flush_stream_async();
+		}
+	}
+
+	// 3. Frame-time EMA and adaptive slice label.
+	const double frame_ms = p_delta * 1000.0;
+	if (!slice_ema_init) {
+		slice_ema_ms = frame_ms;
+		slice_ema_init = true;
+	} else {
+		slice_ema_ms = 0.5 * frame_ms + 0.5 * slice_ema_ms;
+	}
+	if (!p_streaming_active && !ctx->has_stream_pending() && cache->get_unbuilt_prewarm_count(0) == 0) {
+		if (!baseline_init) {
+			baseline_ema_ms = frame_ms;
+			baseline_init = true;
+		} else {
+			baseline_ema_ms = 0.05 * frame_ms + 0.95 * baseline_ema_ms;
+		}
+	}
+
+	double mild_at = 20.0;
+	double heavy_at = 45.0;
+	double warm_at = 10.0;
+	double gpu_mild_budget = GPU_FRAME_BUDGET_MILD_MS;
+	double gpu_heavy_budget = GPU_FRAME_BUDGET_HEAVY_MS;
+	compute_thresholds(mild_at, heavy_at, warm_at, gpu_mild_budget, gpu_heavy_budget);
+
+	OS *os = OS::get_singleton();
+	const int cores = os != nullptr ? std::max(2, os->get_processor_count()) : 2;
+	const int loading_items = std::clamp(cores, 6, 24);
+	int slice_items = 2;
+	int slice_usec = 4000;
+	String slice_label = "mild";
+	if (slice_ema_ms > heavy_at) {
+		slice_items = 1;
+		slice_label = "heavy";
+		smooth_streak = 0;
+	} else if (slice_ema_ms > mild_at) {
+		slice_items = 2;
+		slice_label = "mild";
+		smooth_streak = 0;
+	} else {
+		smooth_streak++;
+		if (smooth_streak >= 2) {
+			if (slice_ema_ms < warm_at) {
+				slice_items = pacing.background_pacing ? 3 : loading_items;
+				slice_usec = pacing.background_pacing ? 4000 : 8000;
+			} else {
+				slice_items = pacing.background_pacing ? 2 : std::max(3, loading_items / 2);
+				slice_usec = pacing.background_pacing ? 4000 : 6000;
+			}
+			slice_label = "warm";
+		}
+	}
+	update_pressure_label(slice_label, slice_ema_ms);
+
+	// 4. GPU chunk pumping.
+	const bool has_gpu_unbuilt = cache->get_unbuilt_gpu_prewarm_count(0) > 0;
+	const String gpu_slice_label = effective_gpu_slice_label(slice_label, frame_ms, gpu_mild_budget, gpu_heavy_budget);
+	Time *time = Time::get_singleton();
+	if (pacing.background_pacing) {
+		const bool gpu_in_flight = cache->has_gpu_requests_in_flight(0);
+		if (has_gpu_unbuilt) {
+			if (gpu_slice_label == "heavy") {
+				gpu_window_chunks = 1;
+				gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
+			} else if (gpu_slice_label == "mild") {
+				gpu_window_chunks = std::max(1, gpu_window_chunks - 1);
+				if (is_frame_capped() && frame_ms > gpu_mild_budget) {
+					gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
+				}
+			} else if (!gpu_in_flight && smooth_streak >= 2 && frame_ms <= gpu_mild_budget) {
+				gpu_window_chunks = std::min(pacing.gpu_bg_max_window_chunks, gpu_window_chunks + 1);
+			}
+		}
+		if (gpu_pump_cooldown_frames > 0) {
+			gpu_pump_cooldown_frames--;
+		} else if (!gpu_in_flight) {
+			if (gpu_slice_label == "warm") {
+				const uint64_t start = time != nullptr ? time->get_ticks_usec() : 0;
+				for (int i = 0; i < gpu_window_chunks; i++) {
+					cache->pump_gpu_prewarm();
+					if (time != nullptr && time->get_ticks_usec() - start >= static_cast<uint64_t>(pacing.gpu_bg_budget_usec)) {
+						break;
+					}
+				}
+			} else if (should_pump_gpu_now(frame_ms, gpu_mild_budget, gpu_heavy_budget)) {
+				cache->pump_gpu_prewarm();
+			}
+		}
+	} else if (has_gpu_unbuilt) {
+		const uint64_t start = time != nullptr ? time->get_ticks_usec() : 0;
+		for (int i = 0; i < pacing.gpu_loading_max_chunks_per_frame; i++) {
+			cache->pump_gpu_prewarm();
+			if (time != nullptr && time->get_ticks_usec() - start >= static_cast<uint64_t>(pacing.gpu_loading_budget_usec)) {
+				break;
+			}
+		}
+	}
+
+	// 5. CPU/RAM prewarm pump with AIMD backpressure.
+	const int queued_cpu = cache->get_queued_cpu_prewarm_count(0);
+	if (queued_cpu > 0) {
+		reap(cpu_pump_task);
+		if (pacing.background_pacing) {
+			if (!cpu_window_init) {
+				cpu_window_items = std::clamp(cores / 2, 2, 16);
+				cpu_window_bytes = std::clamp<int>(cores / 4, 1, 8) * 2 * 1024 * 1024;
+				cpu_window_init = true;
+			}
+			const int in_flight_items = cache->get_in_flight_cpu_prewarm_count(0);
+			const int64_t in_flight_bytes = cache->get_in_flight_cpu_prewarm_bytes(0);
+			const bool did_pump = cpu_pump_cooldown_frames == 0 && cpu_pump_task == nullptr &&
+					cpu_window_items > in_flight_items && cpu_window_bytes > in_flight_bytes;
+			step_cpu_aimd(slice_label, frame_ms, mild_at, heavy_at, cores, did_pump);
+			if (cpu_pump_cooldown_frames > 0) {
+				cpu_pump_cooldown_frames--;
+			} else {
+				const int avail_items = cpu_window_items - cache->get_in_flight_cpu_prewarm_count(0);
+				const int64_t avail_bytes = cpu_window_bytes - cache->get_in_flight_cpu_prewarm_bytes(0);
+				if (avail_items > 0 && avail_bytes > 0 && cpu_pump_task == nullptr) {
+					dispatch(cpu_pump_task, TaskKind::CPU_PUMP, avail_items,
+							std::min<int64_t>(avail_bytes, pacing.cpu_bg_max_bytes_per_call), 0);
+				}
+			}
+		} else if (cpu_pump_task == nullptr) {
+			dispatch(cpu_pump_task, TaskKind::CPU_PUMP, queued_cpu, 0, 0);
+		}
+	}
+
+	// 6. Completion polling: GPU wrappers inline, CPU builds in a bounded slice.
+	cache->poll_completed(0, 32, 2000, true);
+	const bool reaped_cpu_poll = reap(cpu_poll_task);
+	if (pacing.background_pacing && reaped_cpu_poll) {
+		cpu_poll_cooldown_frames = 1;
+	}
+	const bool has_cpu_unbuilt = cache->get_unbuilt_cpu_prewarm_count(0) > 0;
+	bool recorded_slice = false;
+	if (cpu_poll_task == nullptr && has_cpu_unbuilt) {
+		if (pacing.background_pacing && cpu_poll_cooldown_frames > 0) {
+			cpu_poll_cooldown_frames--;
+			// Wait for the next frame.
+		} else {
+			const bool dummy_renderer = dsgd_texture_pipeline::is_dummy_renderer();
+			if (dummy_renderer) {
+				cache->poll_completed(0, slice_items, 0, false);
+				record_slice_stat(slice_label);
+				recorded_slice = true;
+			} else {
+				dispatch(cpu_poll_task, TaskKind::CPU_POLL, slice_items, 0, slice_usec);
+				record_slice_stat(slice_label);
+				recorded_slice = true;
+			}
+		}
+	}
+	if (!recorded_slice && has_gpu_unbuilt) {
+		record_slice_stat(gpu_slice_label);
+	}
+	if (!drain_reported && cpu_poll_task == nullptr && cache->get_unbuilt_prewarm_count(0) == 0) {
+		drain_reported = true;
+	}
+
+	// 7. Frame-time window: sample every frame, bracket only active streams.
+	DSProfiler *profiler = DSProfiler::get_singleton();
+	if (profiler != nullptr) {
+		profiler->record_frame(p_delta);
+		const bool active = p_streaming_active || ctx->has_stream_pending();
+		if (active && !frame_window_open) {
+			profiler->begin_load_window();
+			frame_window_open = true;
+		} else if (!active && frame_window_open) {
+			profiler->end_load_window();
+			frame_window_open = false;
+		}
+	}
+	return pressure_label_changed;
+}
+
+} // namespace godot

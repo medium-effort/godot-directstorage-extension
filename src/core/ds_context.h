@@ -35,6 +35,8 @@
 
 namespace godot {
 
+class DSStreamDriver;
+
 class DSContext : public Object {
 	GDCLASS(DSContext, Object);
 
@@ -141,6 +143,11 @@ private:
 	std::atomic<bool> backend_gpu_decompression_locked_off{ false };
 
 	PlatformBackend *active_backend = nullptr;
+	// Owned stream coordinator. Raw pointer keeps this header free of the
+	// complete DSStreamDriver type; shutdown_ds_locked() is the sole deleter.
+	DSStreamDriver *stream_driver = nullptr;
+	// Last pacing config pushed from DSRuntime; applied if a driver is created later.
+	Dictionary stream_pacing_config;
 	// Backends whose shutdown() could not drain: their completion thread was detached
 	// and still holds `this`, so the object must never be freed. Parked here for the
 	// life of the process on purpose - a deliberate leak, reported through
@@ -389,6 +396,23 @@ public:
 	bool is_batch_complete() const;
 	void set_stream_background_pacing(bool p_enabled);
 	bool is_stream_background_pacing() const;
+	// C++ stream coordinator. The driver is created on first use; shutdown_ds()
+	// joins every native task before it destroys the backend.
+	bool tick_stream(double p_delta, bool p_streaming_active);
+	DSStreamDriver *get_stream_driver() const { return stream_driver; }
+	Dictionary get_stream_slice_stats() const;
+	// Scalar edge getters: the GDScript shell calls these only when tick_stream()
+	// reports a pressure-label transition, so idle frames allocate no Dictionary.
+	String get_stream_pressure_label() const;
+	double get_stream_slice_ema_ms() const;
+	void set_stream_pacing_config(const Dictionary &p_config);
+	Dictionary get_stream_pacing_config() const;
+	void reset_stream_slice_stats();
+	// Stage 1 native scene-prewarm prep, owned by DSPreloader.
+	int64_t queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
+			int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu);
+	Array take_completed_scene_preps();
+	void cancel_scene_prep(int64_t p_scene_tag);
 	bool has_pending_results() const;
 	// True when a completed batch is waiting to be harvested, independent of
 	// whether a sibling batch is still in flight. Lets callers reclaim a finished

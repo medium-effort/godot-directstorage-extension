@@ -1,0 +1,152 @@
+// SPDX-FileCopyrightText: 2026 MediumEffort
+// SPDX-License-Identifier: MPL-2.0
+//
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+#ifndef DS_STREAM_DRIVER_H
+#define DS_STREAM_DRIVER_H
+
+#include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/string.hpp>
+
+#include <atomic>
+#include <cstdint>
+
+namespace godot {
+
+// Mirrors the ten live-tunable DSRuntime pacing keys plus the two mode flags.
+// Defaults are the BALANCED preset values from ds_runtime.gd.
+struct DSStreamPacingConfig {
+	int gpu_loading_max_chunks_per_frame = 8;
+	int gpu_loading_budget_usec = 5000;
+	int gpu_bg_max_window_chunks = 4;
+	int gpu_bg_budget_usec = 2000;
+	int64_t gpu_bg_default_chunk_bytes = 2 * 1024 * 1024;
+	int gpu_pump_stride_mild = 3;
+	int gpu_pump_stride_heavy = 8;
+	int cpu_bg_max_items = 32;
+	int64_t cpu_bg_max_bytes = 32 * 1024 * 1024;
+	int64_t cpu_bg_max_bytes_per_call = 16 * 1024 * 1024;
+	bool background_pacing = false;
+	bool slice_debug = false;
+};
+
+// Per-frame stream coordinator. Owned by DSContext, which creates it lazily on
+// the first tick_stream() and joins every native task before backend teardown.
+// This class is deliberately not ClassDB-bound: the thin DSRuntime autoload
+// reaches it through DSContext forwarding methods, and native tests call it
+// directly.
+class DSStreamDriver {
+public:
+	DSStreamDriver();
+	~DSStreamDriver();
+
+	// Returns true only on frames where the pressure label changed, so the
+	// GDScript shell can emit its signal without allocating a Dictionary.
+	bool tick(double p_delta, bool p_streaming_active);
+	void shutdown();
+	void reset_stats();
+
+	const DSStreamPacingConfig &get_pacing() const { return pacing; }
+	void set_pacing(const DSStreamPacingConfig &p_config) { pacing = p_config; }
+	void set_background_pacing(bool p_enabled) { pacing.background_pacing = p_enabled; }
+	void apply_pacing_config(const Dictionary &p_config);
+	Dictionary get_pacing_config() const;
+
+	// Pure state arithmetic, kept public so gdextest can assert the same
+	// transitions the GUT suite used to assert in GDScript.
+	static String effective_gpu_slice_label(const String &p_label, double p_frame_ms,
+			double p_mild_budget_ms, double p_heavy_budget_ms);
+	bool should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms);
+	void step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
+			double p_heavy_at, int p_cores, bool p_did_pump);
+
+	Dictionary get_slice_stats() const;
+	int get_warm_slices() const { return warm_slices; }
+	int get_mild_slices() const { return mild_slices; }
+	int get_heavy_slices() const { return heavy_slices; }
+	String get_slice_label() const { return slice_label; }
+	double get_slice_ema_ms() const { return slice_ema_ms; }
+	int get_smooth_streak() const { return smooth_streak; }
+	int get_cpu_poll_cooldown_frames() const { return cpu_poll_cooldown_frames; }
+	double get_baseline_ema_ms() const { return baseline_ema_ms; }
+	int get_cpu_window_items() const { return cpu_window_items; }
+	int64_t get_cpu_window_bytes() const { return cpu_window_bytes; }
+	int get_gpu_window_chunks() const { return gpu_window_chunks; }
+	int get_active_task_count() const;
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	// C++-only test seam, never bound: lets gdextest seed the AIMD warm streak
+	// without driving frames. Mirrors the GUT cases moved out of ds_runtime.gd.
+	void _debug_set_aimd_state_for_testing(int p_streak, int p_items, int64_t p_bytes) {
+		smooth_streak = p_streak;
+		cpu_window_items = p_items;
+		cpu_window_bytes = p_bytes;
+	}
+#endif
+
+private:
+	enum class TaskKind {
+		STREAM_FLUSH,
+		CPU_PUMP,
+		CPU_POLL,
+	};
+
+	struct TaskPayload {
+		TaskKind kind = TaskKind::STREAM_FLUSH;
+		DSStreamDriver *driver = nullptr;
+		int items = 0;
+		int64_t bytes = 0;
+		int usec = 0;
+		int64_t id = -1;
+		std::atomic<bool> done{ false };
+	};
+
+	static void task_entry(void *p_userdata);
+	static void execute_task(TaskPayload *p_task);
+	static bool is_frame_capped();
+	static double target_frame_ms();
+	void dispatch(TaskPayload *&r_slot, TaskKind p_kind, int p_items, int64_t p_bytes, int p_usec);
+	bool reap(TaskPayload *&r_slot);
+	void update_pressure_label(const String &p_label, double p_ema_ms);
+	void record_slice_stat(const String &p_label);
+	void compute_thresholds(double &r_mild_at, double &r_heavy_at, double &r_warm_at,
+			double &r_gpu_mild_budget, double &r_gpu_heavy_budget) const;
+
+	DSStreamPacingConfig pacing;
+
+	double slice_ema_ms = 0.0;
+	bool slice_ema_init = false;
+	double baseline_ema_ms = 0.0;
+	bool baseline_init = false;
+	int smooth_streak = 2;
+	String slice_label = "warm";
+	bool pressure_label_changed = false;
+	int warm_slices = 0;
+	int mild_slices = 0;
+	int heavy_slices = 0;
+	bool drain_reported = true;
+
+	int gpu_window_chunks = 1;
+	int gpu_pump_frames_since = 0;
+	int gpu_pump_cooldown_frames = 0;
+
+	bool cpu_window_init = false;
+	int cpu_window_items = 4;
+	int64_t cpu_window_bytes = 4 * 1024 * 1024;
+	int cpu_pump_cooldown_frames = 0;
+	int cpu_poll_cooldown_frames = 0;
+
+	TaskPayload *stream_flush_task = nullptr;
+	TaskPayload *cpu_pump_task = nullptr;
+	TaskPayload *cpu_poll_task = nullptr;
+
+	std::atomic<bool> shutting_down{ false };
+	bool frame_window_open = false;
+};
+
+} // namespace godot
+
+#endif // DS_STREAM_DRIVER_H

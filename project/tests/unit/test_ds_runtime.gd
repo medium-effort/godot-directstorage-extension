@@ -15,6 +15,16 @@ const PROFILE_BALANCED: int = 1
 const PROFILE_FAST: int = 2
 const PROFILE_CUSTOM: int = 3
 
+## Minimal stand-in for the DSContext stream coordinator: only the native
+## state read by DSRuntime._publish_pressure_label() is needed here.
+class FakeStreamContext extends RefCounted:
+	var label: String = "warm"
+	var ema_ms: float = 0.0
+	func get_stream_pressure_label() -> String:
+		return label
+	func get_stream_slice_ema_ms() -> float:
+		return ema_ms
+
 var _finished: Array[int] = []
 var _runtime: Node = null
 var _saved_profile: int = -1
@@ -165,78 +175,6 @@ func test_prewarm_finished_withheld_until_builds_drain() -> void:
 	assert_eq(_finished, [tag, control_tag])
 
 
-func test_adaptive_gpu_backpressure_stride_state_machine() -> void:
-	var root := get_tree().root
-	var rt := root.get_node_or_null("DSRuntime")
-	assert_not_null(rt, "DSRuntime autoload present")
-
-	assert_eq(rt._effective_gpu_slice_label("warm", 8.0), "warm")
-	assert_eq(rt._effective_gpu_slice_label("warm", 20.0), "mild")
-	assert_eq(rt._effective_gpu_slice_label("warm", 40.0), "heavy")
-	assert_eq(rt._effective_gpu_slice_label("mild", 8.0), "mild")
-	assert_eq(rt._effective_gpu_slice_label("heavy", 8.0), "heavy")
-
-	rt._gpu_pump_frames_since = 0
-	assert_true(rt._should_pump_gpu_now("warm", 8.0), "warm pumps every frame")
-
-	rt._gpu_pump_frames_since = 0
-	var mild_pumps := 0
-	for _i in range(rt.gpu_pump_stride_mild):
-		if rt._should_pump_gpu_now("mild", 8.0):
-			mild_pumps += 1
-	assert_eq(mild_pumps, 1, "mild pumps once per gpu_pump_stride_mild")
-
-	rt._gpu_pump_frames_since = 0
-	var heavy_pumps := 0
-	for _i in range(rt.gpu_pump_stride_heavy):
-		if rt._should_pump_gpu_now("heavy", 8.0):
-			heavy_pumps += 1
-	assert_eq(heavy_pumps, 1, "heavy is paced, never stopped")
-
-
-func test_cpu_pump_aimd_only_ramps_when_pumping() -> void:
-	var root := get_tree().root
-	var rt := root.get_node_or_null("DSRuntime")
-	assert_not_null(rt, "DSRuntime autoload present")
-
-	# An idle warm frame waiting on an in-flight Win32 batch must not undo backoff.
-	rt._cpu_window_items = 4
-	rt._cpu_window_bytes = 4 * 1024 * 1024
-	rt._cpu_pump_cooldown_frames = 0
-	rt._step_cpu_aimd("warm", 8.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, false)
-	assert_eq(rt._cpu_window_items, 4, "idle warm frame does not ramp items")
-	assert_eq(rt._cpu_window_bytes, 4 * 1024 * 1024, "idle warm frame does not ramp bytes")
-
-	# A warm frame that really pumps ramps up, then caps at the ceilings.
-	for _i in range(100):
-		rt._step_cpu_aimd("warm", 8.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, true)
-	assert_eq(rt._cpu_window_items, rt.cpu_bg_max_items, "items cap at cpu_bg_max_items")
-	assert_eq(rt._cpu_window_bytes, rt.cpu_bg_max_bytes, "bytes cap at cpu_bg_max_bytes")
-
-	# Overshoot cuts the window and arms a cooldown frame.
-	rt._step_cpu_aimd("heavy", 40.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, true)
-	assert_eq(rt._cpu_window_items, rt.cpu_bg_max_items / 2, "heavy halves items")
-	assert_eq(rt._cpu_window_bytes, rt.cpu_bg_max_bytes / 2, "heavy halves bytes")
-	assert_eq(rt._cpu_pump_cooldown_frames, 1, "heavy arms one cooldown frame")
-	rt._step_cpu_aimd("mild", 20.0, rt.GPU_FRAME_BUDGET_MILD_MS, rt.GPU_FRAME_BUDGET_HEAVY_MS, 8, false)
-	assert_eq(rt._cpu_window_items, 12, "mild multiplies items by 0.75")
-	assert_eq(rt._cpu_window_bytes, 12 * 1024 * 1024, "mild multiplies bytes by 0.75")
-
-	# Both reset paths clear the init flag and cooldown.
-	rt._cpu_window_init = true
-	rt._cpu_pump_cooldown_frames = 3
-	rt.reset_slice_stats()
-	assert_false(rt._cpu_window_init, "reset_slice_stats clears window init")
-	assert_eq(rt._cpu_pump_cooldown_frames, 0, "reset_slice_stats clears cooldown")
-	rt._cpu_window_init = true
-	rt._cpu_pump_cooldown_frames = 3
-	var was_pacing: bool = bool(rt.is_background_pacing())
-	rt.set_background_pacing(not was_pacing)
-	rt.set_background_pacing(was_pacing)
-	assert_false(rt._cpu_window_init, "set_background_pacing clears window init")
-	assert_eq(rt._cpu_pump_cooldown_frames, 0, "set_background_pacing clears cooldown")
-
-
 func test_streaming_profile_default_is_balanced() -> void:
 	var rt: Node = _runtime_node()
 	assert_not_null(rt, "DSRuntime autoload present")
@@ -374,19 +312,33 @@ func test_streaming_pressure_signal_emits_only_on_real_transitions() -> void:
 	assert_not_null(rt, "DSRuntime autoload present")
 	if rt == null:
 		return
+	var fake := FakeStreamContext.new()
+	var was_processing: bool = rt.is_processing()
+	rt.set_process(false)
+	rt._slice_label = "warm"
 	_pressure_events.clear()
 	rt.streaming_pressure_changed.connect(_on_streaming_pressure)
-	rt._update_pressure_label("mild", 18.0)
-	rt._update_pressure_label("mild", 18.5)
-	rt._update_pressure_label("heavy", 42.0)
-	rt._update_pressure_label("heavy", 43.0)
-	rt._update_pressure_label("warm", 8.0)
+	rt._publish_pressure_label(fake)
+	fake.label = "mild"
+	fake.ema_ms = 18.0
+	rt._publish_pressure_label(fake)
+	fake.ema_ms = 18.5
+	rt._publish_pressure_label(fake)
+	fake.label = "heavy"
+	fake.ema_ms = 42.0
+	rt._publish_pressure_label(fake)
+	fake.ema_ms = 43.0
+	rt._publish_pressure_label(fake)
+	fake.label = "warm"
+	fake.ema_ms = 8.0
+	rt._publish_pressure_label(fake)
 	assert_eq(_pressure_events.size(), 3, "one emission per real transition")
 	if _pressure_events.size() == 3:
 		assert_eq(_pressure_events[0], ["mild", 18.0])
 		assert_eq(_pressure_events[1], ["heavy", 42.0])
 		assert_eq(_pressure_events[2], ["warm", 8.0])
 	rt.streaming_pressure_changed.disconnect(_on_streaming_pressure)
+	rt.set_process(was_processing)
 
 
 func test_get_streaming_health_contract() -> void:

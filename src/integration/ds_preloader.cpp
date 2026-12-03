@@ -52,6 +52,10 @@
 
 namespace godot {
 
+std::mutex DSPreloader::scene_prep_mutex;
+std::vector<DSPreloader::ScenePrepJob *> DSPreloader::scene_prep_jobs;
+std::vector<DSPreloader::CompletedScenePrep> DSPreloader::completed_scene_preps;
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
 static std::atomic<int> s_last_poll_offloads{ 0 };
@@ -1331,6 +1335,120 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 			}
 		}
 		r_payloads.push_back(payload);
+	}
+}
+
+void DSPreloader::scene_prep_entry(void *p_userdata) {
+	ScenePrepJob *job = static_cast<ScenePrepJob *>(p_userdata);
+	if (job == nullptr) {
+		return;
+	}
+	uint64_t tag = 0;
+	if (job->prefer_gpu) {
+		tag = prewarm_gpu_async(job->paths, job->chunk_size, true, job->max_chunk_bytes);
+	} else if (job->paced_cpu) {
+		tag = prewarm_cpu_paced_async(job->paths);
+	} else {
+		tag = prewarm_async(job->paths);
+	}
+	bool cancel = false;
+	{
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		cancel = job->cancelled;
+		job->tex_tag = tag;
+	}
+	if (cancel && tag != 0) {
+		DSContext *ctx = DSContext::get_singleton();
+		if (ctx != nullptr) {
+			ctx->cancel_prewarm(tag);
+		}
+	}
+	job->done.store(true);
+}
+
+int64_t DSPreloader::queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
+		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu) {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (pool == nullptr) {
+		return -1;
+	}
+	ScenePrepJob *job = new ScenePrepJob();
+	job->scene_tag = p_scene_tag;
+	job->paths = p_paths;
+	job->chunk_size = p_chunk_size;
+	job->prefer_gpu = p_prefer_gpu;
+	job->max_chunk_bytes = p_max_chunk_bytes;
+	job->paced_cpu = p_paced_cpu;
+	{
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		scene_prep_jobs.push_back(job);
+	}
+	job->task_id = pool->add_native_task(&DSPreloader::scene_prep_entry, job, false, "DSScenePrewarmPrep");
+	if (job->task_id == static_cast<int64_t>(WorkerThreadPool::INVALID_TASK_ID)) {
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		std::vector<ScenePrepJob *>::iterator it = std::find(scene_prep_jobs.begin(), scene_prep_jobs.end(), job);
+		if (it != scene_prep_jobs.end()) {
+			scene_prep_jobs.erase(it);
+		}
+		job->task_id = -1;
+		delete job;
+		return -1;
+	}
+	return job->task_id;
+}
+
+void DSPreloader::reap_scene_prep_tasks() {
+	std::vector<ScenePrepJob *> finished;
+	{
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		for (size_t i = 0; i < scene_prep_jobs.size(); i++) {
+			if (scene_prep_jobs[i]->done.load()) {
+				finished.push_back(scene_prep_jobs[i]);
+			}
+		}
+	}
+	if (finished.empty()) {
+		return;
+	}
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	for (size_t i = 0; i < finished.size(); i++) {
+		ScenePrepJob *job = finished[i];
+		if (pool != nullptr && job->task_id != -1) {
+			// Never is_task_completed() after this: the id is retired.
+			pool->wait_for_task_completion(job->task_id);
+		}
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		CompletedScenePrep result;
+		result.scene_tag = job->scene_tag;
+		result.tex_tag = job->tex_tag;
+		completed_scene_preps.push_back(result);
+		std::vector<ScenePrepJob *>::iterator it = std::find(scene_prep_jobs.begin(), scene_prep_jobs.end(), job);
+		if (it != scene_prep_jobs.end()) {
+			scene_prep_jobs.erase(it);
+		}
+		delete job;
+	}
+}
+
+Array DSPreloader::take_completed_scene_preps() {
+	Array out;
+	std::lock_guard<std::mutex> lock(scene_prep_mutex);
+	for (size_t i = 0; i < completed_scene_preps.size(); i++) {
+		Dictionary entry;
+		entry["scene_tag"] = completed_scene_preps[i].scene_tag;
+		entry["tex_tag"] = completed_scene_preps[i].tex_tag;
+		out.push_back(entry);
+	}
+	completed_scene_preps.clear();
+	return out;
+}
+
+void DSPreloader::cancel_scene_prep(int64_t p_scene_tag) {
+	std::lock_guard<std::mutex> lock(scene_prep_mutex);
+	for (size_t i = 0; i < scene_prep_jobs.size(); i++) {
+		if (scene_prep_jobs[i]->scene_tag == p_scene_tag) {
+			scene_prep_jobs[i]->cancelled = true;
+		}
 	}
 }
 
@@ -3259,6 +3377,34 @@ void DSPreloader::shutdown() {
 		std::lock_guard<std::mutex> lock(state().mutex);
 		state().shutdown_generation++;
 		state().pending_cv.notify_all();
+	}
+	// Stage 1 scene prep tasks: bounded drain, then reap. A job whose worker
+	// is still inside it is deliberately leaked rather than freed underneath it.
+	{
+		WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+		Time *time = Time::get_singleton();
+		const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + 5000000ULL : 0;
+		std::vector<ScenePrepJob *> jobs;
+		{
+			std::lock_guard<std::mutex> lock(scene_prep_mutex);
+			jobs = scene_prep_jobs;
+			scene_prep_jobs.clear();
+		}
+		for (size_t i = 0; i < jobs.size(); i++) {
+			ScenePrepJob *job = jobs[i];
+			while (!job->done.load() && deadline != 0 && time != nullptr && time->get_ticks_usec() < deadline) {
+				if (OS::get_singleton() != nullptr) {
+					OS::get_singleton()->delay_msec(1);
+				}
+			}
+			if (job->done.load()) {
+				if (pool != nullptr && job->task_id != -1) {
+					pool->wait_for_task_completion(job->task_id);
+				}
+				delete job;
+			}
+			// else: leak the payload; its worker may still be using it.
+		}
 	}
 	{
 		const uint64_t deadline = Time::get_singleton() ? (Time::get_singleton()->get_ticks_usec() + 5000000ULL) : 0;

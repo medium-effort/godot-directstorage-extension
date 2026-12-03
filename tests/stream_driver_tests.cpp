@@ -1,0 +1,90 @@
+// Native replacements for the DSRuntime pure-function GUT cases.
+//
+// These assert the AIMD and backpressure state arithmetic that moved from
+// ds_runtime.gd into DSStreamDriver. No backend, disk I/O or render device is
+// needed, so they stay TAG_UNIT and run on every platform.
+
+#include "gdextest/assert.h"
+#include "gdextest/registry.h"
+
+#include "integration/ds_stream_driver.h"
+
+GDEX_TEST_T(stream_driver, effective_label_escalates_on_frame_overshoot, TAG_UNIT) {
+	using godot::DSStreamDriver;
+
+	GDEX_EXPECT_TRUE(DSStreamDriver::effective_gpu_slice_label("warm", 8.0, 16.6, 33.3) == "warm");
+	GDEX_EXPECT_TRUE(DSStreamDriver::effective_gpu_slice_label("warm", 20.0, 16.6, 33.3) == "mild");
+	GDEX_EXPECT_TRUE(DSStreamDriver::effective_gpu_slice_label("warm", 40.0, 16.6, 33.3) == "heavy");
+	GDEX_EXPECT_TRUE(DSStreamDriver::effective_gpu_slice_label("mild", 8.0, 16.6, 33.3) == "mild");
+	GDEX_EXPECT_TRUE(DSStreamDriver::effective_gpu_slice_label("heavy", 8.0, 16.6, 33.3) == "heavy");
+}
+
+GDEX_TEST_T(stream_driver, gpu_pump_cadence_uses_configured_strides, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	godot::DSStreamPacingConfig config = driver.get_pacing();
+	config.gpu_pump_stride_mild = 3;
+	config.gpu_pump_stride_heavy = 8;
+	driver.set_pacing(config);
+
+	// Warm frames use stride 1 and pump every frame.
+	GDEX_EXPECT_TRUE(driver.should_pump_gpu_now(8.0, 16.6, 33.3));
+	GDEX_EXPECT_TRUE(driver.should_pump_gpu_now(8.0, 16.6, 33.3));
+
+	// A 20 ms frame escalates to mild: only the third call pumps.
+	GDEX_EXPECT_TRUE(!driver.should_pump_gpu_now(20.0, 16.6, 33.3));
+	GDEX_EXPECT_TRUE(!driver.should_pump_gpu_now(20.0, 16.6, 33.3));
+	GDEX_EXPECT_TRUE(driver.should_pump_gpu_now(20.0, 16.6, 33.3));
+}
+
+GDEX_TEST_T(stream_driver, cpu_aimd_backs_off_on_overshoot, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	driver._debug_set_aimd_state_for_testing(0, 16, 16 * 1024 * 1024);
+
+	driver.step_cpu_aimd("heavy", 40.0, 16.6, 33.3, 8, true);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_items(), 8);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_bytes(), static_cast<int64_t>(8 * 1024 * 1024));
+
+	driver.step_cpu_aimd("mild", 20.0, 16.6, 33.3, 8, false);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_items(), 6);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_bytes(), static_cast<int64_t>(6 * 1024 * 1024));
+}
+
+GDEX_TEST_T(stream_driver, cpu_aimd_floors_hold_on_repeated_backoff, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	driver._debug_set_aimd_state_for_testing(0, 1, 1024 * 1024);
+
+	driver.step_cpu_aimd("heavy", 40.0, 16.6, 33.3, 8, true);
+	driver.step_cpu_aimd("heavy", 40.0, 16.6, 33.3, 8, true);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_items(), 1);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_bytes(), static_cast<int64_t>(1024 * 1024));
+}
+
+GDEX_TEST_T(stream_driver, cpu_aimd_additive_increase_needs_warm_streak_and_pump, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	driver._debug_set_aimd_state_for_testing(2, 8, 8 * 1024 * 1024);
+
+	// Warm streak present but nothing pumped: the window must stay put.
+	driver.step_cpu_aimd("warm", 8.0, 16.6, 33.3, 8, false);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_items(), 8);
+
+	driver.step_cpu_aimd("warm", 8.0, 16.6, 33.3, 8, true);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_items(), 10);
+	GDEX_EXPECT_EQ(driver.get_cpu_window_bytes(), static_cast<int64_t>(10 * 1024 * 1024));
+}
+
+GDEX_TEST_T(stream_driver, slice_stats_and_shutdown_have_no_tasks, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	GDEX_EXPECT_EQ(driver.get_active_task_count(), 0);
+	GDEX_EXPECT_TRUE(driver.get_slice_stats()["label"] == "warm");
+	driver.shutdown();
+	GDEX_EXPECT_EQ(driver.get_active_task_count(), 0);
+}
+
+GDEX_TEST_T(stream_driver, initial_state_matches_gdscript_balanced, TAG_UNIT) {
+	godot::DSStreamDriver driver;
+	GDEX_EXPECT_EQ(driver.get_smooth_streak(), 2);
+	GDEX_EXPECT_EQ(driver.get_pacing().cpu_bg_max_items, 32);
+	GDEX_EXPECT_EQ(driver.get_pacing().cpu_bg_max_bytes, static_cast<int64_t>(32 * 1024 * 1024));
+	driver.reset_stats();
+	GDEX_EXPECT_EQ(driver.get_smooth_streak(), 2);
+}

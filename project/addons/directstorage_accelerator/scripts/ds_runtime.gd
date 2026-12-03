@@ -115,35 +115,11 @@ var _has_frame_window_stats: bool = false
 var _stream_api_missing_warned: bool = false
 ## Set once the missing-prewarm-progress-API warning has been emitted (avoids spamming).
 var _prewarm_api_missing_warned: bool = false
-## Background texture-ingestion task (`WorkerThreadPool` task ID, -1 = idle).
-## `poll_completed()` builds `ImageTexture` only (Quirks Sec25 worker-safe);
-## evict-path RID frees defer via `call_on_render_thread` (Sec27).
-var _poll_task_id: int = -1
-## Single-flight WorkerThreadPool task IDs for the two main-thread stalls in
-## Mode 4 (Win32 DESTINATION_MEMORY) streaming; -1 = idle. Neither task ever
-## touches RenderingServer / call_on_render_thread(), so both are safe to join
-## from the main thread during teardown.
-var _stream_flush_task_id: int = -1
-var _cpu_pump_task_id: int = -1
-## Probed once: older extension binaries lack has_stream_gpu_pending(), in
-## which case stream flushes stay on the main thread.
-var _stream_gpu_api_probed: bool = false
-var _has_stream_gpu_pending: bool = false
-## Cached DSTextureCache capability probe (avoids per-frame `has_method` /
-## `call` reflection; probed once, compatible with older builds lacking
-## `get_unbuilt_prewarm_count` / `poll_completed`).
-var _cache_caps_probed: bool = false
-var _has_get_unbuilt: bool = false
-var _has_get_unbuilt_cpu: bool = false
-var _has_get_unbuilt_gpu: bool = false
-var _has_poll: bool = false
-var _has_pump_gpu: bool = false
-var _has_gpu_requests_in_flight: bool = false
-var _has_set_background_pacing: bool = false
-var _has_pump_cpu: bool = false
-var _has_get_queued_cpu: bool = false
-var _has_get_in_flight_cpu: bool = false
-var _has_get_in_flight_cpu_bytes: bool = false
+## Cached native stream context and the single compatibility probe. Probed once
+## so _process() makes no ClassDB / Engine / has_method calls on idle frames.
+var _stream_ctx: Object = null
+var _stream_ctx_probed: bool = false
+var _has_tick_stream: bool = false
 ## Streaming profile: false = loading screen (max throughput), true = active
 ## gameplay background streaming (completion-gated GPU + adaptive headroom).
 var _background_pacing: bool = false
@@ -266,34 +242,20 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 		return 0
 	var scene_tag: int = _next_scene_tag
 	_next_scene_tag += 1
-	var prep_state := { "tex_tag": 0 }
 	var prep_task_id: int = -1
-	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available():
-		var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
-		var use_paced_cpu: bool = (not use_gpu) and _background_pacing
-		var cache: Object = Engine.get_singleton("DSTextureCache") if ClassDB.class_exists("DSTextureCache") else null
-		if cache != null:
+	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available() and ClassDB.class_exists("DSContext"):
+		var ctx: Object = Engine.get_singleton("DSContext")
+		if ctx != null and ctx.has_method("queue_scene_prep"):
+			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
+			var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 			var resolved_chunk_bytes: int = max_chunk_bytes
 			if resolved_chunk_bytes <= 0 and _background_pacing:
 				resolved_chunk_bytes = gpu_bg_default_chunk_bytes
-			prep_task_id = WorkerThreadPool.add_task(func() -> void:
-				var tag: int = 0
-				if use_gpu and cache.has_method("prewarm_gpu_async"):
-					if resolved_chunk_bytes > 0:
-						tag = int(cache.call("prewarm_gpu_async", deps, chunk_size, prefer_gpu, resolved_chunk_bytes))
-					else:
-						tag = int(cache.call("prewarm_gpu_async", deps, chunk_size, prefer_gpu))
-				elif use_paced_cpu and cache.has_method("prewarm_cpu_paced_async"):
-					tag = int(cache.call("prewarm_cpu_paced_async", deps))
-				elif cache.has_method("prewarm_async"):
-					tag = int(cache.call("prewarm_async", deps))
-				prep_state["tex_tag"] = tag
-			, false, "DSScenePrewarmPrep")
+			prep_task_id = int(ctx.queue_scene_prep(scene_tag, deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu))
 	_scene_prewarms[scene_tag] = {
 		"scene_path": scene_path,
 		"tex_tag": 0,
 		"prep_task_id": prep_task_id,
-		"prep_state": prep_state,
 		"stage": _ScenePrewarmStage.STAGE_TEXTURE_PREWARM,
 		"stage_name": "textures",
 		"last_stage": "",
@@ -316,6 +278,10 @@ func cancel_scene_prewarm(scene_tag: int) -> void:
 		var tex_tag: int = int(entry["tex_tag"])
 		if tex_tag > 0:
 			PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
+		if ClassDB.class_exists("DSContext"):
+			var ctx: Object = Engine.get_singleton("DSContext")
+			if ctx != null and ctx.has_method("cancel_scene_prep"):
+				ctx.cancel_scene_prep(scene_tag)
 	elif stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
 		entry["stage"] = _ScenePrewarmStage.STAGE_CANCELLING_SCENE_LOAD
 		entry["stage_name"] = "cancelling"
@@ -382,6 +348,10 @@ func set_background_pacing(enabled: bool) -> void:
 		var cache = Engine.get_singleton("DSTextureCache")
 		if cache != null and cache.has_method("set_background_pacing"):
 			cache.set_background_pacing(enabled)
+	if ClassDB.class_exists("DSContext"):
+		var ctx = Engine.get_singleton("DSContext")
+		if ctx != null and ctx.has_method("set_stream_background_pacing"):
+			ctx.set_stream_background_pacing(enabled)
 
 
 ## Returns true when active-gameplay background pacing is enabled.
@@ -479,6 +449,7 @@ func set_pacing_config(config: Dictionary) -> void:
 	if applied:
 		_streaming_profile = StreamingProfile.PROFILE_CUSTOM
 		_clamp_active_windows()
+	_push_pacing_config()
 
 
 ## Returns a fresh dictionary with the ten effective pacing values.
@@ -499,6 +470,16 @@ func _apply_pacing_values(values: Dictionary) -> void:
 		if values.has(key):
 			set(key, _clamp_pacing_value(key, values[key]))
 	_clamp_active_windows()
+	_push_pacing_config()
+
+
+## Mirrors the validated preset values into the C++ stream driver.
+func _push_pacing_config() -> void:
+	if not ClassDB.class_exists("DSContext"):
+		return
+	var ctx = Engine.get_singleton("DSContext")
+	if ctx != null and ctx.has_method("set_stream_pacing_config"):
+		ctx.set_stream_pacing_config(get_pacing_config())
 
 
 func _clamp_active_windows() -> void:
@@ -521,83 +502,32 @@ func reset_slice_stats() -> void:
 	_gpu_window_chunks = 1
 	_cpu_window_init = false
 	_cpu_pump_cooldown_frames = 0
+	if ClassDB.class_exists("DSContext"):
+		var ctx = Engine.get_singleton("DSContext")
+		if ctx != null and ctx.has_method("reset_stream_slice_stats"):
+			ctx.reset_stream_slice_stats()
 
 
-func _is_frame_capped() -> bool:
-	if Engine.max_fps > 0:
-		return true
-	if DisplayServer.get_name() != "headless":
-		return DisplayServer.window_get_vsync_mode() != DisplayServer.VSYNC_DISABLED
-	return false
-
-
-func _get_target_frame_ms() -> float:
-	if Engine.max_fps > 0:
-		return 1000.0 / float(Engine.max_fps)
-	if DisplayServer.get_name() != "headless":
-		var hz: float = DisplayServer.screen_get_refresh_rate()
-		if hz > 1.0:
-			return 1000.0 / hz
-	return GPU_FRAME_BUDGET_MILD_MS
-
-
-## Resolves the effective GPU prewarm backpressure label, escalating
-## immediately when a single frame exceeds 60 FPS / 30 FPS (or adaptive
-## background) budgets so GPU chunk pumping backs off before the EMA catches up.
-func _effective_gpu_slice_label(slice_label: String, frame_ms: float = 0.0, mild_budget_ms: float = GPU_FRAME_BUDGET_MILD_MS, heavy_budget_ms: float = GPU_FRAME_BUDGET_HEAVY_MS) -> String:
-	if slice_label == "heavy" or frame_ms > heavy_budget_ms:
-		return "heavy"
-	if slice_label == "mild" or frame_ms > mild_budget_ms:
-		return "mild"
-	return "warm"
-
-
-## Decides whether this frame pumps one GPU prewarm chunk and advances the
-## pacing counter. Pure state arithmetic (no engine calls) so the cadence can be
-## asserted without frame timing: "heavy" is paced, never stopped.
-func _should_pump_gpu_now(slice_label: String, frame_ms: float = 0.0, mild_budget_ms: float = GPU_FRAME_BUDGET_MILD_MS, heavy_budget_ms: float = GPU_FRAME_BUDGET_HEAVY_MS) -> bool:
-	var effective := _effective_gpu_slice_label(slice_label, frame_ms, mild_budget_ms, heavy_budget_ms)
-	var stride: int = 1
-	if effective == "heavy":
-		stride = gpu_pump_stride_heavy
-	elif effective == "mild":
-		stride = gpu_pump_stride_mild
-	_gpu_pump_frames_since += 1
-	if _gpu_pump_frames_since < stride:
-		return false
-	_gpu_pump_frames_since = 0
-	return true
-
-
-## CPU pump AIMD state step. No engine calls, so GUT can assert window
-## transitions without frame timing. Backoff runs on every overshoot; additive
-## increase requires did_pump so idle frames waiting on an in-flight Win32
-## batch cannot ramp the window straight back to the ceiling.
-func _step_cpu_aimd(p_slice_label: String, p_frame_ms: float, p_mild_at: float, p_heavy_at: float, p_cores: int, p_did_pump: bool) -> void:
-	if p_slice_label == "heavy" or p_frame_ms > p_heavy_at:
-		_cpu_window_items = maxi(1, _cpu_window_items / 2)
-		_cpu_window_bytes = maxi(1024 * 1024, _cpu_window_bytes / 2)
-		_cpu_pump_cooldown_frames = maxi(_cpu_pump_cooldown_frames, 1)
-	elif p_slice_label == "mild" or p_frame_ms > p_mild_at:
-		_cpu_window_items = maxi(2, int(float(_cpu_window_items) * 0.75))
-		_cpu_window_bytes = maxi(2 * 1024 * 1024, int(float(_cpu_window_bytes) * 0.75))
-	elif p_slice_label == "warm" and p_frame_ms <= p_mild_at and _smooth_streak >= 2 and p_did_pump:
-		_cpu_window_items = mini(cpu_bg_max_items, _cpu_window_items + maxi(1, p_cores / 4))
-		_cpu_window_bytes = mini(cpu_bg_max_bytes, _cpu_window_bytes + 2 * 1024 * 1024)
-
-
-func _record_slice_stat(label: String) -> void:
-	if label == "heavy":
-		_heavy_slices += 1
-	elif label == "mild":
-		_mild_slices += 1
-	else:
-		_warm_slices += 1
-	_drain_reported = false
+## Raw native stream stats, or an empty dictionary on older extension builds.
+func _native_stream_stats() -> Dictionary:
+	if not ClassDB.class_exists("DSContext"):
+		return {}
+	var ctx = Engine.get_singleton("DSContext")
+	if ctx == null or not ctx.has_method("get_stream_slice_stats"):
+		return {}
+	return ctx.get_stream_slice_stats()
 
 
 ## Returns per-batch slice counts for the benchmark profiler.
 func get_slice_stats() -> Dictionary:
+	var native: Dictionary = _native_stream_stats()
+	if not native.is_empty():
+		return {
+			"warm": int(native.get("warm", 0)),
+			"mild": int(native.get("mild", 0)),
+			"heavy": int(native.get("heavy", 0)),
+			"label": String(native.get("label", _slice_label)),
+		}
 	return {"warm": _warm_slices, "mild": _mild_slices, "heavy": _heavy_slices, "label": _slice_label}
 
 
@@ -615,6 +545,7 @@ func _update_pressure_label(new_label: String, ema_ms: float) -> void:
 func get_streaming_health() -> Dictionary:
 	_ensure_profiler_probed()
 	var stats: Dictionary = get_slice_stats()
+	var native: Dictionary = _native_stream_stats()
 	var gpu_ok: bool = false
 	if ClassDB.class_exists("DSContext"):
 		var ctx = Engine.get_singleton("DSContext")
@@ -627,8 +558,8 @@ func get_streaming_health() -> Dictionary:
 			frame = raw
 	return {
 		"label": stats.get("label", _slice_label),
-		"ema_ms": _slice_ema_ms,
-		"baseline_ms": _baseline_ema_ms,
+		"ema_ms": float(native.get("ema_ms", _slice_ema_ms)),
+		"baseline_ms": float(native.get("baseline_ms", _baseline_ema_ms)),
 		"warm": int(stats.get("warm", 0)),
 		"mild": int(stats.get("mild", 0)),
 		"heavy": int(stats.get("heavy", 0)),
@@ -690,6 +621,9 @@ func _ready() -> void:
 		var ctx = Engine.get_singleton("DSContext")
 		if ctx:
 			ctx.initialize_ds()
+			_push_pacing_config()
+			if ctx.has_method("set_stream_background_pacing"):
+				ctx.set_stream_background_pacing(_background_pacing)
 			print(LOG_PREFIX + "Autoload initialized. Active Backend: ", ctx.get_active_backend_name())
 	else:
 		push_error(LOG_PREFIX + "GDExtension ClassDB entry 'DSContext' not found. Ensure GDExtension library is built and deployed.")
@@ -968,291 +902,54 @@ func _process(delta: float) -> void:
 				if primary != null and primary != self:
 					return
 
-	if not ClassDB.class_exists("DSContext"):
-		_poll_scene_prewarms()
-		return
-	var ctx = Engine.get_singleton("DSContext")
+	_ensure_stream_ctx()
+	var ctx: Object = _stream_ctx
 	if ctx == null or not ctx.is_initialized():
 		_poll_scene_prewarms()
 		return
-	# Compatibility guard: if the loaded extension build lacks the stream
-	# API, there is nothing safe to submit; stay silent after one warning
-	# so regular sync loads keep working.
-	if not ctx.has_method("flush_stream_async") or not ctx.has_method("has_stream_pending"):
+	# Single compatibility guard for older extension binaries. The native
+	# pump is the only async path now; without it sync loads still work.
+	if not _has_tick_stream:
 		if not _stream_api_missing_warned:
 			_stream_api_missing_warned = true
-			push_warning(LOG_PREFIX + "DSRuntime: stream API (flush_stream_async/has_stream_pending) missing; async prewarm disabled, sync loads unaffected.")
-		_poll_legacy_completions(ctx)
+			push_warning(LOG_PREFIX + "DSRuntime: tick_stream API missing; async prewarm disabled, sync loads unaffected.")
 		_poll_scene_prewarms()
 		return
-	if not _stream_gpu_api_probed:
-		_stream_gpu_api_probed = true
-		_has_stream_gpu_pending = ctx.has_method("has_stream_gpu_pending")
-	# 1. Harvest already-finished batches first (non-blocking). This frees
-	#    batch slots so the stream flush below can submit in the same frame
-	#    instead of hitting ERR_BUSY and waiting a frame. A finished sibling must
-	#    be reclaimed even while its sibling slot is still in flight (finding 1.1).
-	if ctx.has_method("has_harvestable_results"):
-		if ctx.has_harvestable_results():
-			ctx.collect_completed_results()
-	elif ctx.is_batch_complete() and ctx.has_pending_results():
-		ctx.collect_completed_results()
-	# 2. Stream-only flush (non-blocking; ERR_BUSY keeps the queue intact for
-	#    retry next frame). Never routes through the sync flush path.
-	#    Memory-only flushes go to one WorkerThreadPool task: Win32Backend
-	#    now sizes destination buffers outside batch_mutex, so the worker-side
-	#    resize cannot block main-thread result polling. GPU destinations stay
-	#    synchronous - their render-thread waits must not be joined from the
-	#    main thread at teardown.
-	if _stream_flush_task_id != -1 and WorkerThreadPool.is_task_completed(_stream_flush_task_id):
-		WorkerThreadPool.wait_for_task_completion(_stream_flush_task_id)
-		_stream_flush_task_id = -1
-	if ctx.has_stream_pending():
-		if _stream_flush_task_id == -1:
-			if _has_stream_gpu_pending and not bool(ctx.has_stream_gpu_pending()):
-				_stream_flush_task_id = WorkerThreadPool.add_task(_background_stream_flush, false, "DS_StreamFlush")
-			else:
-				ctx.flush_stream_async()
-	# 2b. Harvest any completed scene-prewarm prep tasks BEFORE pumping GPU/CPU
-	#     prewarm queues so Frame 1 can immediately pump newly-queued textures
-	#     instead of waiting an extra _process() tick.
-	_harvest_scene_prewarm_prep()
-	# 3. Build textures for terminal prewarm requests (always ImageTexture,
-	#    pipeline-safe on worker threads per GODOT_QUIRKS Sec25). Ingestion
-	#    runs on WorkerThreadPool in one bounded slice per task (Q13/Q41:
-	#    usec is the real guard, items is a cap for small textures) so the
-	#    Render Thread drains D3D12 alloc/uploads within budget; evict-path
-	#    RID frees defer to the render thread internally (Sec27).
-	if ClassDB.class_exists("DSTextureCache"):
-		var cache = Engine.get_singleton("DSTextureCache")
-		if cache != null:
-			if not _cache_caps_probed:
-				_has_get_unbuilt = cache.has_method("get_unbuilt_prewarm_count")
-				_has_get_unbuilt_cpu = cache.has_method("get_unbuilt_cpu_prewarm_count")
-				_has_get_unbuilt_gpu = cache.has_method("get_unbuilt_gpu_prewarm_count")
-				_has_poll = cache.has_method("poll_completed")
-				_has_pump_gpu = cache.has_method("pump_gpu_prewarm")
-				_has_gpu_requests_in_flight = cache.has_method("has_gpu_requests_in_flight")
-				_has_set_background_pacing = cache.has_method("set_background_pacing")
-				_has_pump_cpu = cache.has_method("pump_cpu_prewarm")
-				_has_get_queued_cpu = cache.has_method("get_queued_cpu_prewarm_count")
-				_has_get_in_flight_cpu = cache.has_method("get_in_flight_cpu_prewarm_count")
-				_has_get_in_flight_cpu_bytes = cache.has_method("get_in_flight_cpu_prewarm_bytes")
-				if _has_set_background_pacing:
-					cache.set_background_pacing(_background_pacing)
-				_cache_caps_probed = true
-			# Adaptive backpressure: EMA over clamped delta + 2-frame streak
-			# gate (Rev1: immediate delta is noisy under the 120-148ms clamp).
-			var frame_ms: float = delta * 1000.0
-			if not _slice_ema_init:
-				_slice_ema_ms = frame_ms
-				_slice_ema_init = true
-			else:
-				_slice_ema_ms = 0.5 * frame_ms + 0.5 * _slice_ema_ms
-			# Calibrate while idle (no tracked tags, nothing queued): slow
-			# alpha so load hitches never leak into the baseline.
-			if _tracked_tags.is_empty() and not ctx.has_stream_pending():
-				if not _baseline_init:
-					_baseline_ema_ms = frame_ms
-					_baseline_init = true
-				else:
-					_baseline_ema_ms = 0.05 * frame_ms + 0.95 * _baseline_ema_ms
-			# Device-relative thresholds: fast devices reproduce the original
-			# absolute bands (45/20/10 ms); slow devices scale with their own
-			# menu-idle baseline instead of thrashing mild<->heavy.
-			var heavy_at: float = 45.0
-			var mild_at: float = 20.0
-			var warm_at: float = 10.0
-			var gpu_mild_budget_ms: float = GPU_FRAME_BUDGET_MILD_MS
-			var gpu_heavy_budget_ms: float = GPU_FRAME_BUDGET_HEAVY_MS
-			if _background_pacing:
-				var target_frame_ms: float = _get_target_frame_ms()
-				if _is_frame_capped():
-					# When max_fps or VSync is active, delta * 1000.0 includes
-					# frame-pacer sleep (~target_frame_ms + OS timer jitter).
-					# Trigger mild/heavy backoff only on actual overshoot above
-					# target_frame_ms so smooth 60/120/144 Hz frames stay "warm".
-					warm_at = maxf(target_frame_ms * 1.05, target_frame_ms + 1.0)
-					mild_at = maxf(target_frame_ms * 1.10, target_frame_ms + 1.5)
-					heavy_at = maxf(mild_at + 4.0, target_frame_ms * 1.35)
-				else:
-					if _baseline_init:
-						mild_at = minf(target_frame_ms * 0.65, maxf(6.0, _baseline_ema_ms + 4.0))
-					else:
-						mild_at = target_frame_ms * 0.65
-					heavy_at = maxf(mild_at + 4.0, target_frame_ms * 0.95)
-					warm_at = maxf(4.0, mild_at * 0.75)
-				gpu_mild_budget_ms = mild_at
-				gpu_heavy_budget_ms = heavy_at
-			elif _baseline_init:
-				heavy_at = maxf(45.0, _baseline_ema_ms * 2.5)
-				mild_at = maxf(20.0, _baseline_ema_ms * 1.5)
-				warm_at = maxf(10.0, _baseline_ema_ms * 1.1)
-			var slice_items: int = 2
-			var slice_usec: int = 4000
-			var slice_label: String = "mild"
-			# Loading screens have no frame to protect: scale the slice width with
-			# the CPU count. Background pacing keeps its fixed 2-3 item slices.
-			var loading_items: int = clampi(OS.get_processor_count(), 6, 24)
-			if _slice_ema_ms > heavy_at:
-				slice_items = 1
-				slice_usec = 4000
-				slice_label = "heavy"
-				_smooth_streak = 0
-			elif _slice_ema_ms > mild_at:
-				slice_items = 2
-				slice_usec = 4000
-				slice_label = "mild"
-				_smooth_streak = 0
-			else:
-				_smooth_streak += 1
-				if _smooth_streak >= 2:
-					if _slice_ema_ms < warm_at:
-						if _background_pacing:
-							slice_items = 3
-							slice_usec = 4000
-						else:
-							slice_items = loading_items
-							slice_usec = 8000
-					else:
-						if _background_pacing:
-							slice_items = 2
-							slice_usec = 4000
-						else:
-							slice_items = maxi(3, loading_items / 2)
-							slice_usec = 6000
-					slice_label = "warm"
-			_update_pressure_label(slice_label, _slice_ema_ms)
-			# Phase-2 GPU prewarm: in background mode, gate on GPU request
-			# completion and adaptive frame headroom; in loading-screen mode,
-			# pump multiple chunks per frame up to GPU_LOADING_PUMP_BUDGET_USEC.
-			var has_gpu_unbuilt := false
-			if _has_get_unbuilt_gpu:
-				has_gpu_unbuilt = int(cache.get_unbuilt_gpu_prewarm_count(0)) > 0
-			var gpu_slice_label := _effective_gpu_slice_label(slice_label, frame_ms, gpu_mild_budget_ms, gpu_heavy_budget_ms)
-			if _has_pump_gpu:
-				if _background_pacing:
-					var gpu_in_flight := _has_gpu_requests_in_flight and bool(cache.has_gpu_requests_in_flight(0))
-					if has_gpu_unbuilt:
-						if gpu_slice_label == "heavy":
-							_gpu_window_chunks = 1
-							_gpu_pump_cooldown_frames = maxi(_gpu_pump_cooldown_frames, 1)
-						elif gpu_slice_label == "mild":
-							_gpu_window_chunks = maxi(1, _gpu_window_chunks - 1)
-							if _is_frame_capped() and frame_ms > gpu_mild_budget_ms:
-								_gpu_pump_cooldown_frames = maxi(_gpu_pump_cooldown_frames, 1)
-						elif not gpu_in_flight and _smooth_streak >= 2 and frame_ms <= gpu_mild_budget_ms:
-							_gpu_window_chunks = mini(gpu_bg_max_window_chunks, _gpu_window_chunks + 1)
-					if _gpu_pump_cooldown_frames > 0:
-						_gpu_pump_cooldown_frames -= 1
-					elif not gpu_in_flight:
-						if gpu_slice_label == "warm":
-							var bg_pump_start_usec: int = Time.get_ticks_usec()
-							for _p in _gpu_window_chunks:
-								cache.pump_gpu_prewarm()
-								if Time.get_ticks_usec() - bg_pump_start_usec >= gpu_bg_budget_usec:
-									break
-						elif _should_pump_gpu_now(slice_label, frame_ms, gpu_mild_budget_ms, gpu_heavy_budget_ms):
-							cache.pump_gpu_prewarm()
-				else:
-					var pump_start_usec: int = Time.get_ticks_usec()
-					for _p in gpu_loading_max_chunks_per_frame:
-						cache.pump_gpu_prewarm()
-						if Time.get_ticks_usec() - pump_start_usec >= gpu_loading_budget_usec:
-							break
-			# Adaptive AIMD CPU/RAM prewarm pump: scales up on warm frames /
-			# high-core CPUs and backs off only when frame_ms or slice EMA
-			# overshoots target_frame_ms.
-			if _has_pump_cpu and _has_get_queued_cpu:
-				var queued_cpu: int = int(cache.get_queued_cpu_prewarm_count(0))
-				if queued_cpu > 0:
-					if _cpu_pump_task_id != -1 and WorkerThreadPool.is_task_completed(_cpu_pump_task_id):
-						WorkerThreadPool.wait_for_task_completion(_cpu_pump_task_id)
-						_cpu_pump_task_id = -1
-					if _background_pacing:
-						var cores: int = maxi(2, OS.get_processor_count())
-						if not _cpu_window_init:
-							_cpu_window_items = clampi(cores / 2, 2, 16)
-							_cpu_window_bytes = clampi(cores / 4, 1, 8) * 2 * 1024 * 1024
-							_cpu_window_init = true
-						# Probe headroom before AIMD changes the window. Additive
-						# increase only happens when this frame actually pumps.
-						var in_flight_items: int = int(cache.get_in_flight_cpu_prewarm_count(0)) if _has_get_in_flight_cpu else 0
-						var in_flight_bytes: int = int(cache.get_in_flight_cpu_prewarm_bytes(0)) if _has_get_in_flight_cpu_bytes else 0
-						var avail_items: int = _cpu_window_items - in_flight_items
-						var avail_bytes: int = _cpu_window_bytes - in_flight_bytes
-						var did_pump: bool = _cpu_pump_cooldown_frames == 0 and _cpu_pump_task_id == -1 and avail_items > 0 and avail_bytes > 0
-						_step_cpu_aimd(slice_label, frame_ms, mild_at, heavy_at, cores, did_pump)
-						if _cpu_pump_cooldown_frames > 0:
-							_cpu_pump_cooldown_frames -= 1
-						else:
-							# Recompute after backoff and cap one dispatch to 16 MiB.
-							avail_items = _cpu_window_items - in_flight_items
-							avail_bytes = _cpu_window_bytes - in_flight_bytes
-							if avail_items > 0 and avail_bytes > 0 and _cpu_pump_task_id == -1:
-								var pump_bytes: int = mini(avail_bytes, cpu_bg_max_bytes_per_call)
-								_cpu_pump_task_id = WorkerThreadPool.add_task(_background_cpu_pump.bind(avail_items, pump_bytes), false, "DS_CpuPrewarmPump")
-					else:
-						if _cpu_pump_task_id == -1:
-							_cpu_pump_task_id = WorkerThreadPool.add_task(_background_cpu_pump.bind(queued_cpu, 0), false, "DS_CpuPrewarmPump")
-			# Main-thread texture drain: Texture2DRD wrappers must be
-			# instantiated on the main or render thread (GODOT_QUIRKS Sec02 & Sec25).
-			# Fast (<2us per texture): drain completed GPU textures within budget.
-			# Never gated on _poll_task_id so the main thread is never starved.
-			if _has_poll:
-				cache.poll_completed(0, 32, 2000, true)
-			var reaped_cpu_task := false
-			if _poll_task_id != -1 and WorkerThreadPool.is_task_completed(_poll_task_id):
-				WorkerThreadPool.wait_for_task_completion(_poll_task_id)
-				_poll_task_id = -1
-				reaped_cpu_task = true
-			if _background_pacing and reaped_cpu_task:
-				_cpu_poll_cooldown_frames = 1
-			var has_cpu_unbuilt := false
-			if _has_get_unbuilt_cpu:
-				has_cpu_unbuilt = int(cache.get_unbuilt_cpu_prewarm_count(0)) > 0
-			elif _has_get_unbuilt:
-				has_cpu_unbuilt = int(cache.get_unbuilt_prewarm_count(0)) > 0
-			var recorded_slice := false
-			if _poll_task_id == -1 and has_cpu_unbuilt:
-				if _background_pacing and _cpu_poll_cooldown_frames > 0:
-					_cpu_poll_cooldown_frames -= 1
-				elif DisplayServer.get_name() == "headless" or RenderingServer.get_current_rendering_driver_name().to_lower() == "dummy" or RenderingServer.get_current_rendering_method().to_lower() == "dummy":
-					# RendererDummy::TextureStorage::texture_owner is not thread-safe on
-					# Godot < 4.8 (godot#124139). Keep CPU builds inline on the main thread
-					# (p_max_usec = 0 avoids parallel_first worker fan-out).
-					cache.poll_completed(0, slice_items, 0)
-					_record_slice_stat(slice_label)
-					recorded_slice = true
-				else:
-					_poll_task_id = WorkerThreadPool.add_task(_background_poll_slice.bind(slice_items, slice_usec), false, "DS_PollCompleted")
-					_record_slice_stat(slice_label)
-					recorded_slice = true
-			if not recorded_slice and has_gpu_unbuilt:
-				_record_slice_stat(gpu_slice_label)
-			if not _drain_reported and _poll_task_id == -1 and _has_get_unbuilt and int(cache.get_unbuilt_prewarm_count(0)) == 0:
-				if _slice_debug:
-					print(LOG_PREFIX + "DSRuntime prewarm drained: warm=%d mild=%d heavy=%d" % [_warm_slices, _mild_slices, _heavy_slices])
-				_drain_reported = true
-				# Counters intentionally NOT reset here; Settings resets them at
-				# benchmark start and reads them in its end-of-load summary.
-	# 4. Frame-time impact: sample every frame and bracket the streaming window
-	# with DSProfiler, so the before/during means cover exactly the frames the
-	# load occupies. Byte-throughput metrics cannot answer "did this hitch?".
-	_ensure_profiler_probed()
-	if _has_frame_window:
-		_profiler.record_frame(delta)
-		var streaming_active: bool = not _tracked_tags.is_empty() or not _scene_prewarms.is_empty() or ctx.has_stream_pending()
-		if streaming_active and not _frame_window_open:
-			_frame_window_open = true
-			_profiler.begin_load_window()
-		elif not streaming_active and _frame_window_open:
-			_frame_window_open = false
-			_profiler.end_load_window()
-	# 5. Emit per-tag progress / finished for tracked tags.
+	var streaming_active: bool = (
+		not _tracked_tags.is_empty()
+		or not _scene_prewarms.is_empty()
+	)
+	if ctx.tick_stream(delta, streaming_active):
+		_publish_pressure_label(ctx)
 	_poll_prewarm_progress(ctx)
-	# 6. Advance chained scene prewarms (Stage 1 textures -> Stage 2 threaded load).
 	_poll_scene_prewarms()
+
+
+## Probes the native stream context once, with a re-probe if a reload replaced it.
+func _ensure_stream_ctx() -> void:
+	if _stream_ctx_probed and _stream_ctx != null and is_instance_valid(_stream_ctx):
+		return
+	_stream_ctx_probed = true
+	_stream_ctx = null
+	_has_tick_stream = false
+	if not ClassDB.class_exists("DSContext"):
+		return
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx == null:
+		return
+	_stream_ctx = ctx
+	_has_tick_stream = ctx.has_method("tick_stream")
+
+
+## Publishes slice-label transitions from the native driver as Godot signals.
+## Called only when tick_stream() reports a transition, so idle frames allocate
+## no Dictionary or Variant objects here.
+func _publish_pressure_label(ctx: Object) -> void:
+	var label: String = String(ctx.get_stream_pressure_label())
+	if label.is_empty() or label == _slice_label:
+		return
+	_slice_label = label
+	streaming_pressure_changed.emit(label, float(ctx.get_stream_slice_ema_ms()))
 
 
 ## Polls tracked tags and emits `prewarm_progress` / `prewarm_finished`.
@@ -1307,21 +1004,21 @@ func _finish_scene_prewarm(scene_tag: int, scene_path: String, packed: PackedSce
 
 ## Harvests completed WorkerThreadPool prep tasks for active scene prewarms.
 func _harvest_scene_prewarm_prep() -> void:
-	if _scene_prewarms.is_empty():
+	if _scene_prewarms.is_empty() or not ClassDB.class_exists("DSContext"):
 		return
-	for scene_tag in _scene_prewarms.keys():
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if ctx == null or not ctx.has_method("take_completed_scene_preps"):
+		return
+	var deltas: Array = ctx.take_completed_scene_preps()
+	for delta in deltas:
+		var scene_tag: int = int(delta.get("scene_tag", 0))
 		if not _scene_prewarms.has(scene_tag):
 			continue
 		var entry: Dictionary = _scene_prewarms[scene_tag]
 		if int(entry["stage"]) != _ScenePrewarmStage.STAGE_TEXTURE_PREWARM:
 			continue
-		var prep_task_id: int = int(entry.get("prep_task_id", -1))
-		if prep_task_id == -1 or not WorkerThreadPool.is_task_completed(prep_task_id):
-			continue
-		WorkerThreadPool.wait_for_task_completion(prep_task_id)
 		entry["prep_task_id"] = -1
-		var prep_state: Dictionary = entry.get("prep_state", {})
-		var resolved_tag: int = int(prep_state.get("tex_tag", 0))
+		var resolved_tag: int = int(delta.get("tex_tag", 0))
 		entry["tex_tag"] = resolved_tag
 		if resolved_tag > 0:
 			track_prewarm(resolved_tag)
@@ -1392,83 +1089,12 @@ func _poll_scene_prewarms() -> void:
 				_finish_scene_prewarm(scene_tag, scene_path, null)
 
 
-## Background texture ingestion: exactly one bounded slice per task.
-## Runs on WorkerThreadPool; budgets arrive by value via bind() (no
-## cross-thread mutable read). Safe because `build_texture()` produces
-## `ImageTexture` only (Sec25) and `store()` evictions defer RID frees to
-## the render thread (Sec27). Requires C++ `poll_completed` to stop on
-## EITHER limit (items OR usec, Q41); usec is the real hitch guard.
-func _background_poll_slice(p_items: int, p_usec: int) -> void:
-	if not ClassDB.class_exists("DSTextureCache"):
-		return
-	var cache = Engine.get_singleton("DSTextureCache")
-	if cache == null:
-		return
-	# One adaptive slice per frame lets the Render Thread absorb D3D12
-	# texture allocations/uploads without stalling presentation:
-	cache.poll_completed(0, p_items, p_usec)
-
-
-## Background stream flush for memory-only batches. Deliberately touches no
-## RenderingServer / RenderingDevice API. The gate in _process() is a snapshot;
-## if a GPU destination is staged after it, the native flush re-derives the
-## executing thread and leaves that request queued for an eligible flusher.
-func _background_stream_flush() -> void:
-	if not ClassDB.class_exists("DSContext"):
-		return
-	var ctx = Engine.get_singleton("DSContext")
-	if ctx == null or not ctx.is_initialized():
-		return
-	if not ctx.has_method("flush_stream_async"):
-		return
-	ctx.flush_stream_async()
-
-
-## Background CPU prewarm pump. Only stages requests; all texture building
-## and GPU/render-thread work stays on the main-thread ingestion path.
-func _background_cpu_pump(p_items: int, p_bytes: int) -> void:
-	if not ClassDB.class_exists("DSTextureCache"):
-		return
-	var cache = Engine.get_singleton("DSTextureCache")
-	if cache == null or not cache.has_method("pump_cpu_prewarm"):
-		return
-	cache.pump_cpu_prewarm(p_items, p_bytes)
-
-
-## Collects finished batches without submitting anything new. Used when the
-## stream API is unavailable so processes that poll for completion on their
-## own still finish.
-func _poll_legacy_completions(ctx: Object) -> void:
-	if not ctx.has_method("is_batch_complete"):
-		return
-	if not ctx.has_method("has_pending_results"):
-		return
-	if not ctx.has_method("collect_completed_results"):
-		return
-	if ctx.is_batch_complete() and ctx.has_pending_results():
-		ctx.collect_completed_results()
-
-
 ## Shuts down [DSContext] before the autoload is deleted.
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_PREDELETE:
-		for scene_tag in _scene_prewarms.keys():
-			var entry: Dictionary = _scene_prewarms[scene_tag]
-			var prep_id: int = int(entry.get("prep_task_id", -1))
-			if prep_id != -1:
-				WorkerThreadPool.wait_for_task_completion(prep_id)
-				entry["prep_task_id"] = -1
-		if _poll_task_id != -1:
-			WorkerThreadPool.wait_for_task_completion(_poll_task_id)
-			_poll_task_id = -1
-		# Both offload tasks are memory-only: no render-thread wait inside
-		# them, so joining here cannot deadlock single-threaded rendering.
-		if _cpu_pump_task_id != -1:
-			WorkerThreadPool.wait_for_task_completion(_cpu_pump_task_id)
-			_cpu_pump_task_id = -1
-		if _stream_flush_task_id != -1:
-			WorkerThreadPool.wait_for_task_completion(_stream_flush_task_id)
-			_stream_flush_task_id = -1
+		# Stage 1 prep tasks are owned by DSPreloader and joined in its shutdown.
+		# Stream flush, CPU pump and CPU poll task IDs are owned by the native
+		# stream driver and joined by DSContext::shutdown_ds() below.
 		if ClassDB.class_exists("DSContext"):
 			var ctx = Engine.get_singleton("DSContext")
 			if ctx and ctx.is_initialized():

@@ -202,6 +202,53 @@
 			<return type="bool" />
 			<description>Returns [code]true[/code] if the async stream (prewarm) queue holds requests awaiting [method flush_stream_async].</description>
 		</method>
+		<method name="tick_stream">
+			<param index="0" name="delta" type="float" />
+			<param index="1" name="streaming_active" type="bool" />
+			<return type="bool" />
+			<description>Runs one iteration of the native per-frame stream coordinator: harvests completed batches, dispatches bounded stream flush and prewarm pump tasks, polls completions, and records the frame-time window. Returns [code]true[/code] only when the pressure label changed this frame. [param streaming_active] tells the profiler whether a load window should be open. Typically called once per frame by the DSRuntime autoload.</description>
+		</method>
+		<method name="get_stream_pressure_label">
+			<return type="String" />
+			<description>Returns the current native pressure label ([code]warm[/code], [code]mild[/code], or [code]heavy[/code]). Call only when [method tick_stream] reports a transition.</description>
+		</method>
+		<method name="get_stream_slice_ema_ms">
+			<return type="float" />
+			<description>Returns the native frame-time EMA in milliseconds for the current pressure label. Call only when [method tick_stream] reports a transition.</description>
+		</method>
+		<method name="get_stream_slice_stats">
+			<return type="Dictionary" />
+			<description>Returns the native coordinator's slice counters and state: [code]warm[/code], [code]mild[/code], [code]heavy[/code], [code]label[/code], [code]ema_ms[/code], and [code]baseline_ms[/code]. Empty before the first [method tick_stream] call.</description>
+		</method>
+		<method name="set_stream_pacing_config">
+			<param index="0" name="config" type="Dictionary" />
+			<description>Mirrors the ten validated DSRuntime pacing keys into the native coordinator. Bounds are clamped by the caller; unknown keys are ignored.</description>
+		</method>
+		<method name="get_stream_pacing_config">
+			<return type="Dictionary" />
+			<description>Returns the ten native pacing values as a fresh dictionary.</description>
+		</method>
+		<method name="reset_stream_slice_stats">
+			<description>Resets native slice counters and cooldown windows. Frame-time and idle-baseline EMAs survive, matching the autoload's reset contract.</description>
+		</method>
+		<method name="queue_scene_prep">
+			<param index="0" name="scene_tag" type="int" />
+			<param index="1" name="paths" type="PackedStringArray" />
+			<param index="2" name="chunk_size" type="int" />
+			<param index="3" name="prefer_gpu" type="bool" />
+			<param index="4" name="max_chunk_bytes" type="int" />
+			<param index="5" name="paced_cpu" type="bool" />
+			<return type="int" />
+			<description>Submits Stage 1 scene-prewarm dependency resolution and prewarm enqueue as a native worker task owned by DSPreloader. Returns the native task id, or -1 when no worker pool is available.</description>
+		</method>
+		<method name="take_completed_scene_preps">
+			<return type="Array" />
+			<description>Drains completed Stage 1 prep results as an array of dictionaries with [code]scene_tag[/code] and [code]tex_tag[/code] keys. Call after [method tick_stream] in the same frame.</description>
+		</method>
+		<method name="cancel_scene_prep">
+			<param index="0" name="scene_tag" type="int" />
+			<description>Marks an in-flight Stage 1 prep task cancelled. The task cancels the texture prewarm tag it produces instead of leaving it running.</description>
+		</method>
 		<method name="initialize_ds">
 			<return type="bool" />
 			<description>
