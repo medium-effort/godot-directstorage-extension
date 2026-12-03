@@ -122,6 +122,9 @@ public:
 		// expanded from this payload get a C++-only validation record so the
 		// Win32 backend can skip its own synchronous per-mip file probe.
 		bool gdeflate_prevalidated = false;
+		// Set when resolved from a DSPkg archive whose header carries
+		// DSPKG_FLAG_GDEFLATE_VALIDATED (pack-time stream header validation).
+		bool archive_gdeflate_validated = false;
 	};
 
 	// Header cache entry for one .dstex file. Plain struct — no Dictionary,
