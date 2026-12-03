@@ -1,11 +1,26 @@
 # Minimum Integration for Real Speedup (`DSPreloader` Quick-Start)
 
-Migrating your textures to `.dstex` / `textures.dspkg` and enabling the `dsgd` plugin is **not enough on its own** to beat Vanilla Godot load times. If your game still calls `ResourceLoader.load(scene_path)` or `ResourceLoader.load_threaded_request(scene_path)` directly, load times will actually be **slower** than Vanilla `.ctex`:
+Migrating your textures to `.dstex` / `textures.dspkg` and enabling the `dsgd` plugin is **not enough on its own** to beat Vanilla Godot load times. If your game still calls `ResourceLoader.load(scene_path)` or `ResourceLoader.load_threaded_request(scene_path)` directly, load times will actually be **slower** than Vanilla `.ctex` on almost all scenes:
 
-- **`ResourceLoader.load(scene_path)` (sync):** Godot loads each texture sub-resource one by one synchronously, forcing one DirectStorage `flush_batch()` + GPU fence wait per texture (`~1.5×–2.5×` slower than Vanilla).
+- **`ResourceLoader.load(scene_path)` (sync):** Godot loads each texture sub-resource one by one synchronously, forcing one DirectStorage `flush_batch()` + GPU GDeflate compute dispatch + fence drain per texture. On **Cold** loads below `256 MiB`, `DS GPU GDeflate Sync` is `~1.5×–2.6×` slower than Vanilla (only reaching `~1.0×` parity at `256–512 MiB`); on **Warm** loads across `1–512 MiB`, it is `~2.1×–7.0×` slower.
 - **`ResourceLoader.load_threaded_request(scene_path)` (threaded):** Runs on Godot worker threads, which cannot create `RenderingDevice` / `Texture2DRD` resources and therefore fall back to CPU decompression + `ImageTexture` (`~3.2×–4.15×` slower than Vanilla).
 
-To unlock DirectStorage's batched GPU DMA path, you need **one minimal change** in your scene-loading code: prewarm the scene's textures with `DSPreloader` first, then bind with `CACHE_MODE_REUSE`.
+To unlock DirectStorage's batched GPU DMA path, you need **one minimal change** at your scene/level-loading boundary: prewarm the scene's textures with `DSPreloader` first, then bind with `CACHE_MODE_REUSE`.
+
+---
+
+## When to Replace `load()` vs. Keep Vanilla `.ctex`
+
+Because the migration tool currently selects all eligible textures by default, avoid migrating every small UI/icon texture blindly:
+
+| Asset / Scene Profile | What to Do | Why (Measured vs. Vanilla `load()`) |
+| :--- | :--- | :--- |
+| **Cold scene / level loads (`>= 16 MiB`, or any cold scene)** | **Migrate to `.dstex` + use `DSPreloader`** | `DS GPU GDeflate Prewarm` is **`1.11×–1.53×`** faster at `1 MiB`, **`2.38×`** faster at `16 MiB`, and **`3.14×–3.55×`** faster at `32–512 MiB` Cold. |
+| **Warm re-loads of large scenes (`>= 32 MiB`)** | **Migrate to `.dstex` + use `DSPreloader`** | Breaks even at **`32 MiB`** (`1.01×`) and reaches **`1.32×–1.62×`** faster at `256–512 MiB` Warm. |
+| **Small / warm-cached assets (`< 32 MiB` Warm: UI, icons, small props)** | **Keep as Vanilla `.ctex` + `ResourceLoader.load()`** | `DSPreloader` adds async frame-tick overhead (`54–82 ms` vs. Vanilla `38–58 ms` Warm at `1–16 MiB`). |
+| **`.dstex` scenes still using `ResourceLoader.load()` (without `DSPreloader`)** | **Do not migrate unless `DSPreloader` is used** | On tiny `~1 MiB` scenes the sync penalty is minor (`+40 to +85 ms`, though still a mid-gameplay hitch); on `4–512 MiB` scenes it is an impactful **`+130 to +620 ms`** regression (`2.1×–7.0×` slower Warm, `1.5×–2.6×` slower Cold below `256 MiB`). |
+
+> **Tip:** You do **not** need to replace every `load()` across your codebase. Keep scattered UI, icon, and small one-off `load()` calls as plain Godot `.ctex` + `load()`, and only migrate + update your heavy scene/level-loading boundary (e.g., your scene manager or loading screen). *(On non-D3D12 / software-fallback targets, `DS CPU Zstd Prewarm` also beats Vanilla Cold across `1–512 MiB` by `1.59×–2.78×` and Warm across `1–128 MiB` by `1.04×–1.23×`.)*
 
 ---
 

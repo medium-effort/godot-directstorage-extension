@@ -1449,8 +1449,13 @@ def main():
         warnings = [i for i in issues if i.severity == "WARNING"]
         infos = [i for i in issues if i.severity == "INFO"]
 
+        gd_count = sum(1 for c in code_classes.values() if c.is_gdscript)
+        cpp_count = len(code_classes) - gd_count
         print(f"{Colors.BOLD}=== Godot Doc Classes Verification Report ==={Colors.RESET}")
-        print(f"Scanned {len(xml_classes)} XML docs against {len(code_classes)} code classes.")
+        print(
+            f"Scanned {len(xml_classes)} XML docs against {len(code_classes)} code classes "
+            f"({cpp_count} C++, {gd_count} GDScript)."
+        )
         print()
 
         if not issues:

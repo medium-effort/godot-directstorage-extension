@@ -99,7 +99,8 @@ def main():
         banner(False, "Test Suite Execution", build_td, __import__("datetime").timedelta(0), total_td)
         return 1
 
-    test_args = [_ps, "-ExecutionPolicy", "Bypass", "-File", str(test_script)]
+    test_args = [_ps, "-ExecutionPolicy", "Bypass", "-File", str(test_script),
+                 "-RunTimeoutSec", "240"]
     if args.verbose:
         test_args.append("-Verbose")
     if args.filter:

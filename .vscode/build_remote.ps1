@@ -2302,30 +2302,39 @@ finally {
 }
 } # End Remote Mode (REMOTE_BUILD=1)
 
-# 5b. GDScript Syntax Verification
+# 5b. GDScript Syntax Verification & Scene Load Verification
 if (-not $SkipVerify) {
-    Write-Status "[verify] Validating addon GDScript syntax..." -ForegroundColor Cyan
-    $checkScriptPy = Join-Path $PSScriptRoot "..\tools\check_scripts.py"
-    $checkScriptPs1 = Join-Path $PSScriptRoot "check_scripts.ps1"
-    if (Test-Path -LiteralPath $checkScriptPy) {
-        & python $checkScriptPy
-        if ($LASTEXITCODE -ne 0) {
-            Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
-        }
-    } elseif (Test-Path -LiteralPath $checkScriptPs1) {
-        & powershell -ExecutionPolicy Bypass -File $checkScriptPs1
-        if ($LASTEXITCODE -ne 0) {
-            Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
-        }
-    }
+    $debugDllName = if ($Arch -eq 'arm64') { 'dsgd_arm64.debug.dll' } else { 'dsgd_64.debug.dll' }
+    $debugDllPath = Join-Path $WorkspaceRoot ("project\addons\directstorage_accelerator\bin\" + $debugDllName)
+    $hasDebugDll = Test-Path -LiteralPath $debugDllPath
+    $builtDebug = $Target -in @("template_debug", "editor", "template_debug_and_release", "all")
 
-    # 5b-2. Authored Scene Load Verification
-    Write-Status "[verify] Validating authored project scenes..." -ForegroundColor Cyan
-    $checkScenesPy = Join-Path $PSScriptRoot "..\tools\check_scenes.py"
-    if (Test-Path -LiteralPath $checkScenesPy) {
-        & python $checkScenesPy
-        if ($LASTEXITCODE -ne 0) {
-            Show-BuildFailure -Step "Scene Verification" -Message "One or more authored scenes failed headless load validation. Aborting before sync." -Code 1
+    if (-not $hasDebugDll -and -not $builtDebug) {
+        Write-Status "[verify] Skipping GDScript and scene verification (no $debugDllName present for -Target $Target)." -ForegroundColor Yellow
+    } else {
+        Write-Status "[verify] Validating addon GDScript syntax..." -ForegroundColor Cyan
+        $checkScriptPy = Join-Path $PSScriptRoot "..\tools\check_scripts.py"
+        $checkScriptPs1 = Join-Path $PSScriptRoot "check_scripts.ps1"
+        if (Test-Path -LiteralPath $checkScriptPy) {
+            & python $checkScriptPy
+            if ($LASTEXITCODE -ne 0) {
+                Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
+            }
+        } elseif (Test-Path -LiteralPath $checkScriptPs1) {
+            & powershell -ExecutionPolicy Bypass -File $checkScriptPs1
+            if ($LASTEXITCODE -ne 0) {
+                Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
+            }
+        }
+
+        # 5b-2. Authored Scene Load Verification
+        Write-Status "[verify] Validating authored project scenes..." -ForegroundColor Cyan
+        $checkScenesPy = Join-Path $PSScriptRoot "..\tools\check_scenes.py"
+        if (Test-Path -LiteralPath $checkScenesPy) {
+            & python $checkScenesPy
+            if ($LASTEXITCODE -ne 0) {
+                Show-BuildFailure -Step "Scene Verification" -Message "One or more authored scenes failed headless load validation. Aborting before sync." -Code 1
+            }
         }
     }
 

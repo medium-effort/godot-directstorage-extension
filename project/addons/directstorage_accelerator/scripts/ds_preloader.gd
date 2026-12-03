@@ -42,8 +42,9 @@ const LOG_PREFIX: String = "[dsgd Extension] "
 
 ## Texture extensions accepted by the native preloader
 ## (mirrors [code]DSPreloader::is_engine_source_path[/code]).
-# .exr is included for layered LightmapGI atlases; _is_excluded_import() still
-# filters out 2D .exr/HDRIs that are not using the DirectStorage layered importer.
+## [code].exr[/code] is included for layered LightmapGI atlases;
+## [code]_is_excluded_import()[/code] still filters out 2D [code].exr[/code]/HDRIs
+## that are not using the DirectStorage layered importer.
 const PREWARMABLE_EXTENSIONS: PackedStringArray = ["png", "jpg", "jpeg", "webp", "exr"]
 
 ## Extensions excluded as format-incompatible: EXR/HDR images need float
@@ -62,11 +63,13 @@ const FALLBACK_FRAME_BUDGET_USEC: int = 8000
 ## during active gameplay; keeps per-frame D3D12 allocation bursts bounded.
 const BACKGROUND_GPU_CHUNK_BYTES: int = 2 * 1024 * 1024
 
-## Name of the autoload that drives the async stream queue, and the legacy
-## autoload older addon versions installed. One of them must exist in the tree
-## or nothing ever calls [code]flush_stream_async()[/code] /
-## [code]poll_completed()[/code].
+## Name of the autoload that drives the async stream queue. Either this or
+## [constant STREAM_PUMP_LEGACY_AUTOLOAD] must exist in the tree or nothing
+## ever calls [code]flush_stream_async()[/code] / [code]poll_completed()[/code].
 const STREAM_PUMP_AUTOLOAD: String = "DSRuntime"
+
+## Legacy autoload name installed by older addon versions for driving the async
+## stream queue when [constant STREAM_PUMP_AUTOLOAD] is not present.
 const STREAM_PUMP_LEGACY_AUTOLOAD: String = "DSBatchManager"
 
 ## One-shot guard for the "requests enqueued but no driver" diagnostic, so a
@@ -205,6 +208,12 @@ static func _resolve_dspkg_path() -> String:
 	return ""
 
 
+## Collects sorted, deduplicated prewarmable texture paths referenced by
+## [param scene_path] and any directories in [param extra_scan_dirs].
+## Uses the open [code]textures.dspkg[/code] fast path when available and
+## [param extra_scan_dirs] is non-empty; otherwise walks
+## [code]ResourceLoader.get_dependencies()[/code], packaged archive entries, and
+## directory sweeps.
 static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedStringArray = PackedStringArray()) -> PackedStringArray:
 	var found: Dictionary = {}
 	var root_scene: String = _resolve_dependency_path(scene_path)
