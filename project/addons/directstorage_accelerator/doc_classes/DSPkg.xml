@@ -38,6 +38,10 @@
 			<return type="int" />
 			<description>Returns the 64-bit archive id embedded in the opened archive's header, or [code]0[/code] if no archive is open or the archive was written with pairing disabled.</description>
 		</method>
+		<method name="get_archive_info" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns top-level header and feature metadata for the currently opened archive, or an empty dictionary if no archive is open. Includes [code]archive_path[/code] ([String]), [code]format_version[/code] ([int]), [code]flags[/code] ([int]), [code]capabilities[/code] ([int]), [code]entry_count[/code] ([int]), [code]data_offset[/code] ([int]), [code]archive_fingerprint[/code] ([int]), [code]min_reader_version[/code] ([int]), [code]key_id[/code] ([int]), [code]has_gpu_metadata[/code] ([bool]), [code]is_encrypted[/code] ([bool]), and [code]has_extension_table[/code] ([bool]).</description>
+		</method>
 		<method name="get_entries" qualifiers="const">
 			<return type="Array" />
 			<description>Returns an array of resource paths for all entries in the opened archive, or an empty array when no archive is open.</description>

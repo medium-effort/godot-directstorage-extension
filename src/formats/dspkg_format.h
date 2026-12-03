@@ -354,6 +354,7 @@ public:
 	uint64_t get_archive_fingerprint() const;
 	bool has_texture(const String &p_resource_path) const;
 	Dictionary read_texture(const String &p_resource_path) const;
+	Dictionary get_archive_info() const;
 	Dictionary get_entry_info(const String &p_resource_path) const;
 	bool get_mip_entries_for_path(const String &p_path, Vector<DSPkgMipEntry> &r_entries) const;
 	bool get_mip_entries_for_offset(uint64_t p_offset, Vector<DSPkgMipEntry> &r_entries) const;

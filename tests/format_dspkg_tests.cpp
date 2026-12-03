@@ -3261,3 +3261,51 @@ GDEX_TEST_T(dspkg, zstd_repack_none_fallback_decompresses_gdeflate_source, TAG_I
 	GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
 #endif
 }
+
+GDEX_TEST(dspkg, get_archive_info_reports_header_and_capabilities) {
+	godot::Ref<godot::DSPkg> unopened;
+	unopened.instantiate();
+	GDEX_EXPECT_TRUE(unopened->get_archive_info().is_empty());
+
+	char dstex_path[128] = "user://gdextest_arch_info.dstex";
+	char pkg_path[128] = "user://gdextest_arch_info.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	const char *entry_path = "res://arch_info_tex.png";
+	godot::PackedByteArray raw;
+	raw.resize(64 * 64 * 4);
+	memset(raw.ptrw(), 0x5A, static_cast<size_t>(raw.size()));
+
+	godot::Ref<godot::DSTex> tex_writer;
+	tex_writer.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+						   godot::String(dstex_path), raw, 64, 64, godot::Image::FORMAT_RGBA8, 1, 0)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary src_hdr = tex_writer->read_header(godot::String(dstex_path));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0xCAFEBABEULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String(entry_path), godot::String(dstex_path), src_hdr)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0xCAFEBABEULL)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary arch_info = reader->get_archive_info();
+	GDEX_ASSERT_FALSE(arch_info.is_empty());
+	GDEX_EXPECT_EQ(static_cast<int>(arch_info["format_version"]), static_cast<int>(godot::DSPKG_VERSION_V5));
+	GDEX_EXPECT_EQ(static_cast<int>(arch_info["entry_count"]), 1);
+	GDEX_EXPECT_EQ(static_cast<uint64_t>(static_cast<int64_t>(arch_info["archive_fingerprint"])), 0xCAFEBABEULL);
+	GDEX_EXPECT_TRUE(static_cast<bool>(arch_info["has_gpu_metadata"]));
+	GDEX_EXPECT_FALSE(static_cast<bool>(arch_info["is_encrypted"]));
+	GDEX_EXPECT_TRUE(static_cast<int64_t>(arch_info["capabilities"]) >= 0);
+}

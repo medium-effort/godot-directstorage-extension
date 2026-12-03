@@ -648,6 +648,7 @@ void DSPkg::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_archive_fingerprint"), &DSPkg::get_archive_fingerprint);
 	ClassDB::bind_method(D_METHOD("has_texture", "resource_path"), &DSPkg::has_texture);
 	ClassDB::bind_method(D_METHOD("read_texture", "resource_path"), &DSPkg::read_texture);
+	ClassDB::bind_method(D_METHOD("get_archive_info"), &DSPkg::get_archive_info);
 	ClassDB::bind_method(D_METHOD("get_entry_info", "resource_path"), &DSPkg::get_entry_info);
 	ClassDB::bind_method(D_METHOD("get_entry_count"), &DSPkg::get_entry_count);
 	ClassDB::bind_method(D_METHOD("get_entries"), &DSPkg::get_entries);
@@ -3514,6 +3515,28 @@ Dictionary DSPkg::read_texture(const String &p_resource_path) const {
 		result["mip_data"] = mip_data;
 	}
 
+	return result;
+}
+
+Dictionary DSPkg::get_archive_info() const {
+	Dictionary result;
+	if (!is_opened) {
+		return result;
+	}
+	result["archive_path"] = opened_path;
+	result["format_version"] = static_cast<int>(loaded_header.version);
+	result["flags"] = static_cast<int>(loaded_header.flags);
+	result["capabilities"] = loaded_header.version == DSPKG_VERSION_V5 ?
+			static_cast<int64_t>(loaded_capabilities) : 0;
+	result["entry_count"] = static_cast<int>(loaded_header.entry_count);
+	result["data_offset"] = static_cast<int64_t>(loaded_header.data_offset);
+	result["archive_fingerprint"] = static_cast<int64_t>(loaded_header.archive_fingerprint);
+	result["min_reader_version"] = static_cast<int>(loaded_header.min_reader_version);
+	result["key_id"] = static_cast<int64_t>(loaded_header.key_id);
+	result["has_gpu_metadata"] = (loaded_header.flags & DSPKG_FLAG_GPU_MIP_METADATA) != 0;
+	result["is_encrypted"] = (loaded_header.flags & DSPKG_FLAG_ENCRYPTED_TOC) != 0;
+	result["has_extension_table"] = (loaded_header.version == DSPKG_VERSION_V5) &&
+			((loaded_header.flags & DSPKG_FLAG_EXTENSION_TABLE) != 0);
 	return result;
 }
 
