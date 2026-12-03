@@ -190,7 +190,11 @@ GDEX_TEST(gdeflate, worker_count_follows_live_budget) {
     GDEX_EXPECT_EQ(decompressor->get_worker_count(), 1);
 
     (void)godot::ds_set_max_cpu_threads(32);
-    GDEX_EXPECT_EQ(decompressor->get_worker_count(), std::min(4, godot::ds_get_max_cpu_threads()));
+    // std::min returns a reference to its operands. Bind the result to a named
+    // int so the expectation macro cannot hold a dangling reference to a
+    // destroyed temporary on Clang.
+    const int expected_workers = std::min(4, godot::ds_get_max_cpu_threads());
+    GDEX_EXPECT_EQ(decompressor->get_worker_count(), expected_workers);
 }
 
 GDEX_TEST(gdeflate, empty_input_yields_empty) {
