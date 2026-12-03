@@ -5,7 +5,38 @@ name: Run Tests
 
 on:
   workflow_call:
+    inputs:
+      runner_os:
+        description: 'all keeps the standard matrix; a label runs only that leg'
+        required: false
+        default: 'all'
+        type: string
+      runner_os_list:
+        description: 'Optional comma-separated labels; overrides runner_os'
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
+    inputs:
+      runner_os:
+        description: 'Runner OS for this run'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - 'all'
+          - 'ubuntu-22.04'
+          - 'ubuntu-latest'
+          - 'windows-latest'
+          - 'macos-latest'
+          - 'macos-15-intel'
+          - 'macos-26-intel'
+          - 'windows-11-arm'
+      runner_os_list:
+        description: 'Optional comma-separated labels, e.g. ubuntu-latest, macos-15-intel. Overrides the dropdown.'
+        required: false
+        default: ''
+        type: string
   push:
     branches: [main, master]
     paths-ignore:
@@ -31,8 +62,49 @@ permissions:
   pull-requests: write
 
 jobs:
+  resolve-runners:
+    name: Resolve runner matrix
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.resolve.outputs.runners }}
+    steps:
+      - name: Resolve labels into a JSON matrix
+        id: resolve
+        shell: bash
+        env:
+          SELECTED_OS: ${{ inputs.runner_os }}
+          SELECTED_LIST: ${{ inputs.runner_os_list }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          standard = ["ubuntu-22.04", "windows-latest", "macos-latest", "windows-11-arm"]
+          dispatch_only = ["ubuntu-latest", "macos-15-intel", "macos-26-intel"]
+          allowed = set(standard + dispatch_only)
+
+          # Precedence: valid list labels, then the dropdown choice, then the
+          # standard matrix when the dropdown is all (or on push/PR/call).
+          labels = []
+          for part in os.environ.get("SELECTED_LIST", "").split(","):
+              label = part.strip()
+              if label in allowed and label not in labels:
+                  labels.append(label)
+
+          if not labels:
+              selected = os.environ.get("SELECTED_OS", "").strip()
+              if os.environ.get("EVENT_NAME") == "workflow_dispatch" and selected in allowed:
+                  labels = [selected]
+              else:
+                  labels = standard
+
+          print("runners=" + json.dumps(labels))
+          PY
+
   run-gdextest:
     name: Run Tests (${{ matrix.os }})
+    needs: resolve-runners
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     env:
@@ -49,7 +121,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest, windows-11-arm]
+        # Resolved by the resolve-runners job. Push, PR and workflow_call runs
+        # always get the standard four legs; dispatch-only labels appear only
+        # when explicitly requested.
+        os: ${{ fromJSON(needs.resolve-runners.outputs.runners) }}
     
     steps:
       - name: Checkout repository
