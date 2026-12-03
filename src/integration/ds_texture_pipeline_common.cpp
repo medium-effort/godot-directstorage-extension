@@ -7,6 +7,7 @@
 
 #include "ds_texture_pipeline_common.h"
 
+#include "../core/ds_gdeflate_stream.h"
 #include "../core/ds_request.h"
 #include "../core/ds_settings.h"
 #include "../formats/dspkg_format.h"
@@ -276,9 +277,26 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		return false;
 	}
 
+	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+	const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
+	Vector<DSTexMipEntryV2> mip_entries_passthrough;
+	if (p_input.mip_offsets && p_input.mip_sizes && p_input.mip_uncompressed_sizes && p_input.mip_row_pitches &&
+			p_input.mip_offsets->size() >= subresources && p_input.mip_sizes->size() >= subresources &&
+			p_input.mip_uncompressed_sizes->size() >= subresources && p_input.mip_row_pitches->size() >= subresources) {
+		mip_entries_passthrough.resize(subresources);
+		for (int64_t i = 0; i < subresources; ++i) {
+			DSTexMipEntryV2 entry = {};
+			entry.offset = static_cast<uint64_t>((*p_input.mip_offsets)[i]);
+			entry.compressed_size = static_cast<uint32_t>((*p_input.mip_sizes)[i]);
+			entry.uncompressed_size = static_cast<uint32_t>((*p_input.mip_uncompressed_sizes)[i]);
+			entry.row_pitch = static_cast<uint32_t>((*p_input.mip_row_pitches)[i]);
+			mip_entries_passthrough.write[i] = entry;
+		}
+	}
+
 	const bool is_gdeflate = p_input.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE);
 	auto make_upload = [&](uint64_t p_upload_offset, uint32_t p_size, uint32_t p_uncompressed,
-			uint32_t p_first_subresource, uint32_t p_subresource_count) -> Ref<DSRequest> {
+			uint32_t p_first_subresource, uint32_t p_subresource_count, bool p_attach_mip_table) -> Ref<DSRequest> {
 		Ref<DSRequest> req;
 		req.instantiate();
 		req->set_file_path(*p_input.file_path);
@@ -303,13 +321,18 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 				req->set_gdeflate_streams_prevalidated(*p_input.file_path, p_upload_offset, p_first_subresource, p_subresource_count);
 			}
 		}
+		if (p_attach_mip_table && !mip_entries_passthrough.is_empty()) {
+			req->set_texture_mip_entries_passthrough(
+					*p_input.file_path,
+					p_upload_offset,
+					static_cast<DSCompressionFormat>(p_input.compression_format),
+					mip_entries_passthrough);
+		}
 		r_uploads.push_back(req);
 		return req;
 	};
 
 	if (p_input.chunked) {
-		const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
-		const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
 		if (!p_input.mip_offsets || !p_input.mip_sizes || !p_input.mip_uncompressed_sizes ||
 				p_input.mip_offsets->size() < subresources || p_input.mip_sizes->size() < subresources ||
 				p_input.mip_uncompressed_sizes->size() < subresources) {
@@ -336,7 +359,7 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 				make_upload(static_cast<uint64_t>(mip_offset),
 						static_cast<uint32_t>(mip_size),
 						static_cast<uint32_t>(mip_uncomp),
-						unit.subresource, 1);
+						unit.subresource, 1, true);
 				continue;
 			}
 			const int64_t chunk_offset = (*p_input.chunk_offsets)[unit.chunk_index];
@@ -347,14 +370,12 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 			Ref<DSRequest> req = make_upload(static_cast<uint64_t>(chunk_offset),
 					static_cast<uint32_t>((*p_input.chunk_compressed_sizes)[unit.chunk_index]),
 					static_cast<uint32_t>((*p_input.chunk_uncompressed_sizes)[unit.chunk_index]),
-					unit.subresource, 1);
+					unit.subresource, 1, false);
 			req->set_texture_region(unit.region_top, unit.region_bottom);
 		}
 		return !r_uploads.is_empty();
 	}
 
-	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
-	const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
 	const uint64_t start_offset = (p_input.mip_offsets && p_input.mip_offsets->size() > 0)
 			? static_cast<uint64_t>((*p_input.mip_offsets)[0])
 			: p_input.data_offset;
@@ -381,8 +402,87 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		return false;
 	}
 	make_upload(start_offset, static_cast<uint32_t>(total_span),
-			static_cast<uint32_t>(total_uncomp), 0, static_cast<uint32_t>(subresources));
+			static_cast<uint32_t>(total_uncomp), 0, static_cast<uint32_t>(subresources), true);
 	return !r_uploads.is_empty();
+}
+
+bool prevalidate_gdeflate_upload_streams(const GpuUploadPlanInput &p_input, String &r_error) {
+	r_error = String();
+	if (p_input.compression_format != static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)) {
+		return true;
+	}
+	if (!p_input.file_path || p_input.file_path->is_empty() || p_input.mip_count == 0) {
+		r_error = "Invalid GDeflate prevalidation input.";
+		return false;
+	}
+	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+	const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
+	if (!p_input.mip_offsets || !p_input.mip_uncompressed_sizes ||
+			p_input.mip_offsets->size() < subresources || p_input.mip_uncompressed_sizes->size() < subresources) {
+		r_error = "GDeflate prevalidation mip table is truncated.";
+		return false;
+	}
+
+	Ref<FileAccess> file = FileAccess::open(*p_input.file_path, FileAccess::READ);
+	if (file.is_null() || !file->is_open()) {
+		r_error = "Failed to open '" + *p_input.file_path + "' for GDeflate stream validation.";
+		return false;
+	}
+
+	static constexpr int64_t kHeaderBytes = 8;
+	auto check_stream = [&](uint64_t p_offset, uint64_t p_declared_size) -> bool {
+		file->seek(static_cast<int64_t>(p_offset));
+		if (file->get_position() != static_cast<int64_t>(p_offset)) {
+			r_error = "Cannot seek to GDeflate stream offset " + String::num_uint64(p_offset) + " in '" + *p_input.file_path + "'.";
+			return false;
+		}
+		const PackedByteArray raw_header = file->get_buffer(kHeaderBytes);
+		return dsgd_gdeflate::validate_stream_header(
+				reinterpret_cast<const uint8_t *>(raw_header.ptr()),
+				static_cast<size_t>(raw_header.size()),
+				p_offset,
+				p_declared_size,
+				"DSResourceFormatLoader: ",
+				*p_input.file_path,
+				r_error);
+	};
+
+	if (p_input.chunked) {
+		std::vector<GpuUploadUnit> units;
+		if (!enumerate_gpu_upload_units(p_input, units) || units.empty()) {
+			r_error = "Malformed chunk table during GDeflate prevalidation.";
+			return false;
+		}
+		for (const GpuUploadUnit &unit : units) {
+			if (unit.chunk_index < 0) {
+				const int64_t sub_idx = static_cast<int64_t>(unit.subresource);
+				const int64_t mip_offset = (*p_input.mip_offsets)[sub_idx];
+				const int32_t mip_uncomp = (*p_input.mip_uncompressed_sizes)[sub_idx];
+				if (mip_offset < 0 || mip_uncomp <= 0 ||
+						!check_stream(static_cast<uint64_t>(mip_offset), static_cast<uint64_t>(mip_uncomp))) {
+					return false;
+				}
+			} else {
+				const int64_t chunk_offset = (*p_input.chunk_offsets)[unit.chunk_index];
+				const int32_t chunk_uncomp = (*p_input.chunk_uncompressed_sizes)[unit.chunk_index];
+				if (chunk_offset < 0 || chunk_uncomp <= 0 ||
+						!check_stream(static_cast<uint64_t>(chunk_offset), static_cast<uint64_t>(chunk_uncomp))) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	for (int64_t i = 0; i < subresources; ++i) {
+		const int64_t mip_offset = (*p_input.mip_offsets)[i];
+		const int32_t mip_uncomp = (*p_input.mip_uncompressed_sizes)[i];
+		if (mip_offset < 0 || mip_uncomp <= 0 ||
+				!check_stream(static_cast<uint64_t>(mip_offset), static_cast<uint64_t>(mip_uncomp))) {
+			return false;
+		}
+	}
+	return true;
 }
 
 DSRequest::CompressionFormat ds_compression_to_request_format(DSCompressionFormat p_format) {

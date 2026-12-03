@@ -128,6 +128,11 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 		uint64_t p_native_format,
 		Vector<Ref<DSRequest>> &r_uploads);
 
+// Validates every GDeflate stream header referenced by p_input using a single
+// open FileAccess handle. Returns true for non-GDeflate codecs or when every
+// stream header matches its declared uncompressed size.
+bool prevalidate_gdeflate_upload_streams(const GpuUploadPlanInput &p_input, String &r_error);
+
 // True when Godot is running on the headless Dummy renderer (godot#124139).
 bool is_dummy_renderer();
 

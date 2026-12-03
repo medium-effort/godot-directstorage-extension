@@ -135,7 +135,8 @@ private:
 			uint32_t p_logical_width = 0,
 			uint32_t p_logical_height = 0,
 			uint32_t p_array_layers = 1,
-			bool p_is_layered = false) const;
+			bool p_is_layered = false,
+			bool p_gdeflate_prevalidated = false) const;
 
 	// Layered (2D_ARRAY) variant. Kept separate so the mature 2D path above
 	// stays byte-for-byte unchanged for standard textures.
@@ -164,7 +165,8 @@ private:
 			int32_t p_cache_mode,
 			bool p_use_sub_threads,
 			int p_compression_format,
-			bool p_as_image_texture) const;
+			bool p_as_image_texture,
+			bool p_gdeflate_prevalidated = false) const;
 
 protected:
 	static void _bind_methods();

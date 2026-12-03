@@ -8,6 +8,7 @@
 #ifndef DS_REQUEST_H
 #define DS_REQUEST_H
 
+#include "formats/dstex_format.h"
 #include <godot_cpp/classes/ref_counted.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -75,6 +76,13 @@ private:
 	uint64_t gdeflate_streams_validated_offset = 0;
 	uint32_t gdeflate_streams_validated_first_subresource = 0;
 	uint32_t gdeflate_streams_validated_subresource_count = 0;
+	// C++-only pre-parsed mip table passthrough for GPU texture destinations.
+	// Keyed on (path, offset) so any late mutation falls back to disk parsing.
+	bool has_mip_entries_passthrough = false;
+	String mip_entries_passthrough_path;
+	uint64_t mip_entries_passthrough_offset = 0;
+	DSCompressionFormat mip_entries_passthrough_format = DSCompressionFormat::GDEFLATE;
+	Vector<DSTexMipEntryV2> mip_entries_passthrough;
 	PackedByteArray destination_buffer;
 	DSDestinationType destination_type = DESTINATION_MEMORY;
 	RID destination_resource;
@@ -194,6 +202,8 @@ public:
 	bool is_gdeflate_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_declared_size) const;
 	void set_gdeflate_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count);
 	bool is_gdeflate_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count) const;
+	void set_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, DSCompressionFormat p_format, const Vector<DSTexMipEntryV2> &p_entries);
+	bool try_get_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, Vector<DSTexMipEntryV2> &r_entries, DSCompressionFormat *r_format) const;
 
 	uint64_t get_cancel_timestamp_usec() const { return cancel_timestamp_usec.load(std::memory_order_acquire); }
 	void set_cancel_timestamp_usec(uint64_t p_usec) { cancel_timestamp_usec.store(p_usec, std::memory_order_release); }

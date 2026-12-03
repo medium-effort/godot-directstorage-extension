@@ -150,6 +150,34 @@ bool DSRequest::is_gdeflate_streams_prevalidated(const String &p_path, uint64_t 
 			gdeflate_streams_validated_subresource_count == p_subresource_count;
 }
 
+void DSRequest::set_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, DSCompressionFormat p_format, const Vector<DSTexMipEntryV2> &p_entries) {
+	std::lock_guard<std::mutex> lock(payload_mutex);
+	if (!is_mutable()) {
+		UtilityFunctions::push_error("DSRequest: Cannot attach mip entries while request is in-flight or completed.");
+		return;
+	}
+	notify_mutation_window();
+	has_mip_entries_passthrough = !p_entries.is_empty();
+	mip_entries_passthrough_path = p_path;
+	mip_entries_passthrough_offset = p_offset;
+	mip_entries_passthrough_format = p_format;
+	mip_entries_passthrough = p_entries;
+}
+
+bool DSRequest::try_get_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, Vector<DSTexMipEntryV2> &r_entries, DSCompressionFormat *r_format) const {
+	if (!has_mip_entries_passthrough ||
+			mip_entries_passthrough.is_empty() ||
+			mip_entries_passthrough_path != p_path ||
+			mip_entries_passthrough_offset != p_offset) {
+		return false;
+	}
+	r_entries = mip_entries_passthrough;
+	if (r_format != nullptr) {
+		*r_format = mip_entries_passthrough_format;
+	}
+	return true;
+}
+
 void DSRequest::set_destination_buffer(const PackedByteArray &p_buffer) {
 	std::lock_guard<std::mutex> lock(payload_mutex);
 	if (!is_mutable()) {

@@ -2044,7 +2044,8 @@ bool Win32Backend::stage_single_mip_request(Ref<DSRequest> p_parent, Ref<DSReque
 		return false;
 	}
 	Vector<DSTexMipEntryV2> texture_mip_entries;
-	if (!get_texture_mip_entries(p_parent->get_file_path(), p_parent->get_offset(), texture_mip_entries)) {
+	if (!p_parent->try_get_texture_mip_entries_passthrough(p_parent->get_file_path(), p_parent->get_offset(), texture_mip_entries, nullptr) &&
+			!get_texture_mip_entries(p_parent->get_file_path(), p_parent->get_offset(), texture_mip_entries)) {
 		return false;
 	}
 	uint32_t first_subresource = p_parent->get_first_subresource();
@@ -4450,7 +4451,10 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 			? static_cast<int64_t>(texture_first_subresource)
 			: -1;
 	bool has_texture_mip_entries = gpu_texture_destination && !is_row_region_request &&
-			get_texture_mip_entries(p_request->get_file_path(), p_request->get_offset(), texture_mip_entries, &container_format, single_mip_index);
+			(p_request->try_get_texture_mip_entries_passthrough(
+					p_request->get_file_path(), p_request->get_offset(), texture_mip_entries, &container_format) ||
+					get_texture_mip_entries(
+							p_request->get_file_path(), p_request->get_offset(), texture_mip_entries, &container_format, single_mip_index));
 	uint64_t texture_footprint = 0;
 	if (has_texture_mip_entries) {
 		if (texture_first_subresource >= static_cast<uint32_t>(texture_mip_entries.size()) ||

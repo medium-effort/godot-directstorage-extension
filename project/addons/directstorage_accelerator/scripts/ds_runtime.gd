@@ -1013,6 +1013,10 @@ func _process(delta: float) -> void:
 				_stream_flush_task_id = WorkerThreadPool.add_task(_background_stream_flush, false, "DS_StreamFlush")
 			else:
 				ctx.flush_stream_async()
+	# 2b. Harvest any completed scene-prewarm prep tasks BEFORE pumping GPU/CPU
+	#     prewarm queues so Frame 1 can immediately pump newly-queued textures
+	#     instead of waiting an extra _process() tick.
+	_harvest_scene_prewarm_prep()
 	# 3. Build textures for terminal prewarm requests (always ImageTexture,
 	#    pipeline-safe on worker threads per GODOT_QUIRKS Sec25). Ingestion
 	#    runs on WorkerThreadPool in one bounded slice per task (Q13/Q41:
@@ -1301,6 +1305,30 @@ func _finish_scene_prewarm(scene_tag: int, scene_path: String, packed: PackedSce
 	scene_prewarm_finished.emit(scene_tag, scene_path, packed)
 
 
+## Harvests completed WorkerThreadPool prep tasks for active scene prewarms.
+func _harvest_scene_prewarm_prep() -> void:
+	if _scene_prewarms.is_empty():
+		return
+	for scene_tag in _scene_prewarms.keys():
+		if not _scene_prewarms.has(scene_tag):
+			continue
+		var entry: Dictionary = _scene_prewarms[scene_tag]
+		if int(entry["stage"]) != _ScenePrewarmStage.STAGE_TEXTURE_PREWARM:
+			continue
+		var prep_task_id: int = int(entry.get("prep_task_id", -1))
+		if prep_task_id == -1 or not WorkerThreadPool.is_task_completed(prep_task_id):
+			continue
+		WorkerThreadPool.wait_for_task_completion(prep_task_id)
+		entry["prep_task_id"] = -1
+		var prep_state: Dictionary = entry.get("prep_state", {})
+		var resolved_tag: int = int(prep_state.get("tex_tag", 0))
+		entry["tex_tag"] = resolved_tag
+		if resolved_tag > 0:
+			track_prewarm(resolved_tag)
+			if bool(entry["cancelled"]):
+				PRELOADER_SCRIPT.cancel_prewarm(resolved_tag)
+
+
 ## Advances active scene prewarms: Stage 1 (DirectStorage texture prewarm)
 ## waits for `is_prewarm_complete(tex_tag)` before starting Stage 2
 ## (`ResourceLoader.load_threaded_request` with `use_sub_threads = false` per Q40
@@ -1308,6 +1336,7 @@ func _finish_scene_prewarm(scene_tag: int, scene_path: String, packed: PackedSce
 func _poll_scene_prewarms() -> void:
 	if _scene_prewarms.is_empty():
 		return
+	_harvest_scene_prewarm_prep()
 	for scene_tag in _scene_prewarms.keys():
 		if not _scene_prewarms.has(scene_tag):
 			continue
@@ -1315,19 +1344,8 @@ func _poll_scene_prewarms() -> void:
 		var scene_path: String = String(entry["scene_path"])
 		var stage: int = int(entry["stage"])
 		if stage == _ScenePrewarmStage.STAGE_TEXTURE_PREWARM:
-			var prep_task_id: int = int(entry.get("prep_task_id", -1))
-			if prep_task_id != -1:
-				if not WorkerThreadPool.is_task_completed(prep_task_id):
-					continue
-				WorkerThreadPool.wait_for_task_completion(prep_task_id)
-				entry["prep_task_id"] = -1
-				var prep_state: Dictionary = entry.get("prep_state", {})
-				var resolved_tag: int = int(prep_state.get("tex_tag", 0))
-				entry["tex_tag"] = resolved_tag
-				if resolved_tag > 0:
-					track_prewarm(resolved_tag)
-					if bool(entry["cancelled"]):
-						PRELOADER_SCRIPT.cancel_prewarm(resolved_tag)
+			if int(entry.get("prep_task_id", -1)) != -1:
+				continue
 			var tex_tag: int = int(entry["tex_tag"])
 			if bool(entry["cancelled"]):
 				if tex_tag <= 0 or PRELOADER_SCRIPT.is_prewarm_complete(tex_tag):
@@ -1348,7 +1366,8 @@ func _poll_scene_prewarms() -> void:
 				entry["stage"] = _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD
 				entry["stage_name"] = "scene"
 				_emit_scene_prewarm_progress(scene_tag, entry, "scene", 0.5)
-		elif stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
+				stage = _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD
+		if stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
 			var progress_arr: Array = []
 			var status: ResourceLoader.ThreadLoadStatus = ResourceLoader.load_threaded_get_status(scene_path, progress_arr)
 			if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
