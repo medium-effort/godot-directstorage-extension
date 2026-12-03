@@ -10,6 +10,7 @@
 #include <godot_cpp/core/memory.hpp>
 
 #include <algorithm>
+#include <vector>
 
 // C++ mirror of project/headless_tests/test_gdeflate.gd (authoritative).
 // Pure-C++ GDEX_TEST cases; no engine singletons, no consumer_extension.
@@ -498,4 +499,55 @@ GDEX_TEST(gdeflate, avx2_borderline_tile_round_trip) {
     const godot::PackedByteArray decompressed = decompressor->decompress(compressed, kTileSize);
     GDEX_EXPECT_EQ(decompressed.size(), kTileSize);
     GDEX_EXPECT_TRUE(decompressed == tile);
+}
+
+namespace {
+
+struct ConcurrentPoolCompressState {
+    const godot::PackedByteArray *input = nullptr;
+    std::vector<uint8_t> ok;
+};
+
+void concurrent_pool_compress_worker(void *p_user, uint32_t p_index) {
+    ConcurrentPoolCompressState *state = static_cast<ConcurrentPoolCompressState *>(p_user);
+    godot::Ref<godot::GDeflateCompressor> compressor;
+    compressor.instantiate();
+    const godot::PackedByteArray compressed = compressor->compress(*state->input, 3);
+    if (compressed.size() == 0) {
+        return;
+    }
+    godot::Ref<godot::GDeflateDecompressor> decompressor;
+    decompressor.instantiate();
+    const godot::PackedByteArray decompressed =
+            decompressor->decompress(compressed, static_cast<int>(state->input->size()));
+    if (decompressed.size() == state->input->size() && decompressed == *state->input) {
+        state->ok[p_index] = 1;
+    }
+}
+
+} // namespace
+
+// Regression for nested WorkerThreadPool starvation deadlock: when every pool
+// worker runs multi-tile GDeflate compression concurrently (as DSTex::write_to_file
+// does from WorkerThreadPool.add_group_task), dsgd_parallel_for must run inline
+// instead of posting a nested group task and blocking on its completion.
+GDEX_TEST(gdeflate, concurrent_worker_pool_multi_tile_does_not_deadlock) {
+    godot::WorkerThreadPool *pool = godot::WorkerThreadPool::get_singleton();
+    GDEX_ASSERT_TRUE(pool != nullptr);
+
+    const godot::PackedByteArray original = make_pattern(kTileSize * 16);
+    const int task_count = std::max(16, godot::ds_gdeflate_get_pool_capacity() * 2);
+
+    ConcurrentPoolCompressState state;
+    state.input = &original;
+    state.ok.assign(static_cast<size_t>(task_count), 0);
+
+    const int64_t group = pool->add_native_group_task(&concurrent_pool_compress_worker, &state,
+            task_count, -1, true, "GDEXConcurrentGDeflate");
+    GDEX_ASSERT_NE(group, static_cast<int64_t>(godot::WorkerThreadPool::INVALID_TASK_ID));
+    pool->wait_for_group_task_completion(group);
+
+    for (int i = 0; i < task_count; ++i) {
+        GDEX_EXPECT_EQ(static_cast<int>(state.ok[static_cast<size_t>(i)]), 1);
+    }
 }

@@ -60,7 +60,15 @@ void dsgd_parallel_for(void *p_user, void (*p_job)(void *, uint32_t), uint32_t p
 	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 	// Two usable workers are the minimum that can still make progress while one
 	// is blocked elsewhere. The pool does not expose its real worker count.
-	if (p_workers <= 1 || pool == nullptr || g_pool_threads < 3) {
+	// Also run inline when already inside a WorkerThreadPool task or group task:
+	// Godot's wait_for_group_task_completion() blocks without pumping queued
+	// tasks, so nested pool dispatches deadlock once all pool workers are
+	// occupied. Group tasks leave task->self == INVALID_TASK_ID and only set
+	// task->group->self, so check both caller IDs.
+	const int64_t invalid_id = static_cast<int64_t>(WorkerThreadPool::INVALID_TASK_ID);
+	if (p_workers <= 1 || pool == nullptr || g_pool_threads < 3 ||
+			pool->get_caller_task_id() != invalid_id ||
+			pool->get_caller_group_id() != invalid_id) {
 		p_job(p_user, 0);
 		return;
 	}
