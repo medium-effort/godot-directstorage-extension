@@ -35,6 +35,11 @@
     `consumer_extension` over compile-in, staging lines for the consumer
     extension library + manifest must be added to stage [2/5] here.
     Out of scope for this task.
+
+    Concurrency: tools/run_guard.ps1 supplies a workspace-keyed mutex (one run
+    per checkout) and, for full or timing-sensitive runs, a machine-wide mutex
+    (one contending run across all worktrees). -NoGlobalGuard skips only the
+    latter, for the case of separate GPUs or separate machines.
 #>
 
 # Don't use verbose unless an error happened and it requires inspecting
@@ -48,7 +53,8 @@ param(
     [int]$WarmupTimeoutSec = 60,
     [int]$RunTimeoutSec = 180,
     [int]$MinFreeDiskMB = 256,
-    [switch]$Verbose
+    [switch]$Verbose,
+    [switch]$NoGlobalGuard
 )
 
 $ErrorActionPreference = "Stop"
@@ -472,12 +478,30 @@ $FixtureRoot = "build/gdextest/project"
 # fixture process in another worktree.
 $FixtureAbs = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSScriptRoot) $FixtureRoot))
 
+. (Join-Path $RepoRoot "tools/run_guard.ps1")
+
+# Machine-wide guard: a full run includes every timing-sensitive suite, and a
+# targeted filter that names one of those suites still shares the CPU worker
+# pool and wall clock with runs in other worktrees. Those runs serialize here;
+# targeted runs of insensitive suites stay parallel. Acquired before the
+# workspace guard so a run that loses this one never leaves that one held.
+$GlobalRunGuard = $null
+if (-not $NoGlobalGuard -and (Test-TimingSensitiveFilter -Filter $Filter)) {
+    $GlobalRunGuard = Enter-RunGuard -Name (Get-GlobalRunGuardName)
+    if ($GlobalRunGuard.Owned -eq $false) {
+        Show-StepFailure -Step "Machine-Wide Run Guard" -Message ("Another timing-sensitive gdextest run is already active on this machine (guard: {0}). Concurrent runs share the CPU cores and GPU and can distort timing assertions even across worktrees. Wait for it to finish - the OS releases the guard when that process exits. If both runs are on separate hardware, retry with -NoGlobalGuard." -f $GlobalRunGuard.FullName) -Code 2
+    }
+    elseif ($null -eq $GlobalRunGuard.Owned) {
+        Write-ReportText "[Guard] Warning: could not create the machine-wide run guard; continuing without cross-worktree timing protection." -ForegroundColor Yellow
+    }
+}
+# $GlobalRunGuard (and its Mutex) must stay referenced for the rest of the run.
+
 # One run per workspace: see tools/run_guard.ps1. Acquired before the [2/5]
 # fixture stage, because that stage regenerates $FixtureRoot and its
 # Stop-OrphanFixtureProcess taskkills leftover Godot processes started against
 # it - so starting now would kill a windowed run mid-suite instead of waiting
 # for it.
-. (Join-Path $RepoRoot "tools/run_guard.ps1")
 $RunGuard = Enter-RunGuard -Name (Get-RunGuardName -Root $RepoRoot)
 if ($RunGuard.Owned -eq $false) {
     Show-StepFailure -Step "Run Concurrency Guard" -Message ("Another gdextest run is already active for this workspace (guard: {0}). This runner regenerates {1} and taskkills leftover Godot processes started against it, so starting now would kill that run mid-suite. Wait for it to finish - the OS releases the guard when that process exits, so it can never go stale." -f $RunGuard.FullName, $FixtureRoot) -Code 2

@@ -43,10 +43,16 @@
     so a killed run may lose its tail; the JSON is written and flushed by the
     harness and is the authoritative result.
 
-    Concurrency: only one gdextest run may target this workspace at a time
-    (tools/run_guard.ps1, workspace-keyed kernel mutex). A second run exits
-    with code 2 before touching the fixture instead of dying later on a raw
-    sharing violation.
+    Concurrency: tools/run_guard.ps1 supplies two kernel mutexes, both held for
+    the whole run. The workspace-keyed one allows only one run per checkout, so
+    a second run exits with code 2 before touching the fixture instead of dying
+    later on a raw sharing violation. A machine-wide one (dsgd_run_global) also
+    applies because a windowed D3D12 run always contends for the GPU and the
+    wall clock with runs in other worktrees, even though their fixtures differ.
+
+.PARAMETER NoGlobalGuard
+    Skip the machine-wide timing guard. Use only when concurrent runs are on
+    separate GPUs or separate machines. The workspace guard is never skipped.
 
 .PARAMETER Filter
     gdextest name-glob filter (e.g. "gpu_*"). Matched against suite.name.
@@ -80,7 +86,8 @@ param(
     [int]$ShutdownGraceSec = 15,
     [int]$MinFreeDiskMB = 256,
     [string]$GodotExe = $env:GODOT,
-    [switch]$Verbose
+    [switch]$Verbose,
+    [switch]$NoGlobalGuard
 )
 
 $ScriptStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -153,11 +160,28 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $RepoRoot
 
+. (Join-Path $RepoRoot "tools/run_guard.ps1")
+
+# Machine-wide guard: a windowed D3D12 run always contends for the GPU and the
+# wall clock, whatever its filter. Acquired before the workspace guard so a run
+# that loses this one never leaves the workspace guard held.
+$GlobalRunGuard = $null
+if (-not $NoGlobalGuard) {
+    $GlobalRunGuard = Enter-RunGuard -Name (Get-GlobalRunGuardName)
+    if ($GlobalRunGuard.Owned -eq $false) {
+        Write-Host ("ERROR: another timing-sensitive gdextest run is already active on this machine (guard: {0}). Two concurrent runs share the CPU cores and GPU and can distort timing assertions even across worktrees. Wait for it to finish - the OS releases the guard when that process exits. If both runs are on separate hardware, retry with -NoGlobalGuard." -f $GlobalRunGuard.FullName) -ForegroundColor Red
+        exit 2
+    }
+    elseif ($null -eq $GlobalRunGuard.Owned) {
+        Write-Host "[Guard] Warning: could not create the machine-wide run guard; continuing without cross-worktree timing protection." -ForegroundColor Yellow
+    }
+}
+# $GlobalRunGuard (and its Mutex) must stay referenced for the rest of the run.
+
 # One run per workspace: see tools/run_guard.ps1 for the full list of
 # collisions. Acquired before anything touches the fixture, because the -Force
 # copy of the test library into the fixture bin throws a bare sharing violation
 # when a live engine has it mapped, and that reads like a broken build.
-. (Join-Path $RepoRoot "tools/run_guard.ps1")
 $RunGuard = Enter-RunGuard -Name (Get-RunGuardName -Root $RepoRoot)
 if ($RunGuard.Owned -eq $false) {
     Write-Host ("ERROR: another gdextest run is already active for this workspace (guard: {0}). A second run cannot produce a result: it would overwrite build/gdextest/project/addons/gdextest/bin while that engine has the library mapped, and it would clear this run's result JSON and redirect logs. Wait for it to finish - the OS releases the guard when that process exits, so it can never go stale." -f $RunGuard.FullName) -ForegroundColor Red

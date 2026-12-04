@@ -8,18 +8,22 @@
     the landing changes sources, SConstruct, fixtures or generated headers under
     the running process, producing a mixed-tree result or stale build state.
 
-    Both producers hold workspace-keyed named kernel mutexes for their whole run:
-      dsgd_build_*  .vscode/build_remote.ps1
-      dsgd_run_*    tools/run_guard.ps1 (run_gdextest_local.ps1, run_d3d12_windowed.ps1)
+    The producers hold named kernel mutexes for their whole run:
+      dsgd_build_*     .vscode/build_remote.ps1 (workspace-keyed)
+      dsgd_run_<hash>  tools/run_guard.ps1 (workspace-keyed, both test runners)
+      dsgd_run_global  tools/run_guard.ps1 (machine-wide, timing-sensitive runs)
 
     This tool opens those mutexes read-only and reports which are held. It never
     holds a guard itself and never kills a process. If the guard cannot be probed,
     it exits 2 with a warning rather than claiming the workspace is free.
 
-    Deliberately limited to the two existing guards. Other runnable tools
-    (check_scripts.ps1, ensure_project_imported.ps1, the export-contract gate,
-    run_gut.py, scons_cache.ps1) currently expose no mutex, so this check cannot
-    see them. Treat that as a known gap, not as proof that no tool is running.
+    The machine-wide guard is a conservative addition: a landing into workspace A
+    is artifact-safe while a guarded test runs in workspace B, but this check
+    reports BUSY for any machine-wide guard so a landing waits until no guarded
+    test is active anywhere. Other runnable tools (check_scripts.ps1,
+    ensure_project_imported.ps1, the export-contract gate, run_gut.py,
+    scons_cache.ps1) expose no mutex, so this check cannot see them. Treat that
+    as a known gap, not as proof that no tool is running.
 
 .PARAMETER Root
     The workspace to check, normally the worktree where the landing target is
@@ -110,9 +114,15 @@ function Test-GuardHeld {
     return $false
 }
 
+# The machine-wide guard has no workspace hash. Read its name from the same
+# helper the runners dot-source so this check cannot drift from the producer.
+. (Join-Path $PSScriptRoot "run_guard.ps1")
+$globalRunGuardName = Get-GlobalRunGuardName
+
 $guards = @(
     [pscustomobject]@{ Label = 'build'; Name = Get-GuardName -Prefix 'dsgd_build_' -Workspace $workspaceRoot },
-    [pscustomobject]@{ Label = 'gdextest run'; Name = Get-GuardName -Prefix 'dsgd_run_' -Workspace $workspaceRoot }
+    [pscustomobject]@{ Label = 'gdextest run'; Name = Get-GuardName -Prefix 'dsgd_run_' -Workspace $workspaceRoot },
+    [pscustomobject]@{ Label = 'gdextest run (machine-wide)'; Name = $globalRunGuardName }
 )
 
 $busy = @()
