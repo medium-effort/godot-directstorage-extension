@@ -1,5 +1,6 @@
-class_name VanillaThreadedLoader
 extends RefCounted
+
+const DemoLoadContext = preload("uid://7mpjd1eynhlt")
 
 ## Example 1: Standard Godot async loading screen via ResourceLoader.load_threaded_request().
 

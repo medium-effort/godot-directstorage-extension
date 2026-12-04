@@ -1,5 +1,7 @@
 extends SceneTree
 
+const DemoAssetGenerator = preload("uid://dhtgnmltefuhg")
+
 ## Headless CLI entry point for DemoAssetGenerator:
 ##   --textures : generate procedural PNGs and .import sidecars into res://demo_generated/
 ##   --scenes   : build demo_level_vanilla.scn and demo_level_ds.scn (after editor import)

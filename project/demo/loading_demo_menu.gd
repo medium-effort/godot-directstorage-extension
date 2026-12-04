@@ -1,5 +1,12 @@
 extends Control
 
+const DemoAssetGenerator = preload("uid://dhtgnmltefuhg")
+const DemoLoadContext = preload("uid://7mpjd1eynhlt")
+const DSGpuPacedLoader = preload("uid://bavdg1bijgsr4")
+const DSPrewarmLoader = preload("uid://dvxx2rwbgucis")
+const VanillaSyncLoader = preload("uid://d1b1p58cyxkat")
+const VanillaThreadedLoader = preload("uid://bb2a1xvfhkmj6")
+
 ## TPS-demo-style main menu for exercising and comparing 5 loading strategies:
 ##   0: Vanilla Load (Sync ResourceLoader.load on .ctex scene)
 ##   1: Vanilla Optimized (ResourceLoader.load_threaded_request on .ctex scene)

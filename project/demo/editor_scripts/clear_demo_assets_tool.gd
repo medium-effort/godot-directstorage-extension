@@ -1,6 +1,8 @@
 @tool
 extends EditorScript
 
+const DemoAssetGenerator = preload("uid://dhtgnmltefuhg")
+
 ## Run inside the Godot Editor via File > Run (Ctrl+Shift+X) to permanently
 ## delete res://demo_generated/ and rescan the filesystem.
 

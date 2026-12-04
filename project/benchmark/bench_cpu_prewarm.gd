@@ -94,7 +94,7 @@ func _sweep() -> void:
 		_fail("no RenderingDevice (windowed D3D12 is required)")
 		return
 
-	var base := String(_args.get("base", "res://.bench_tmp"))
+	var base := String(_args.get("base", "res://.godot/bench_tmp"))
 	var chunks := _ints(String(_args.get("chunk-list", "8192,1024,256")), [8192])
 	var stagings := _ints(String(_args.get("staging", "32")), [32])
 	var count := maxi(1, int(_args.get("count", 8)))

@@ -1,6 +1,8 @@
 @tool
 extends EditorScript
 
+const DemoAssetGenerator = preload("uid://dhtgnmltefuhg")
+
 ## Run inside the Godot Editor via File > Run (Ctrl+Shift+X) to generate
 ## and import all procedural demo assets into res://demo_generated/ with a
 ## non-blocking, cancellable progress dialog.

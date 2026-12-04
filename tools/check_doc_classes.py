@@ -419,6 +419,12 @@ class GDScriptParser:
             for f in files:
                 if f.endswith(".gd"):
                     path = os.path.join(root, f)
+                    # Demo scripts are examples, not part of the extension's
+                    # public API. Skip them even when --scripts-dir points at
+                    # the whole project, so they never need class-level docs.
+                    normalized = os.path.abspath(path).replace("\\", "/")
+                    if "/project/demo/" in normalized:
+                        continue
                     self._parse_file(path, classes)
         return classes
 

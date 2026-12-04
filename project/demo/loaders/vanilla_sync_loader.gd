@@ -1,5 +1,6 @@
-class_name VanillaSyncLoader
 extends RefCounted
+
+const DemoLoadContext = preload("uid://7mpjd1eynhlt")
 
 ## Example 0: Synchronous ResourceLoader.load() (blocks main thread until finished).
 

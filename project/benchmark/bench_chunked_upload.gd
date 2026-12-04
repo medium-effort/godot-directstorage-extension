@@ -18,7 +18,7 @@ extends SceneTree
 ## Windowed D3D12 only: Win32Backend::initialize() refuses to run without a live
 ## D3D12 RenderingDevice.
 ##
-## Generate (writes res://.bench_tmp; delete it afterwards):
+## Generate (writes res://.godot/bench_tmp; delete the subfolder afterwards):
 ##   godot --path project --rendering-driver d3d12 -s res://benchmark/bench_chunked_upload.gd -- ^
 ##     --generate --chunk-list=8192,1024,256 --count=8
 ##
@@ -82,7 +82,7 @@ func _fail(message: String) -> void:
 
 
 func _base_dir() -> String:
-	return String(_args.get("base", "res://.bench_tmp"))
+	return String(_args.get("base", "res://.godot/bench_tmp"))
 
 
 func _chunk_dir(chunk_kb: int) -> String:

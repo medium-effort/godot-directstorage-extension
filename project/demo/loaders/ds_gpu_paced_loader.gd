@@ -1,5 +1,6 @@
-class_name DSGpuPacedLoader
 extends RefCounted
+
+const DemoLoadContext = preload("uid://7mpjd1eynhlt")
 
 ## Example 4 (two-stage loading-screen pattern):
 ##   1. Offload collect_scene_textures() to WorkerThreadPool.

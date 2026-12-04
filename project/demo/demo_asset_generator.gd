@@ -1,5 +1,4 @@
 @tool
-class_name DemoAssetGenerator
 extends RefCounted
 
 ## Generates procedural FastNoiseLite textures + .import sidecars + 3D level scenes

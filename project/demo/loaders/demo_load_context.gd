@@ -1,4 +1,3 @@
-class_name DemoLoadContext
 extends RefCounted
 
 ## Shared state & frame-hitch tracker passed to each demo loader strategy.

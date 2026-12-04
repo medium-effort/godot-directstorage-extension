@@ -1,5 +1,6 @@
-class_name DSPrewarmLoader
 extends RefCounted
+
+const DemoLoadContext = preload("uid://7mpjd1eynhlt")
 
 ## Example 2 & 3: DirectStorage CPU or GPU prewarm followed by CACHE_MODE_REUSE scene load.
 
