@@ -188,10 +188,10 @@ void FallbackBackend::worker_thread_func() {
 				clear_worker_file_cache(scratch);
 				lock.lock();
 			}
-			batch_cv.wait(lock, [this]() {
-				return completion_thread_stop.load() || !request_queue.empty();
+			stop_signal.wait(lock, [this]() {
+				return !request_queue.empty();
 			});
-			if (request_queue.empty() && completion_thread_stop.load()) {
+			if (request_queue.empty() && stop_signal.stop_requested()) {
 				stopping = true;
 			} else {
 				item = request_queue.front();
@@ -237,7 +237,7 @@ void FallbackBackend::worker_thread_func() {
 			const bool still_busy = !request_queue.empty() || active_workers > 0;
 			batch_in_flight.store(still_busy);
 			if (!still_busy) {
-				batch_cv.notify_all();
+				stop_signal.notify_all();
 			}
 		}
 		// Outside batch_mutex: DSProfiler takes its own mutex and may call into
@@ -257,7 +257,7 @@ String FallbackBackend::get_name() const {
 }
 
 bool FallbackBackend::initialize() {
-	completion_thread_stop.store(false);
+	stop_signal.clear();
 	batch_in_flight.store(false);
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
@@ -285,16 +285,11 @@ bool FallbackBackend::initialize() {
 }
 
 void FallbackBackend::shutdown() {
-	{
-		// Store the stop flag under batch_mutex. Workers evaluate their wait
-		// predicate while holding that mutex, so this store is either observed
-		// by a worker that is already blocked (the notify below wakes it) or by
-		// a worker that has not yet entered wait() (its predicate then sees the
-		// flag immediately).
-		std::lock_guard<std::mutex> lock(batch_mutex);
-		completion_thread_stop.store(true);
-	}
-	batch_cv.notify_all();
+	// StopSignal takes batch_mutex for the store and folds the flag into the
+	// worker's wait predicate under that same lock. The stop cannot be missed
+	// between a worker checking the predicate and registering as a waiter.
+	stop_signal.request_stop();
+	stop_signal.notify_all();
 	for (std::thread &t : worker_threads) {
 		if (t.joinable()) {
 			t.join();
@@ -548,7 +543,7 @@ void FallbackBackend::submit_batch() {
 	bool timed_out = false;
 	{
 		std::unique_lock<std::mutex> lock(batch_mutex);
-		if (!batch_cv.wait_for(lock, std::chrono::milliseconds(half_timeout_ms), [this]() {
+		if (!stop_signal.wait_for(lock, std::chrono::milliseconds(half_timeout_ms), [this]() {
 				return !batch_in_flight.load();
 			})) {
 			timed_out = true;
@@ -605,7 +600,7 @@ bool FallbackBackend::submit_async() {
 		async_batches_submitted++;
 		batch_in_flight.store(true);
 	}
-	batch_cv.notify_all();
+	stop_signal.notify_all();
 	return true;
 }
 
@@ -676,7 +671,7 @@ void FallbackBackend::cancel_requests_with_tag(uint64_t p_tag) {
 		}
 	}
 	batch_in_flight.store(!request_queue.empty() || active_workers > 0);
-	batch_cv.notify_all();
+	stop_signal.notify_all();
 	lock.unlock();
 	// Report only after batch_mutex is released; a cancelled batch is a failed
 	// workload, which the profiler records with error_state = 1.

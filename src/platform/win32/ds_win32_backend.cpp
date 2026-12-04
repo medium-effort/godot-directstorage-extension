@@ -1901,7 +1901,7 @@ void Win32Backend::poll_batch_status() {
 			}
 			batch_in_flight.store(has_in_flight_batches_locked());
 			update_profiler_queue_depth_locked();
-			batch_cv.notify_all();
+			stop_signal.notify_all();
 		}
 		// Outside batch_mutex: these calls reach the engine.
 		for (const BatchReport &report : reports) {
@@ -2398,10 +2398,10 @@ void Win32Backend::completion_thread_func() {
 	while (true) {
 		{
 			std::unique_lock<std::mutex> lock(batch_mutex);
-			batch_cv.wait(lock, [this]() {
-				return completion_thread_stop.load() || !completion_queue.empty();
+			stop_signal.wait(lock, [this]() {
+				return !completion_queue.empty();
 			});
-			if (completion_thread_stop.load()) {
+			if (stop_signal.stop_requested()) {
 				fail_pending_batches("DirectStorage backend shut down before batch completion.");
 				return;
 			}
@@ -2490,7 +2490,7 @@ void Win32Backend::completion_thread_func() {
 					static_cast<int64_t>(end_time));
 				profiler->record_workload(batch.compressed_bytes, duration_us);
 		}
-		batch_cv.notify_all();
+		stop_signal.notify_all();
 	}
 }
 #endif
@@ -3914,7 +3914,7 @@ bool Win32Backend::initialize(const String &p_path) {
 			return false;
 		}
 			accepting_requests.store(true);
-			completion_thread_stop.store(false);
+			stop_signal.clear();
 			batch_in_flight.store(false);
 			{
 				std::lock_guard<std::mutex> lock(batch_mutex);
@@ -4179,19 +4179,16 @@ void Win32Backend::shutdown() {
 				: String("timed out after ") + String::num_uint64(timeout_ms) + " ms (GPU/DMA hung)";
 		UtilityFunctions::push_error("[DirectStorage] Shutdown drain " + cause +
 				"; leaking handles and skipping DLL unload to avoid use-after-free.");
-		{
-			// Publish the stop flag under batch_mutex: the completion thread
-			// checks it in its wait predicate under the same mutex, so a store
-			// outside the lock can be missed between predicate check and waiter
-			// registration (lost wakeup, then join/detach never returns).
-			std::lock_guard<std::mutex> lock(batch_mutex);
-			completion_thread_stop.store(true);
+		// StopSignal owns the stop flag: request_stop_and() takes batch_mutex,
+		// the same lock the completion thread holds while evaluating its wait
+		// predicate, so the stop cannot be missed between check and registration.
+		stop_signal.request_stop_and([this]() {
 			sync_batch_in_flight.store(false);
-		}
+		});
 		if (completion_stop_event) {
 			SetEvent(completion_stop_event);
 		}
-		batch_cv.notify_all();
+		stop_signal.notify_all();
 		if (completion_thread.joinable()) {
 			completion_thread.detach();
 		}
@@ -4199,15 +4196,13 @@ void Win32Backend::shutdown() {
 	}
 
 	// 3. Normal graceful path: all DMA is drained. Signal and join the completion thread.
-	{
-		std::lock_guard<std::mutex> lock(batch_mutex);
-		completion_thread_stop.store(true);
+	stop_signal.request_stop_and([this]() {
 		sync_batch_in_flight.store(false);
-	}
+	});
 	if (completion_stop_event) {
 		SetEvent(completion_stop_event);
 	}
-	batch_cv.notify_all();
+	stop_signal.notify_all();
 	if (completion_thread.joinable()) {
 		completion_thread.join();
 	}
@@ -5445,7 +5440,7 @@ bool Win32Backend::submit_async() {
 	}
 	batch_in_flight.store(has_in_flight_batches_locked());
 	update_profiler_queue_depth_locked();
-	batch_cv.notify_one();
+	stop_signal.notify_one();
 	}
 	return true;
 #else
@@ -5502,7 +5497,7 @@ bool Win32Backend::collect_completed_batch(uint64_t &r_fence_value, int &r_compl
 			slot.completion_ready = false;
 			batch_in_flight.store(has_in_flight_batches_locked());
 			update_profiler_queue_depth_locked();
-			batch_cv.notify_all();
+			stop_signal.notify_all();
 			return true;
 		}
 	}
@@ -5524,7 +5519,7 @@ void Win32Backend::submit_batch() {
 	auto sync_start_time = std::chrono::steady_clock::now();
 	{
 		std::unique_lock<std::mutex> lock(batch_mutex);
-		if (!batch_cv.wait_for(lock, std::chrono::milliseconds(half_timeout_ms), [this]() {
+		if (!stop_signal.wait_for(lock, std::chrono::milliseconds(half_timeout_ms), [this]() {
 				return !has_in_flight_batches_locked() && !sync_batch_in_flight.load();
 			})) {
 			UtilityFunctions::push_error("[DirectStorage] Timed out waiting for the previous batch to complete.");
@@ -5568,7 +5563,7 @@ void Win32Backend::submit_batch() {
 		if (!slot_is_available(submit_slot_index)) {
 			sync_batch_in_flight.store(false);
 			UtilityFunctions::push_error("[DirectStorage] No batch slot is available for synchronous submission.");
-			batch_cv.notify_all();
+			stop_signal.notify_all();
 			return;
 		}
 		update_profiler_queue_depth_locked();
@@ -5673,17 +5668,17 @@ void Win32Backend::submit_batch() {
 		if (submitted_queues.is_empty()) {
 			sync_batch_in_flight.store(false);
 			update_profiler_queue_depth_locked();
-			batch_cv.notify_all();
+			stop_signal.notify_all();
 			return;
 		}
 		batch_in_flight.store(!completion_queue.empty());
 		update_profiler_queue_depth_locked();
 	}
-	batch_cv.notify_one();
+	stop_signal.notify_one();
 
 	{
 		std::unique_lock<std::mutex> lock(batch_mutex);
-		bool completed = batch_cv.wait_for(lock, std::chrono::milliseconds(sync_timeout_ms), [this, submit_slot_index, &submitted_queues]() {
+		bool completed = stop_signal.wait_for(lock, std::chrono::milliseconds(sync_timeout_ms), [this, submit_slot_index, &submitted_queues]() {
 			for (int i = 0; i < submitted_queues.size(); i++) {
 				int q_idx = submitted_queues[i];
 				const BatchSlot &slot = priority_queues[q_idx].batch_slots[submit_slot_index];
@@ -5774,7 +5769,7 @@ void Win32Backend::submit_batch() {
 		batch_in_flight.store(has_in_flight_batches_locked());
 		update_profiler_queue_depth_locked();
 	}
-	batch_cv.notify_all();
+	stop_signal.notify_all();
 	return;
 
 #endif

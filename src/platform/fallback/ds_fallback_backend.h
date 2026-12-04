@@ -9,6 +9,7 @@
 #define DS_FALLBACK_BACKEND_H
 
 #include "../platform_backend.h"
+#include "../../core/ds_stop_signal.h"
 #include <godot_cpp/templates/vector.hpp>
 #include <atomic>
 #include <condition_variable>
@@ -81,12 +82,14 @@ private:
 	std::vector<std::thread> worker_threads;
 	std::atomic<bool> batch_in_flight{false};
 	size_t active_workers = 0;
-	std::atomic<bool> completion_thread_stop{false};
 	// active_workers tracks workers currently executing popped requests
 	// (queue empty but work ongoing). Keeps batch_in_flight/is_batch_complete
 	// honest when cancel drains the queue mid-processing.
 	mutable std::mutex batch_mutex;
-	std::condition_variable batch_cv;
+	// Owns the stop flag and the CV the workers wait on. The flag is private to
+	// StopSignal and its only writer takes batch_mutex, so a shutdown stop can
+	// never be published outside the mutex that guards the wait predicate.
+	StopSignal stop_signal{batch_mutex};
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only observations of the per-worker input-handle cache. Workers own

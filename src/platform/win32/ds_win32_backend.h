@@ -10,6 +10,7 @@
 
 #include "../platform_backend.h"
 #include "../../core/ds_request_budget.h"
+#include "../../core/ds_stop_signal.h"
 #include "../../formats/dspkg_format.h"
 #include <godot_cpp/templates/vector.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
@@ -269,7 +270,6 @@ private:
 	std::atomic<bool> accepting_requests{true};
 	std::atomic<bool> batch_in_flight{false};
 	std::atomic<bool> sync_batch_in_flight{false};
-	std::atomic<bool> completion_thread_stop{false};
 	// Set by the first shutdown(). A second call must not repeat the teardown:
 	// ~Win32Backend runs shutdown() again, and after a drain timeout the first call
 	// has already detached the completion thread and returned without tearing
@@ -277,7 +277,10 @@ private:
 	std::atomic<bool> shut_down_once{false};
 	std::atomic<int> active_batch_slot{0};
 	mutable std::mutex batch_mutex;
-	std::condition_variable batch_cv;
+	// Owns the completion-thread stop flag and the CV that publishes it. The
+	// flag is private to StopSignal and its only writer takes batch_mutex, the
+	// lock the completion thread holds while evaluating its wait predicate.
+	StopSignal stop_signal{batch_mutex};
 	// Result of the last shutdown() drain. False means hardware DMA may still
 	// be running; readers must not release device resources in that case.
 	// Atomic like the neighbouring flags: the accessor takes no lock.
