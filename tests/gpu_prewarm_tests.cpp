@@ -32,6 +32,7 @@
 // staged textures.dspkg.
 
 #include "gdextest/assert.h"
+#include "gdextest/engine.h"
 #include "gdextest/registry.h"
 #include "gdextest/strings.h"
 
@@ -43,30 +44,41 @@
 #include "integration/ds_resource_format_loader.h"
 #include "integration/ds_texture_cache.h"
 
+#include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/rd_sampler_state.hpp>
+#include <godot_cpp/classes/rd_shader_source.hpp>
+#include <godot_cpp/classes/rd_shader_spirv.hpp>
 #include <godot_cpp/classes/rd_texture_format.hpp>
+#include <godot_cpp/classes/rd_uniform.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource_format_loader.hpp>
+#include <godot_cpp/classes/shader.hpp>
+#include <godot_cpp/classes/shader_material.hpp>
+#include <godot_cpp/classes/sub_viewport.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
 #include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/viewport_texture.hpp>
 #include <godot_cpp/variant/typed_array.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/callable.hpp>
 #include <godot_cpp/variant/callable_method_pointer.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -1213,6 +1225,430 @@ GDEX_TEST_T(gpu_prewarm, bc6h_layered_fill_vram_texture, TAG_INTEGRATION | TAG_S
             GDEX_FAIL("BC6H layer " + std::to_string(layer) + " GPU readback mismatch: " + detail);
         }
     }
+}
+
+GDEX_TEST_T(gpu_prewarm, bc6h_2d_fill_vram_texture, TAG_INTEGRATION | TAG_SLOW) {
+    if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
+        GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    godot::DSContext *ds = require_singleton_context(ctx);
+    if (!ds->initialize_ds() || !ds->is_initialized()) {
+        GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
+    }
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    if (!godot::DSPreloader::is_gpu_prewarm_available()) {
+        GDEX_SKIP("GPU prewarm unavailable (no live D3D12 RenderingDevice)");
+    }
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+    if (rd == nullptr) {
+        GDEX_SKIP("no RenderingDevice for the readback check");
+    }
+    godot::DSTextureCache *cache = new_test_cache(ctx);
+    godot::DSPreloader::shutdown();
+
+    const char *path = "user://gdextest_gpu_prewarm_bc6h_2d.dstex";
+    ctx.add_teardown([ds, path]() {
+        ds->shutdown_ds();
+        remove_abs(path);
+        godot::DSPreloader::shutdown();
+    });
+
+    // Arbitrary block bytes are valid BC6H storage; a deterministic pattern
+    // makes a misplaced or truncated subresource visible in readback.
+    godot::PackedByteArray expected = make_linear_raw(
+            godot::Image::FORMAT_BPTC_RGBF, kLinearTexWidth, kLinearTexHeight, 1);
+    if (!write_linear_dstex(path, godot::Image::FORMAT_BPTC_RGBF,
+                kLinearTexWidth, kLinearTexHeight, 1, expected)) {
+        GDEX_ABORT_TEST("2D BC6H .dstex staging failed");
+    }
+
+    godot::PackedStringArray paths;
+    paths.push_back(godot::String(path));
+    uint64_t tag = 0;
+    try {
+        tag = cache->prewarm_gpu_async(paths, 16, true);
+    } catch (const std::exception &e) {
+        GDEX_FAIL(std::string("prewarm_gpu_async threw: ") + e.what());
+    } catch (...) {
+        GDEX_FAIL("prewarm_gpu_async threw an unknown exception.");
+    }
+    GDEX_ASSERT_TRUE(tag != 0);
+
+    const uint64_t deadline = godot::Time::get_singleton()->get_ticks_msec() + 20000;
+    if (!drive_prewarm_to_settled(ds, cache, tag, deadline)) {
+        godot::Vector2i progress = ds->get_prewarm_progress(tag);
+        GDEX_FAIL(std::string("2D BC6H prewarm tag did not settle (done=") +
+                std::to_string(progress.x) + ", total=" + std::to_string(progress.y) + ").");
+    }
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DSPreloader::get_unbuilt_prewarm_count(tag)), static_cast<int64_t>(0));
+
+    godot::Ref<godot::Texture2D> tex = cache->get_cached(godot::String(path), godot::DSTextureCache::CACHE_MODE_REUSE);
+    GDEX_ASSERT_TRUE(tex.is_valid());
+
+    // The widened eligibility gate must yield a Texture2DRD, not ImageTexture.
+    godot::Ref<godot::Texture2DRD> gpu = tex;
+    GDEX_EXPECT_TRUE(gpu.is_valid());
+    if (gpu.is_null()) {
+        return;
+    }
+    const godot::RID texture_rid = gpu->get_texture_rd_rid();
+    GDEX_EXPECT_TRUE(texture_rid.is_valid());
+    if (!texture_rid.is_valid()) {
+        return;
+    }
+    godot::Ref<godot::RDTextureFormat> rd_format = rd->texture_get_format(texture_rid);
+    GDEX_EXPECT_TRUE(rd_format.is_valid());
+    if (rd_format.is_valid()) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(rd_format->get_format()),
+                static_cast<int64_t>(godot::DSTex::godot_format_to_rd_format(
+                        static_cast<int>(godot::Image::FORMAT_BPTC_RGBF))));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(rd_format->get_mipmaps()), static_cast<int64_t>(1));
+    }
+    const godot::PackedByteArray readback = rd->texture_get_data(texture_rid, 0);
+    std::string detail;
+    if (!readback_matches_natural(readback, expected, godot::Image::FORMAT_BPTC_RGBF,
+                kLinearTexWidth, kLinearTexHeight, 1, detail)) {
+        GDEX_FAIL("2D BC6H GPU readback mismatch: " + detail);
+    }
+}
+
+// Go/no-go gate for the 2D BC6H eligibility change: a D3D12 compute shader
+// samples the prewarmed Texture2DRD and writes the decoded RGBA to a storage
+// texture. The byte-exact readback above proves the DMA; this proves the
+// sampler can actually decode 2D BC6H, which was the original reason 2D BC6H
+// stayed on ImageTexture.
+GDEX_TEST_T(gpu_prewarm, bc6h_2d_sampling_spike, TAG_INTEGRATION | TAG_SLOW) {
+    if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
+        GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    godot::DSContext *ds = require_singleton_context(ctx);
+    if (!ds->initialize_ds() || !ds->is_initialized()) {
+        GDEX_SKIP("DSContext backend unavailable (initialize_ds failed)");
+    }
+    if (!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+    }
+    if (!godot::DSPreloader::is_gpu_prewarm_available()) {
+        GDEX_SKIP("GPU prewarm unavailable (no live D3D12 RenderingDevice)");
+    }
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+    if (rd == nullptr) {
+        GDEX_SKIP("no RenderingDevice for the sampling check");
+    }
+    godot::DSTextureCache *cache = new_test_cache(ctx);
+    godot::DSPreloader::shutdown();
+
+    const char *path = "user://gdextest_gpu_prewarm_bc6h_sample.dstex";
+    ctx.add_teardown([ds, path]() {
+        ds->shutdown_ds();
+        remove_abs(path);
+        godot::DSPreloader::shutdown();
+    });
+
+    // Compress a known constant HDR colour with Godot's own BC6H encoder so
+    // the expected sampled value is known. BC6H is lossy, hence a tolerance.
+    godot::Ref<godot::Image> source = godot::Image::create(4, 4, false, godot::Image::FORMAT_RGBAF);
+    GDEX_ASSERT_TRUE(source.is_valid());
+    const godot::Color expected_color(1.5f, 0.75f, 0.25f, 1.0f);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            source->set_pixel(x, y, expected_color);
+        }
+    }
+    GDEX_ASSERT_EQ(static_cast<int64_t>(source->compress(
+                           godot::Image::COMPRESS_BPTC, godot::Image::COMPRESS_SOURCE_GENERIC)),
+            static_cast<int64_t>(godot::OK));
+    const godot::Image::Format compressed_format = source->get_format();
+    if (compressed_format != godot::Image::FORMAT_BPTC_RGBF &&
+            compressed_format != godot::Image::FORMAT_BPTC_RGBFU) {
+        GDEX_ABORT_TEST("HDR BPTC compression did not produce BC6H");
+    }
+    if (!write_linear_dstex(path, compressed_format, 4, 4, 1, source->get_data())) {
+        GDEX_ABORT_TEST("2D BC6H sampling .dstex staging failed");
+    }
+
+    godot::PackedStringArray paths;
+    paths.push_back(godot::String(path));
+    uint64_t tag = 0;
+    try {
+        tag = cache->prewarm_gpu_async(paths, 16, true);
+    } catch (const std::exception &e) {
+        GDEX_FAIL(std::string("prewarm_gpu_async threw: ") + e.what());
+    } catch (...) {
+        GDEX_FAIL("prewarm_gpu_async threw an unknown exception.");
+    }
+    GDEX_ASSERT_TRUE(tag != 0);
+    const uint64_t deadline = godot::Time::get_singleton()->get_ticks_msec() + 20000;
+    if (!drive_prewarm_to_settled(ds, cache, tag, deadline)) {
+        GDEX_FAIL("2D BC6H sampling prewarm tag did not settle");
+    }
+    godot::Ref<godot::Texture2D> tex = cache->get_cached(godot::String(path), godot::DSTextureCache::CACHE_MODE_REUSE);
+    GDEX_ASSERT_TRUE(tex.is_valid());
+    godot::Ref<godot::Texture2DRD> gpu = tex;
+    GDEX_ASSERT_TRUE(gpu.is_valid());
+    if (gpu.is_null()) {
+        return;
+    }
+    const godot::RID tex_rid = gpu->get_texture_rd_rid();
+    GDEX_ASSERT_TRUE(tex_rid.is_valid());
+    if (!tex_rid.is_valid()) {
+        return;
+    }
+
+    // Runtime-compiled compute shader: separate sampled image and sampler
+    // uniforms bound to the prewarmed BC6H texture, storing the decoded
+    // colour into a 1x1 RGBA32F storage texture.
+    static const char kComputeSource[] = R"(#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D src_tex;
+layout(set = 0, binding = 1) uniform sampler src_sampler;
+layout(set = 0, binding = 2, rgba32f) uniform image2D dst_img;
+
+void main() {
+    vec4 value = texture(sampler2D(src_tex, src_sampler), vec2(0.5, 0.5));
+    imageStore(dst_img, ivec2(0, 0), value);
+}
+)";
+    godot::Ref<godot::RDShaderSource> shader_source;
+    shader_source.instantiate();
+    shader_source->set_stage_source(godot::RenderingDevice::SHADER_STAGE_COMPUTE, godot::String(kComputeSource));
+    godot::Ref<godot::RDShaderSPIRV> spirv = rd->shader_compile_spirv_from_source(shader_source, false);
+    if (spirv.is_null()) {
+        GDEX_FAIL("BC6H sampling compute shader failed to compile (null SPIR-V)");
+        return;
+    }
+    const godot::String shader_error = spirv->get_stage_compile_error(godot::RenderingDevice::SHADER_STAGE_COMPUTE);
+    if (!shader_error.is_empty()) {
+        GDEX_FAIL("BC6H sampling compute shader compile error: " + ::gdextest::to_std_string(shader_error));
+        return;
+    }
+    const godot::RID shader = rd->shader_create_from_spirv(spirv);
+    if (!shader.is_valid()) {
+        GDEX_FAIL("BC6H sampling compute shader RID is invalid");
+        return;
+    }
+    const godot::RID pipeline = rd->compute_pipeline_create(shader);
+    if (!pipeline.is_valid()) {
+        GDEX_FAIL("BC6H sampling compute pipeline is invalid");
+        return;
+    }
+
+    godot::Ref<godot::RDTextureFormat> out_format;
+    out_format.instantiate();
+    out_format->set_width(1);
+    out_format->set_height(1);
+    out_format->set_format(godot::RenderingDevice::DATA_FORMAT_R32G32B32A32_SFLOAT);
+    out_format->set_mipmaps(1);
+    out_format->set_texture_type(godot::RenderingDevice::TEXTURE_TYPE_2D);
+    out_format->set_usage_bits(godot::RenderingDevice::TEXTURE_USAGE_STORAGE_BIT |
+            godot::RenderingDevice::TEXTURE_USAGE_CAN_COPY_FROM_BIT);
+    godot::Ref<godot::RDTextureView> out_view;
+    out_view.instantiate();
+    const godot::RID out_tex = rd->texture_create(out_format, out_view, godot::TypedArray<godot::PackedByteArray>());
+    if (!out_tex.is_valid()) {
+        GDEX_FAIL("BC6H sampling output texture is invalid");
+        return;
+    }
+    godot::Ref<godot::RDSamplerState> sampler_state;
+    sampler_state.instantiate();
+    const godot::RID sampler = rd->sampler_create(sampler_state);
+
+    godot::TypedArray<godot::Ref<godot::RDUniform>> uniforms;
+    godot::Ref<godot::RDUniform> tex_uniform;
+    tex_uniform.instantiate();
+    tex_uniform->set_uniform_type(godot::RenderingDevice::UNIFORM_TYPE_TEXTURE);
+    tex_uniform->set_binding(0);
+    tex_uniform->add_id(tex_rid);
+    uniforms.push_back(tex_uniform);
+    godot::Ref<godot::RDUniform> sampler_uniform;
+    sampler_uniform.instantiate();
+    sampler_uniform->set_uniform_type(godot::RenderingDevice::UNIFORM_TYPE_SAMPLER);
+    sampler_uniform->set_binding(1);
+    sampler_uniform->add_id(sampler);
+    uniforms.push_back(sampler_uniform);
+    godot::Ref<godot::RDUniform> image_uniform;
+    image_uniform.instantiate();
+    image_uniform->set_uniform_type(godot::RenderingDevice::UNIFORM_TYPE_IMAGE);
+    image_uniform->set_binding(2);
+    image_uniform->add_id(out_tex);
+    uniforms.push_back(image_uniform);
+    const godot::RID uniform_set = rd->uniform_set_create(uniforms, shader, 0);
+    if (!uniform_set.is_valid()) {
+        GDEX_FAIL("BC6H sampling uniform set is invalid");
+        return;
+    }
+
+    const int64_t list = rd->compute_list_begin();
+    rd->compute_list_bind_compute_pipeline(list, pipeline);
+    rd->compute_list_bind_uniform_set(list, uniform_set, 0);
+    rd->compute_list_dispatch(list, 1, 1, 1);
+    rd->compute_list_end();
+    rd->submit();
+    rd->sync();
+
+    const godot::PackedByteArray out_bytes = rd->texture_get_data(out_tex, 0);
+    if (out_bytes.size() < 16) {
+        GDEX_FAIL("BC6H sampling readback too small: " + std::to_string(out_bytes.size()));
+        return;
+    }
+    float decoded[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    std::memcpy(decoded, out_bytes.ptr(), sizeof(decoded));
+    const float wanted[4] = { 1.5f, 0.75f, 0.25f, 1.0f };
+    std::string detail;
+    for (int i = 0; i < 4; ++i) {
+        if (std::fabs(decoded[i] - wanted[i]) > 0.05f) {
+            detail += " channel " + std::to_string(i) + " expected " + std::to_string(wanted[i]) +
+                    " got " + std::to_string(decoded[i]);
+        }
+    }
+    if (!detail.empty()) {
+        GDEX_FAIL("2D BC6H shader sampling mismatch:" + detail);
+    }
+
+    rd->free_rid(uniform_set);
+    rd->free_rid(sampler);
+    rd->free_rid(out_tex);
+    rd->free_rid(pipeline);
+    rd->free_rid(shader);
+}
+
+// End-to-end counterpart of the compute spike: bind the prewarmed 2D BC6H
+// Texture2DRD to a ShaderMaterial, render a ColorRect into a SubViewport and
+// read the decoded pixel back. This proves the Godot material path, not just
+// the RD sampler.
+GDEX_TEST_ASYNC_T(gpu_prewarm, bc6h_2d_material_binding_spike,
+        TAG_ASYNC | TAG_INTEGRATION | TAG_SLOW) {
+#if !defined(_WIN32)
+    (void)ctx;
+    GDEX_SKIP("D3D12 material sampling check requires Windows.");
+    co_return;
+#else
+    if (!godot::ClassDB::class_exists("DSContext") || !godot::ClassDB::class_exists("DSTextureCache")) {
+        GDEX_SKIP("DSContext/DSTextureCache classes unavailable");
+        co_return;
+    }
+    if (!has_live_d3d12_rendering_device()) {
+        GDEX_SKIP("D3D12 GPU decompression unavailable (headless or non-D3D12 driver)");
+        co_return;
+    }
+    godot::DSContext *ds = require_singleton_context(ctx);
+    if (!ds->initialize_ds() || !ds->is_initialized() ||
+            !ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled() ||
+            !godot::DSPreloader::is_gpu_prewarm_available()) {
+        GDEX_SKIP("D3D12 GPU prewarm unavailable.");
+        co_return;
+    }
+    godot::SceneTree *tree = gdextest::engine_tree(ctx);
+    if (tree == nullptr || tree->get_root() == nullptr) {
+        GDEX_SKIP("No live SceneTree for the material check.");
+        co_return;
+    }
+    godot::DSTextureCache *cache = new_test_cache(ctx);
+    godot::DSPreloader::shutdown();
+
+    const char *path = "user://gdextest_gpu_prewarm_bc6h_material.dstex";
+    ctx.add_teardown([ds, path]() {
+        ds->shutdown_ds();
+        remove_abs(path);
+        godot::DSPreloader::shutdown();
+    });
+
+    godot::Ref<godot::Image> source = godot::Image::create(4, 4, false, godot::Image::FORMAT_RGBAF);
+    GDEX_ASSERT_TRUE(source.is_valid());
+    const godot::Color authored(0.2f, 0.4f, 0.6f, 1.0f);
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            source->set_pixel(x, y, authored);
+        }
+    }
+    GDEX_ASSERT_EQ(static_cast<int64_t>(source->compress(
+                           godot::Image::COMPRESS_BPTC, godot::Image::COMPRESS_SOURCE_GENERIC)),
+            static_cast<int64_t>(godot::OK));
+    const godot::Image::Format compressed_format = source->get_format();
+    if (compressed_format != godot::Image::FORMAT_BPTC_RGBF &&
+            compressed_format != godot::Image::FORMAT_BPTC_RGBFU) {
+        GDEX_ABORT_TEST("HDR BPTC compression did not produce BC6H");
+    }
+    if (!write_linear_dstex(path, compressed_format, 4, 4, 1, source->get_data())) {
+        GDEX_ABORT_TEST("BC6H material .dstex staging failed");
+    }
+
+    godot::PackedStringArray paths;
+    paths.push_back(godot::String(path));
+    const uint64_t tag = cache->prewarm_gpu_async(paths, 16, true);
+    GDEX_ASSERT_TRUE(tag != 0);
+    const uint64_t deadline = godot::Time::get_singleton()->get_ticks_msec() + 20000;
+    if (!drive_prewarm_to_settled(ds, cache, tag, deadline)) {
+        GDEX_FAIL("BC6H material prewarm tag did not settle");
+        co_return;
+    }
+    godot::Ref<godot::Texture2D> cached = cache->get_cached(godot::String(path), godot::DSTextureCache::CACHE_MODE_REUSE);
+    GDEX_ASSERT_TRUE(cached.is_valid());
+    godot::Ref<godot::Texture2DRD> gpu = cached;
+    GDEX_ASSERT_TRUE(gpu.is_valid());
+    if (gpu.is_null()) {
+        co_return;
+    }
+
+    godot::Ref<godot::Shader> shader;
+    shader.instantiate();
+    shader->set_code("shader_type canvas_item;\n"
+                     "uniform sampler2D src_tex;\n"
+                     "void fragment() { COLOR = texture(src_tex, UV); }\n");
+    godot::Ref<godot::ShaderMaterial> material;
+    material.instantiate();
+    material->set_shader(shader);
+    material->set_shader_parameter("src_tex", gpu);
+
+    godot::SubViewport *viewport = memnew(godot::SubViewport);
+    viewport->set_size(godot::Vector2i(4, 4));
+    viewport->set_update_mode(godot::SubViewport::UPDATE_ALWAYS);
+    viewport->set_clear_mode(godot::SubViewport::CLEAR_MODE_ALWAYS);
+    godot::ColorRect *rect = memnew(godot::ColorRect);
+    rect->set_size(godot::Vector2(4, 4));
+    rect->set_material(material);
+    viewport->add_child(rect);
+    tree->get_root()->add_child(viewport);
+
+    co_await ctx.await_frames(3);
+
+    godot::Ref<godot::ViewportTexture> viewport_tex = viewport->get_texture();
+    godot::Ref<godot::Image> rendered = viewport_tex.is_valid() ? viewport_tex->get_image() : godot::Ref<godot::Image>();
+    if (rendered.is_null() || rendered->get_width() < 4 || rendered->get_height() < 4) {
+        GDEX_FAIL("BC6H material viewport readback unavailable");
+    } else {
+        const godot::Color got = rendered->get_pixel(2, 2);
+        const godot::Color as_linear = authored;
+        const godot::Color as_srgb = authored.linear_to_srgb();
+        auto close = [](const godot::Color &p_a, const godot::Color &p_b) {
+            return std::fabs(p_a.r - p_b.r) <= 0.08f && std::fabs(p_a.g - p_b.g) <= 0.08f &&
+                    std::fabs(p_a.b - p_b.b) <= 0.08f && std::fabs(p_a.a - p_b.a) <= 0.08f;
+        };
+        if (!close(got, as_linear) && !close(got, as_srgb)) {
+            GDEX_FAIL(std::string("2D BC6H material sampling mismatch: got (") +
+                    std::to_string(got.r) + ", " + std::to_string(got.g) + ", " + std::to_string(got.b) +
+                    ", " + std::to_string(got.a) + ")");
+        }
+    }
+
+    tree->get_root()->remove_child(viewport);
+    viewport->queue_free();
+    material.unref();
+    shader.unref();
+    gpu.unref();
+#endif
 }
 
 // Prewarm-side counterpart of the loader row-range check: a chunked BC7 payload

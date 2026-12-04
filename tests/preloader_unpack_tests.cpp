@@ -301,19 +301,29 @@ GDEX_TEST(preloader_gpu, eligibility_layered_bc6h) {
 	unsigned_float.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_BPTC_RGBFU);
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(unsigned_float));
 
-	// A plain 2D BC6H texture (DDS passthrough) is not a layered lightmap atlas.
+	// Plain 2D BC6H (DDS passthrough) is GPU-eligible as well; BC6H is the one
+	// float format that takes the GPU path.
 	godot::DSPreloader::Payload plain_2d = layered;
 	plain_2d.layered = false;
 	plain_2d.array_layers = 1;
-	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain_2d));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain_2d));
+
+	godot::DSPreloader::Payload plain_2d_unsigned = plain_2d;
+	plain_2d_unsigned.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_BPTC_RGBFU);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain_2d_unsigned));
 
 	// One-slice 2D_ARRAY still has no valid TextureLayeredRD wrapper.
 	godot::DSPreloader::Payload one_slice = layered;
 	one_slice.array_layers = 1;
 	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(one_slice));
 
-	// CPU pixel access still wins over the layered BC6H exception.
-	godot::DSPreloader::Payload image_tex = layered;
+	// The generic gates still win for 2D BC6H: incomplete tables and explicit
+	// CPU pixel access keep the texture on the memory path.
+	godot::DSPreloader::Payload short_tables = plain_2d;
+	short_tables.mip_sizes.clear();
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(short_tables));
+
+	godot::DSPreloader::Payload image_tex = plain_2d;
 	image_tex.as_image_texture = true;
 	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(image_tex));
 

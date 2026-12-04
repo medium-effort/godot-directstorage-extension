@@ -212,9 +212,9 @@ public:
 	// True for payloads the GPU path accepts: v2 footprint metadata,
 	// worker-safe exclusion (as_image_texture == false), and a format the GPU
 	// path uploads - an sRGB-pairable color format, a linear-only block format
-	// that carries 3D material data (BC4/BC5), or BC6H on a layered multi-slice
-	// 2D_ARRAY (HDR lightmap atlases). Other uncompressed and float data formats
-	// (R8/RG8/RGB8, the R16 family, floats) and single-slice or 2D BC6H stay on
+	// that carries 3D material data (BC4/BC5), or BC6H (HDR lightmap atlases and
+	// DDS-authored 2D textures). Other uncompressed and float data formats
+	// (R8/RG8/RGB8, the R16 family, floats) and single-slice 2D_ARRAY stay on
 	// the memory path. Chunked payloads are eligible: they upload through
 	// per-chunk row-range requests in either codec (GDeflate or NONE raw row
 	// slices). Non-multiple-of-4 payloads are eligible; the GPU wrap reports

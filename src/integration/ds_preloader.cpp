@@ -1811,11 +1811,11 @@ bool DSPreloader::main_or_render_thread() {
 // data formats (R8/RG8/RGB8, the R16 family, floats) stay on the memory path:
 // they are cheap to move, are plausible 2D/UI data, and 2D DRD sampling is not
 // re-verified yet (.agents/plans/finished_plans/prewarm_owned_gpu_path_plan.md,
-// "2D vs 3D asset policy"). BC6H is the one exception: HDR lightmap atlases are
-// layered 2D_ARRAYs that are only sampled on the GPU, and the layered probe
-// verifies real D3D12 allocation for BC6H_SFLOAT (tests/layered_probe_tests.cpp).
-// Multi-layer BC6H therefore takes the GPU path; single-slice and 2D BC6H stay
-// on ImageTexture.
+// "2D vs 3D asset policy"). BC6H is the one exception among float formats: HDR
+// lightmap atlases and DDS-authored 2D BC6H are GPU-sampled assets, and the
+// layered probe verifies real D3D12 allocation for BC6H_SFLOAT
+// (tests/layered_probe_tests.cpp). Single-slice 2D_ARRAY stays on ImageTexture
+// because Godot has no valid TextureLayeredRD wrapper for it.
 static bool ds_prewarm_format_eligible(int p_rd_format) {
 	if (DSTex::is_rd_format_srgb(p_rd_format)) {
 		return true;
@@ -1825,7 +1825,9 @@ static bool ds_prewarm_format_eligible(int p_rd_format) {
 		return true;
 	}
 	return p_rd_format == RenderingDevice::DATA_FORMAT_BC4_UNORM_BLOCK ||
-			p_rd_format == RenderingDevice::DATA_FORMAT_BC5_UNORM_BLOCK;
+			p_rd_format == RenderingDevice::DATA_FORMAT_BC5_UNORM_BLOCK ||
+			p_rd_format == RenderingDevice::DATA_FORMAT_BC6H_SFLOAT_BLOCK ||
+			p_rd_format == RenderingDevice::DATA_FORMAT_BC6H_UFLOAT_BLOCK;
 }
 
 bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
@@ -1848,10 +1850,7 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 		return false;
 	}
 	const int rd_format = static_cast<int>(p_payload.pixel_format);
-	const bool layered_bc6h = p_payload.layered && p_payload.array_layers > 1 &&
-			(rd_format == RenderingDevice::DATA_FORMAT_BC6H_SFLOAT_BLOCK ||
-			 rd_format == RenderingDevice::DATA_FORMAT_BC6H_UFLOAT_BLOCK);
-	if (!ds_prewarm_format_eligible(rd_format) && !layered_bc6h) {
+	if (!ds_prewarm_format_eligible(rd_format)) {
 		return false;
 	}
 	const int64_t mips = static_cast<int64_t>(p_payload.mip_count) * p_payload.array_layers;
