@@ -9,6 +9,7 @@ param(
     [switch]$Verbose,
     [switch]$ShowWarnings,
     [switch]$SkipVerify,
+    [string]$SyntaxBaseRef = "",
     [switch]$NoPrune,
     [switch]$SkipDocClasses,
     [switch]$Local,
@@ -995,6 +996,39 @@ if (-not $AuditOnly) {
     }
     if (-not $HardeningOk) {
         Show-BuildFailure -Step "Hardening" -Message "At least one translation unit compiles without /guard:cf or /Qspectre, or carries a flag twice. Fix the Windows/MSVC flag block in SConstruct (CCFLAGS) - do not weaken this gate." -Code 1
+    }
+}
+
+# Release-config compile preflight: catch identifiers declared only under
+# DEBUG_ENABLED/DEV_ENABLED but used unconditionally. It runs in every verified
+# build, including template_debug, and compiles just the changed translation
+# units as template_release objects through SCons instead of a full release build.
+# It must stay below Enter-BuildGuard because that SCons invocation shares the
+# object tree with the main build, and inside -not $AuditOnly so read-only audits
+# stay read-only. -SkipVerify keeps fast compile loops fast. -SyntaxBaseRef
+# widens the changed-file window on a multi-commit worktree branch.
+if (-not $AuditOnly -and -not $SkipVerify) {
+    $SyntaxScript = Join-Path $WorkspaceRoot "tools\check_release_syntax.py"
+    if (-not (Test-Path -LiteralPath $SyntaxScript -PathType Leaf)) {
+        Show-BuildFailure -Step "Release Syntax" -Message ("Release-syntax gate missing: " + $SyntaxScript + " - release-only compile errors would go undetected.") -Code 1
+    }
+    $SyntaxArgs = @($SyntaxScript, "--root", $WorkspaceRoot, "--arch", $Arch)
+    if ($SyntaxBaseRef) { $SyntaxArgs += @("--base-ref", $SyntaxBaseRef) }
+    $SyntaxOutput = @(& python @SyntaxArgs 2>&1)
+    $SyntaxExit = $LASTEXITCODE
+    foreach ($SyntaxLine in $SyntaxOutput) {
+        $SyntaxText = $SyntaxLine.ToString()
+        $SyntaxColor = "DarkGray"
+        if ($SyntaxText -match '^\[release-syntax\] (ERROR|FAIL|FAILED):|error C[0-9]+|error LNK[0-9]+') { $SyntaxColor = "Red" }
+        if ($SyntaxText.Trim()) {
+            Write-Status ("  " + $SyntaxText) -ForegroundColor $SyntaxColor
+        }
+    }
+    if ($SyntaxExit -eq 2) {
+        Show-BuildFailure -Step "Release Syntax" -Message "The release-syntax gate could not run (see [release-syntax] ERROR above: SCons failed without a compiler diagnostic). This is an environment failure, not a compile regression." -Code 1
+    }
+    if ($SyntaxExit -eq 1) {
+        Show-BuildFailure -Step "Release Syntax" -Message "One or more changed translation units fail to compile under template_release. Aborting before sync." -Code 1
     }
 }
 
