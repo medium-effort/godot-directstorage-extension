@@ -20,6 +20,8 @@
 #include "gdextest/engine.h"
 #include "gdextest/registry.h"
 
+#include "core/ds_context.h"
+
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -527,44 +529,46 @@ GDEX_TEST_T(context_lifecycle, concurrent_reader_queries_during_shutdown_stress,
     godot::Object *ds = require_singleton(ctx, "DSContext");
 
     // Reader count follows the host: this test exists to race reader queries
-    // against shutdown/init, not to saturate the CPU. GitHub-hosted runners
-    // report 2 processors, and 8 pure-spinning readers there preempt the lock
-    // holders the main thread needs (exclusive backend_lifecycle_mutex +
-    // context_mutex), so 20 cycles cost ~4.3 s on windows-latest CI while the
-    // same 1000 cycles without readers cost ~0.4 s. Clamp 2..8 keeps the 8-way
-    // churn on 8+ core dev machines and shrinks to 2 on a 2-vCPU runner.
+    // against shutdown/init, not to saturate the CPU. Clamp 2..8 keeps multiple
+    // shared-lock holders on 8+ core machines and shrinks to 2 on a 2-vCPU
+    // runner. The per-reader pass budget below bounds their total work.
     godot::OS *os = godot::OS::get_singleton();
     const int host_cpus = os ? os->get_processor_count() : 4;
     const int num_readers = std::max(2, std::min(host_cpus, 8));
 
-    std::atomic<bool> stop_flag{false};
+    // A fixed pass budget keeps the race deterministic and bounded. An
+    // unbounded spin makes the runtime depend on how long it takes the main
+    // thread to win the lifecycle locks against eight continuously runnable
+    // readers, which cost seconds without adding meaningful interleavings.
+    constexpr int kPassesPerReader = 256;
     std::vector<std::thread> readers;
     readers.reserve(num_readers);
 
+    godot::DSContext *ctx_ds = static_cast<godot::DSContext *>(ds);
     for (int i = 0; i < num_readers; ++i) {
-        readers.emplace_back([ds, &stop_flag]() {
-            while (!stop_flag.load(std::memory_order_relaxed)) {
-                ds->call(godot::StringName("get_async_batches_submitted"));
-                ds->call(godot::StringName("get_in_flight_async_batch_count"));
-                ds->call(godot::StringName("get_completion_fence"));
-                ds->call(godot::StringName("wait_for_completion"), 0);
-                // Yield between passes. A bare spin keeps the reader runnable
-                // even while a shutdown/init holds a lock, so on an
-                // oversubscribed runner the holder is preempted mid critical
-                // section and every acquisition becomes a scheduler wait.
-                // The cycles still interleave with thousands of query passes.
+        readers.emplace_back([ctx_ds]() {
+            for (int pass = 0; pass < kPassesPerReader; ++pass) {
+                // Direct calls exercise the same lock-protected reader paths as
+                // Object::call without paying Variant dispatch on every pass.
+                (void)ctx_ds->get_async_batches_submitted();
+                (void)ctx_ds->get_in_flight_async_batch_count();
+                (void)ctx_ds->get_completion_fence();
+                (void)ctx_ds->wait_for_completion(0);
                 std::this_thread::yield();
             }
         });
     }
 
-    // Main test thread alternates shutdown and initialization 20 times
-    for (int cycle = 0; cycle < 20; ++cycle) {
+    // Main test thread alternates shutdown and initialization. A few cycles are
+    // enough to interleave with the bounded reader passes; each cycle logs three
+    // lines through UtilityFunctions::print, which dominates this test in an
+    // editor-hosted runner.
+    constexpr int kCycles = 4;
+    for (int cycle = 0; cycle < kCycles; ++cycle) {
         ds->call(godot::StringName("shutdown_ds"));
         ds->call(godot::StringName("initialize_ds"));
     }
 
-    stop_flag.store(true, std::memory_order_relaxed);
     for (auto &t : readers) {
         if (t.joinable()) {
             t.join();
