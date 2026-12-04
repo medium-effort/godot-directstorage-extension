@@ -482,6 +482,12 @@ public:
 	// asserted deterministically; the real branch needs a >500 ms DMA stall.
 	// Never bound in _bind_methods().
 	void _debug_zombify_active_batch_for_testing();
+	// Test-only seam: forces the recorded "SDK instance configured with GPU
+	// decompression off" flag. DStorageSetConfiguration is one-shot per loaded
+	// instance, so a shared process cannot legitimately re-apply a different GPU
+	// toggle; this reproduces the state a fresh "GPU off" configuration leaves.
+	// Never bound in _bind_methods().
+	void _debug_set_gpu_decompression_config_locked_off_for_testing(bool p_locked_off);
 	// Test-only seam: number of cached DMA source handles currently held by the
 	// backend. Pins the "a handle exists only while a batch owns it" invariant;
 	// never bound in _bind_methods().

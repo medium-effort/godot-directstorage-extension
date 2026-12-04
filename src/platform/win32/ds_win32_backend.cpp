@@ -3300,6 +3300,12 @@ bool Win32Backend::is_gpu_decompression_config_locked_off() const {
 	return gpu_decompression_config_locked_off.load(std::memory_order_acquire);
 }
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+void Win32Backend::_debug_set_gpu_decompression_config_locked_off_for_testing(bool p_locked_off) {
+	gpu_decompression_config_locked_off.store(p_locked_off, std::memory_order_release);
+}
+#endif
+
 #ifdef _WIN32
 void Win32Backend::apply_dstorage_configuration() {
 	DSContext *ctx = DSContext::get_singleton();
@@ -3342,6 +3348,11 @@ void Win32Backend::apply_dstorage_configuration() {
 			UtilityFunctions::push_warning("[DirectStorage] I/O mode changed after the runtime was configured (requested " +
 					String(resolved.force_file_buffering ? "buffered" : "unbuffered") +
 					"); keeping the already-applied mode. Initialize DirectStorage before any capability probe, or point it at the same volume.");
+		}
+		if (gpu_decompression_config_locked_off.load(std::memory_order_acquire) != resolved.disable_gpu_decompression) {
+			UtilityFunctions::push_warning("[DirectStorage] GPU decompression setting changed after the runtime was configured (requested " +
+					String(resolved.disable_gpu_decompression ? "disabled" : "enabled") +
+					"); the loaded SDK instance cannot be reconfigured. Set dsgd_extension/disable_gpu_decompression before startup and restart to apply it.");
 		}
 		return;
 	}

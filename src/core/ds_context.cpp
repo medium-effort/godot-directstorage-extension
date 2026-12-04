@@ -50,6 +50,9 @@ static constexpr uint32_t COMPLETION_WAIT_SLICE_MS = 250;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 // Deterministic observation for the one-shot SDK-lock warning; never bound.
 static std::atomic<int64_t> s_live_gpu_reenable_warning_count{ 0 };
+// The one-shot latch itself, file-scope so a later case in the same process can
+// reset it through a DEBUG-only seam. Never bound.
+static std::atomic<bool> s_gpu_reenable_warned{ false };
 #endif
 
 // In template_release (!DEBUG_ENABLED), godot-cpp's RenderingServer::get_singleton()
@@ -2347,8 +2350,7 @@ void DSContext::set_disable_gpu_decompression(bool p_disable) {
 					!shut_down.load(std::memory_order_acquire) && active_backend &&
 					active_backend->is_gpu_decompression_config_locked_off();
 		}
-		static std::atomic<bool> warned{ false };
-		if (locked_off && !warned.exchange(true)) {
+		if (locked_off && !s_gpu_reenable_warned.exchange(true)) {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 			s_live_gpu_reenable_warning_count.fetch_add(1, std::memory_order_release);
 #endif
@@ -2457,6 +2459,27 @@ int64_t DSContext::_debug_last_finalized_gpu_attribution_for_testing() const {
 
 int64_t DSContext::_get_live_gpu_reenable_warning_count_for_testing() const {
 	return s_live_gpu_reenable_warning_count.load(std::memory_order_acquire);
+}
+
+void DSContext::_debug_reset_gpu_reenable_warning_for_testing() {
+	s_gpu_reenable_warned.store(false, std::memory_order_release);
+}
+
+void DSContext::_debug_set_gpu_decompression_config_locked_off_for_testing(bool p_value) {
+#ifdef _WIN32
+	// Test-only seam, see the header. Takes the reader lock so the forced state
+	// cannot be installed while shutdown_ds_locked() retires the backend.
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	if (!initialized.load(std::memory_order_acquire) || shut_down.load(std::memory_order_acquire) || !active_backend) {
+		return;
+	}
+	if (active_backend->get_name() != "Win32DirectStorage") {
+		return;
+	}
+	static_cast<Win32Backend *>(active_backend)->_debug_set_gpu_decompression_config_locked_off_for_testing(p_value);
+#else
+	(void)p_value;
+#endif
 }
 
 int64_t DSContext::_get_gpu_decompression_support_cache_reset_count_for_testing() const {

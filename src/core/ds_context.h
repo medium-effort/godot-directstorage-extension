@@ -508,6 +508,14 @@ public:
 	// resets. Never bound in _bind_methods().
 	int64_t _get_live_gpu_reenable_warning_count_for_testing() const;
 	int64_t _get_gpu_decompression_support_cache_reset_count_for_testing() const;
+	// Test-only seam: clears the one-shot live-re-enable warning latch so a later
+	// case in the same process can observe the warning again. Never bound in
+	// _bind_methods().
+	void _debug_reset_gpu_reenable_warning_for_testing();
+	// Test-only seam: forces the active Win32 backend's recorded "configured GPU
+	// off" flag when the one-shot SDK config is already live and cannot be
+	// re-applied. A no-op off Windows. Never bound in _bind_methods().
+	void _debug_set_gpu_decompression_config_locked_off_for_testing(bool p_value);
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;
