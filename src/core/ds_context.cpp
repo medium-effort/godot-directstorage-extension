@@ -47,12 +47,14 @@ Microsoft::WRL::ComPtr<ID3D12Device> ds_win32_get_d3d12_device();
 // bound applies to any reader queued behind the pending writer.
 static constexpr uint32_t COMPLETION_WAIT_SLICE_MS = 250;
 
+// The one-shot latch for the SDK-lock re-enable warning. File-scope so a later
+// case in the same process can reset it through a DEBUG-only seam; declared in
+// every build because the warning itself is emitted in template_release too.
+static std::atomic<bool> s_gpu_reenable_warned{ false };
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 // Deterministic observation for the one-shot SDK-lock warning; never bound.
 static std::atomic<int64_t> s_live_gpu_reenable_warning_count{ 0 };
-// The one-shot latch itself, file-scope so a later case in the same process can
-// reset it through a DEBUG-only seam. Never bound.
-static std::atomic<bool> s_gpu_reenable_warned{ false };
 #endif
 
 // In template_release (!DEBUG_ENABLED), godot-cpp's RenderingServer::get_singleton()
