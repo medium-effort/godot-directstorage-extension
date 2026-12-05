@@ -349,6 +349,11 @@ public:
 	// holds before the MAC verifies. Debug/editor builds only, never bound.
 	static void _reset_preauth_toc_probe_for_testing();
 	static uint64_t _get_preauth_toc_peak_bytes_for_testing();
+	// Test-only, non-binding: observes the saved key bytes in a scope node at
+	// the erase point, before the node's storage is released. The callback runs
+	// under s_key_mutex and must only copy bytes, never call into DSPkg.
+	using KeyScopeNodeProbe = void (*)(const uint8_t *p_bytes, size_t p_size);
+	static void _set_key_scope_node_probe_for_testing(KeyScopeNodeProbe p_probe);
 #endif
 
 	// Archive Reader

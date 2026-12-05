@@ -94,13 +94,18 @@ static bool s_has_unauth_path = false;
 // A scoped global-key install snapshots the previous resolution state so a
 // short-lived tooling operation (the exporter's writer round trip) can use an
 // override without discarding a developer's preview key. Tokens are LIFO and
-// must be ended under the same s_key_mutex that guards the globals.
+// must be ended under the same s_key_mutex that guards the globals. Every
+// native copy of the saved key is wiped before its storage is released,
+// including this node when the scope ends.
 struct KeyScopeRecord {
 	KeyResolutionState state = KEY_STATE_DEFAULT;
 	std::array<uint8_t, 32> key_bytes = {};
 };
 static std::unordered_map<int, KeyScopeRecord> s_key_scopes;
 static int s_next_key_scope_token = 1;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+static DSPkg::KeyScopeNodeProbe s_key_scope_node_probe = nullptr;
+#endif
 
 static String key_id_to_hex(const uint8_t id_buf[8]) {
 	String result;
@@ -790,6 +795,12 @@ bool DSPkg::end_global_key_scope(int p_token) {
 		return false;
 	}
 	KeyScopeRecord record = it->second;
+	wipe_key_bytes(it->second.key_bytes);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (s_key_scope_node_probe != nullptr) {
+		s_key_scope_node_probe(it->second.key_bytes.data(), it->second.key_bytes.size());
+	}
+#endif
 	s_key_scopes.erase(it);
 	s_key_resolution_state = record.state;
 	if (record.state == KEY_STATE_OVERRIDE) {
@@ -847,6 +858,10 @@ void DSPkg::_set_write_truncate_for_testing(int64_t p_bytes) {
 
 uint64_t DSPkg::_get_finalize_committed_bytes_for_testing() const {
 	return m_test_finalize_committed_bytes;
+}
+
+void DSPkg::_set_key_scope_node_probe_for_testing(KeyScopeNodeProbe p_probe) {
+	s_key_scope_node_probe = p_probe;
 }
 
 namespace {
