@@ -107,6 +107,39 @@ static int s_next_key_scope_token = 1;
 static DSPkg::KeyScopeNodeProbe s_key_scope_node_probe = nullptr;
 #endif
 
+static void wipe_key_bytes(std::array<uint8_t, 32> &r_key_bytes);
+
+// Caller holds s_key_mutex. Every saved key copy is wiped before the node is
+// reported or released, including scopes that were never ended.
+static void wipe_key_scope_node_locked(std::unordered_map<int, KeyScopeRecord>::iterator it) {
+	wipe_key_bytes(it->second.key_bytes);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (s_key_scope_node_probe != nullptr) {
+		s_key_scope_node_probe(it->second.key_bytes.data(), it->second.key_bytes.size());
+	}
+#endif
+}
+
+static int wipe_remaining_key_scopes_locked() {
+	int count = 0;
+	for (auto it = s_key_scopes.begin(); it != s_key_scopes.end(); ++it) {
+		wipe_key_scope_node_locked(it);
+		++count;
+	}
+	return count;
+}
+
+// Declared after the map, probe and mutex. Reverse static destruction runs
+// this guard first, so saved keys are wiped before the map frees its nodes and
+// before the mutex dies. No engine calls and no allocation here.
+struct KeyScopeTeardownGuard {
+	~KeyScopeTeardownGuard() {
+		std::lock_guard<std::mutex> lock(s_key_mutex);
+		wipe_remaining_key_scopes_locked();
+	}
+};
+static KeyScopeTeardownGuard s_key_scope_teardown_guard;
+
 static String key_id_to_hex(const uint8_t id_buf[8]) {
 	String result;
 	for (int i = 0; i < 8; ++i) {
@@ -862,6 +895,16 @@ uint64_t DSPkg::_get_finalize_committed_bytes_for_testing() const {
 
 void DSPkg::_set_key_scope_node_probe_for_testing(KeyScopeNodeProbe p_probe) {
 	s_key_scope_node_probe = p_probe;
+}
+
+int DSPkg::_wipe_key_scope_for_testing(int p_token) {
+	std::lock_guard<std::mutex> lock(s_key_mutex);
+	auto it = s_key_scopes.find(p_token);
+	if (it == s_key_scopes.end()) {
+		return 0;
+	}
+	wipe_key_scope_node_locked(it);
+	return 1;
 }
 
 namespace {

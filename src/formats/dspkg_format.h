@@ -354,6 +354,9 @@ public:
 	// under s_key_mutex and must only copy bytes, never call into DSPkg.
 	using KeyScopeNodeProbe = void (*)(const uint8_t *p_bytes, size_t p_size);
 	static void _set_key_scope_node_probe_for_testing(KeyScopeNodeProbe p_probe);
+	// Test-only, non-binding: visits one un-ended scope node and reports its
+	// saved bytes through the node probe. Never bound.
+	static int _wipe_key_scope_for_testing(int p_token);
 #endif
 
 	// Archive Reader

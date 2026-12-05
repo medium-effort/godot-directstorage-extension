@@ -137,3 +137,45 @@ GDEX_TEST_T(crypto, global_key_scope_wipes_saved_node_bytes, TAG_UNIT) {
 	GDEX_EXPECT_TRUE(g_key_scope_probe_state.seen);
 	GDEX_EXPECT_TRUE(all_zero(g_key_scope_probe_state.bytes));
 }
+
+GDEX_TEST_T(crypto, unended_key_scope_is_wiped_at_teardown, TAG_UNIT) {
+	const godot::PackedByteArray outer_key = make_scope_key(1);
+	const godot::PackedByteArray leaked_key = make_scope_key(61);
+	const godot::PackedByteArray control_key = make_scope_key(127);
+
+	const int outer = godot::DSPkg::begin_global_key_scope(outer_key);
+	GDEX_ASSERT_TRUE(outer != 0);
+	const int leaked = godot::DSPkg::begin_global_key_scope(leaked_key);
+	GDEX_ASSERT_TRUE(leaked != 0);
+
+	ctx.add_teardown([leaked, outer]() {
+		godot::DSPkg::_set_key_scope_node_probe_for_testing(nullptr);
+		godot::DSPkg::end_global_key_scope(leaked);
+		godot::DSPkg::set_global_encryption_key("");
+		godot::DSPkg::end_global_key_scope(outer);
+	});
+
+	g_key_scope_probe_state = KeyScopeProbeState();
+	godot::DSPkg::_set_key_scope_node_probe_for_testing(&on_key_scope_node_erase);
+	GDEX_EXPECT_EQ(godot::DSPkg::_wipe_key_scope_for_testing(leaked), 1);
+	godot::DSPkg::_set_key_scope_node_probe_for_testing(nullptr);
+	GDEX_EXPECT_TRUE(g_key_scope_probe_state.seen);
+	if (!all_zero(g_key_scope_probe_state.bytes)) {
+		GDEX_FAIL("un-ended scope node bytes were not wiped at teardown: " + bytes_to_hex(g_key_scope_probe_state.bytes));
+	}
+
+	// Control of the same shape: a DEFAULT-saved node holds no secret bytes.
+	godot::DSPkg::set_global_encryption_key("");
+	const int control = godot::DSPkg::begin_global_key_scope(control_key);
+	GDEX_ASSERT_TRUE(control != 0);
+	ctx.add_teardown([control]() {
+		godot::DSPkg::_set_key_scope_node_probe_for_testing(nullptr);
+		godot::DSPkg::end_global_key_scope(control);
+	});
+	g_key_scope_probe_state = KeyScopeProbeState();
+	godot::DSPkg::_set_key_scope_node_probe_for_testing(&on_key_scope_node_erase);
+	GDEX_EXPECT_EQ(godot::DSPkg::_wipe_key_scope_for_testing(control), 1);
+	godot::DSPkg::_set_key_scope_node_probe_for_testing(nullptr);
+	GDEX_EXPECT_TRUE(g_key_scope_probe_state.seen);
+	GDEX_EXPECT_TRUE(all_zero(g_key_scope_probe_state.bytes));
+}
