@@ -1572,6 +1572,29 @@ void Win32Backend::handle_queue_error_event(int p_queue_index) {
 	}
 	report_queue_error(immediate);
 }
+
+void Win32Backend::drain_error_events() {
+#ifdef _WIN32
+	std::vector<int> signalled_queues;
+	{
+		std::lock_guard<std::mutex> lock(batch_mutex);
+		for (int i = 0; i < QUEUE_COUNT; i++) {
+			HANDLE error_event = priority_queues[i].error_event;
+			if (error_event && WaitForSingleObject(error_event, 0) == WAIT_OBJECT_0) {
+				signalled_queues.push_back(i);
+			}
+		}
+	}
+	// handle_queue_error_event takes batch_mutex itself, so it runs outside the
+	// snapshot lock. Only a signalled event is read: RetrieveErrorRecord is not
+	// legal otherwise, and a record taken here is stashed for its owning batch.
+	for (int queue_index : signalled_queues) {
+		handle_queue_error_event(queue_index);
+	}
+#else
+	// No DirectStorage queue on this platform.
+#endif
+}
 #endif
 
 bool Win32Backend::has_free_batch_slot() const {
@@ -3925,7 +3948,7 @@ bool Win32Backend::initialize(const String &p_path) {
 		DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
 		if (err_handler) {
 			for (const QueueState &queue : priority_queues) {
-				err_handler->register_queue(queue.queue);
+				err_handler->register_queue(queue.queue, this);
 			}
 		}
 		RenderingServer *rs = safe_get_rendering_server();

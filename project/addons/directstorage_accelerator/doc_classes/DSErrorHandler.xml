@@ -39,7 +39,7 @@
 		</method>
 		<method name="process_queue_errors">
 			<return type="void" />
-			<description>Retrieves and reports pending DirectStorage queue failures across all registered priority queues. This method is available only on Windows builds. It is not called by the native backend: the backend drains the same error record itself when a batch retires, and this method is serialised with that drain so a script can never split one failure record with the completion thread.</description>
+			<description>Diagnostics-only. Asks the active backend to drain its signalled DirectStorage error events; this method never reads an error record itself. The backend is the sole reader because it is the one that attributes a failure to its batch. Available only on Windows builds. Calling this does not consume a record the completion thread still needs.</description>
 		</method>
 		<method name="report_error">
 			<return type="void" />

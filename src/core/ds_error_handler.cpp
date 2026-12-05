@@ -5,6 +5,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+// Must precede ds_error_handler.h: that header pulls in windows.h, whose
+// STATUS_PENDING macro would otherwise break DSRequest's enum in platform_backend.h.
+#include "../platform/platform_backend.h"
 #include "ds_error_handler.h"
 #include <godot_cpp/variant/utility_functions.hpp>
 #include <mutex>
@@ -273,7 +276,7 @@ DSErrorHandler::~DSErrorHandler() {
 }
 
 #ifdef _WIN32
-bool DSErrorHandler::register_queue(IDStorageQueue *p_queue) {
+bool DSErrorHandler::register_queue(IDStorageQueue *p_queue, PlatformBackend *p_owner) {
 	if (!p_queue) {
 		return false;
 	}
@@ -285,20 +288,32 @@ bool DSErrorHandler::register_queue(IDStorageQueue *p_queue) {
 	}
 	p_queue->AddRef();
 	observed_queues.push_back(p_queue);
+	if (p_owner) {
+		bool known = false;
+		for (PlatformBackend *backend : registered_backends) {
+			if (backend == p_owner) {
+				known = true;
+				break;
+			}
+		}
+		if (!known) {
+			registered_backends.push_back(p_owner);
+		}
+	}
 	return true;
 }
 
 void DSErrorHandler::unregister_queue() {
-	// Wait for a drain that is already inside RetrieveErrorRecord() before the queue list is
-	// dropped. Teardown (queue Close/Release, then the runtime's FreeLibrary) must not overtake a
-	// reader, and clearing the list here is what makes a later drain touch no queue at all.
-	// Measured cost of the wait: the drain holds this lock for the SDK call only (~1 us).
+	// Wait for a diagnostic snapshot or a backend error read already inside the
+	// protected region before the lists are dropped. Teardown (queue Close/Release,
+	// then the runtime's FreeLibrary) must not overtake a reader.
 	std::unique_lock<std::mutex> drain_lock(queue_drain_mutex);
 
 	std::vector<IDStorageQueue *> dropped;
 	{
 		std::lock_guard<std::mutex> lock(error_mutex);
 		observed_queues.swap(dropped);
+		registered_backends.clear();
 	}
 	for (IDStorageQueue *queue : dropped) {
 		if (queue) {
@@ -308,74 +323,30 @@ void DSErrorHandler::unregister_queue() {
 }
 
 void DSErrorHandler::process_queue_errors() {
-	// The drain lock is taken BEFORE the queue list is snapshotted. Serialising this drain with
-	// the backend's own RetrieveErrorRecord() caller is what the SDK contract requires (below),
-	// and taking it first also closes the lifetime window: unregister_queue() holds the same lock
-	// while it clears the list, so it cannot let a backend be destroyed - or its runtime unloaded
-	// - between our snapshot and our read.
+	// Take the drain lock before snapshotting: unregister_queue() holds the same lock
+	// while it clears the lists, so teardown cannot overtake the snapshot. Release it
+	// before calling any backend, because the backend's own error read takes this
+	// same lock and would otherwise deadlock.
 	std::unique_lock<std::mutex> queue_lock(queue_drain_mutex);
 
-	std::vector<IDStorageQueue *> queues_copy;
+	std::vector<PlatformBackend *> backends;
 	{
 		std::lock_guard<std::mutex> lock(error_mutex);
-		queues_copy.reserve(observed_queues.size());
-		for (IDStorageQueue *queue : observed_queues) {
-			if (queue) {
-				queue->AddRef();
-				queues_copy.push_back(queue);
-			}
-		}
+		backends = registered_backends;
 	}
 
-	// SDK contract: the call is tied to the queue's error event and is never licensed for two
-	// concurrent callers, and FailureCount counts failures "since the last RetrieveErrorRecord
-	// call", so racing drains split one failure record between them.
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	_debug_invoke_queue_reader_hook();
 #endif
-
-	// Hold the drain lock across the SDK reads only: no engine allocation and no COM Release while
-	// it is held, so the serialisation cost stays bounded by the SDK call itself.
-	std::vector<DSTORAGE_ERROR_RECORD> records;
-	records.reserve(queues_copy.size());
-	for (IDStorageQueue *queue : queues_copy) {
-		DSTORAGE_ERROR_RECORD errorRecord{};
-		queue->RetrieveErrorRecord(&errorRecord);
-		records.push_back(errorRecord);
-	}
-
 	queue_lock.unlock();
-	for (IDStorageQueue *queue : queues_copy) {
-		queue->Release();
-	}
 
-	// Build the messages here; do not call into the engine while any extension lock is held.
-	std::vector<String> messages;
-	for (const DSTORAGE_ERROR_RECORD &errorRecord : records) {
-		if (errorRecord.FailureCount > 0) {
-			const auto &failureRecord = errorRecord.FirstFailure;
-			String mapped_message = describe_hresult(static_cast<uint32_t>(failureRecord.HResult));
-			if (mapped_message.is_empty()) {
-				mapped_message = "No system message is available for this DirectStorage HRESULT.";
-			}
-			String command_type_str = describe_command_type(static_cast<int32_t>(failureRecord.CommandType));
-			String err_msg = String("DirectStorage Async Error (HRESULT 0x") +
-					String::num_uint64(static_cast<uint32_t>(failureRecord.HResult), 16) +
-					", command type " + command_type_str + "): " +
-					mapped_message;
-			if (failureRecord.CommandType == DSTORAGE_COMMAND_TYPE_REQUEST) {
-				err_msg += " [File: " + String(failureRecord.Request.Filename) +
-						", RequestName: " + String(failureRecord.Request.RequestName) + "]";
-			}
-			messages.push_back(err_msg);
-		}
-	}
-
-	// Engine calls happen after every extension mutex is released (GODOT_QUIRKS.md Q46).
-	for (const String &message : messages) {
-		UtilityFunctions::push_error(message);
-		if (singleton) {
-			singleton->report_error(message);
+	// The backend is the sole reader of the SDK record. It reads only when its error
+	// event is signalled and stashes the record so the retiring batch can attribute
+	// the failure. Diagnostics only asks it to drain; this handler never calls
+	// RetrieveErrorRecord and never takes a record for itself.
+	for (PlatformBackend *backend : backends) {
+		if (backend) {
+			backend->drain_error_events();
 		}
 	}
 }
@@ -396,6 +367,10 @@ bool DSErrorHandler::try_acquire_queue_drain_lock(std::unique_lock<std::mutex> &
 void DSErrorHandler::_debug_set_queue_error_reader_hook_for_testing(const std::function<void()> &p_hook) {
 	std::lock_guard<std::mutex> lock(queue_reader_hook_mutex);
 	queue_reader_hook = p_hook;
+}
+
+int DSErrorHandler::_debug_diagnostics_error_record_read_count() const {
+	return diagnostics_error_record_reads.load();
 }
 
 void DSErrorHandler::_debug_invoke_queue_reader_hook() {

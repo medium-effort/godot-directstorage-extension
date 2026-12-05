@@ -2685,6 +2685,44 @@ GDEX_TEST_T(win32_remediation, queue_error_drain_requires_error_event, TAG_INTEG
 #endif
 }
 
+GDEX_TEST_T(win32_remediation, diagnostics_drain_never_reads_error_record, TAG_INTEGRATION) {
+#ifdef _WIN32
+    // The SDK consumes the failure record on read: FailureCount counts failures since
+    // the last RetrieveErrorRecord call and the data is undefined once retrieved or
+    // before the error event is signalled. The backend reads only on a signalled event;
+    // a diagnostics drain that reads every queue can take the record the batch needs.
+    // This case measures the drain itself on the same unsignaled-queue state the
+    // backend control case (queue_error_drain_requires_error_event) uses.
+    godot::DSErrorHandler *eh = godot::DSErrorHandler::get_singleton();
+    if (eh == nullptr) {
+        GDEX_SKIP("DSErrorHandler singleton absent: real extension not loaded in this fixture.");
+    }
+
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+
+    const int reads_before = eh->_debug_diagnostics_error_record_read_count();
+    const int backend_reads_before = backend->_debug_error_record_read_count();
+
+    eh->process_queue_errors();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(eh->_debug_diagnostics_error_record_read_count()),
+            static_cast<int64_t>(reads_before));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_error_record_read_count()),
+            static_cast<int64_t>(backend_reads_before));
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
 GDEX_TEST_T(win32_remediation, queue_error_report_runs_outside_batch_mutex, TAG_INTEGRATION) {
 #ifdef _WIN32
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)

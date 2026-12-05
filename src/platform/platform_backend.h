@@ -34,6 +34,10 @@ public:
 	// such telemetry return an empty Dictionary and the key is omitted, so the
 	// report shape stays stable on every platform.
 	virtual Dictionary get_backend_diagnostics() const { return Dictionary(); }
+	// Diagnostics-only entry point. A backend that reads an IDStorageQueue error
+	// record is the only reader allowed to do so, because it is the reader that
+	// attributes the record to a batch. Backends without such a record do nothing.
+	virtual void drain_error_events() {}
 	// True when the live backend instance was configured with DirectStorage GPU
 	// decompression locked off. Re-enabling that instance needs a fresh init.
 	virtual bool is_gpu_decompression_config_locked_off() const { return false; }

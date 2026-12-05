@@ -401,6 +401,10 @@ public:
 	~Win32Backend() override { shutdown(); }
 
 	bool is_gpu_decompression_config_locked_off() const override;
+	// Diagnostics-only: drain this backend's signalled queue error events through
+	// the same handler the completion thread uses, so the backend stays the sole
+	// reader and stashes every record for batch attribution.
+	void drain_error_events() override;
 
 	static void apply_dstorage_configuration();
 	static bool probe_system_support();

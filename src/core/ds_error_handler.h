@@ -11,6 +11,7 @@
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -22,6 +23,8 @@
 #endif
 
 namespace godot {
+
+class PlatformBackend;
 
 class DSErrorHandler : public Object {
 	GDCLASS(DSErrorHandler, Object);
@@ -37,17 +40,23 @@ private:
 
 #ifdef _WIN32
 	std::vector<IDStorageQueue *> observed_queues;
-	// Serialises the two IDStorageQueue::RetrieveErrorRecord() callers (the drain below and the
-	// backend's own error-event read) and bounds how long the drain may hold on to backend state.
-	// Owned here rather than borrowed from a backend: this singleton outlives every Win32Backend,
-	// so a drain can never reach a destroyed mutex, and unregister_queue() can wait for an
-	// in-flight drain before teardown frees the queues (or unloads their runtime). Never held
-	// while calling into the engine.
+	// Backends that own those queues. Diagnostics asks them to drain their own error
+	// events; this handler never reads an IDStorageQueue record itself.
+	std::vector<PlatformBackend *> registered_backends;
+	// Serialises the diagnostics snapshot with the backend's own error-record read and
+	// with unregister_queue(), and bounds how long either may hold on to backend state.
+	// Owned here rather than borrowed from a backend: this singleton outlives every
+	// Win32Backend, so a drain can never reach a destroyed mutex. Never held while
+	// calling into the engine, and never held while a backend drains: the backend's
+	// read takes this same lock and would deadlock.
 	std::mutex queue_drain_mutex;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	std::mutex queue_reader_hook_mutex;
 	std::function<void()> queue_reader_hook;
 	void _debug_invoke_queue_reader_hook();
+	// Counts this diagnostics drain's own IDStorageQueue::RetrieveErrorRecord() calls.
+	// A healthy build makes none: the backend is the sole reader. Never bound in _bind_methods().
+	std::atomic<int> diagnostics_error_record_reads{ 0 };
 #endif
 #endif
 
@@ -63,20 +72,25 @@ public:
 	~DSErrorHandler();
 
 #ifdef _WIN32
-	bool register_queue(IDStorageQueue *p_queue);
+	bool register_queue(IDStorageQueue *p_queue, PlatformBackend *p_owner);
 	void unregister_queue();
 	void process_queue_errors();
-	// Taken around IDStorageQueue::RetrieveErrorRecord() by both the drain and the backend's own
-	// read, so the two callers are mutually exclusive. Returned by value: the caller owns a
-	// correct RAII guard and the mutex lifetime is this singleton's, not a backend's.
+	// Taken around the diagnostics snapshot and, inside a backend, around
+	// IDStorageQueue::RetrieveErrorRecord(), so the two never overlap. Returned by
+	// value: the caller owns a correct RAII guard and the mutex lifetime is this
+	// singleton's, not a backend's.
 	std::unique_lock<std::mutex> acquire_queue_drain_lock();
 	// Non-blocking form. On return r_lock owns the mutex only if nothing was inside it.
 	bool try_acquire_queue_drain_lock(std::unique_lock<std::mutex> &r_lock);
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only seam, never bound in _bind_methods(): the hook runs inside
-	// process_queue_errors() after the queue-access lock is taken and before the first
-	// RetrieveErrorRecord() call, so a test can probe that lock from another thread.
+	// process_queue_errors() while the drain lock is held, just before that lock is
+	// released and the registered backends are asked to drain. A test can probe the
+	// lock from another thread; the hook does not imply an SDK read by this handler.
 	void _debug_set_queue_error_reader_hook_for_testing(const std::function<void()> &p_hook);
+	// Test-only seam, never bound in _bind_methods(): SDK record reads made by the
+	// diagnostics drain. Compare deltas; the backend's own counter is separate.
+	int _debug_diagnostics_error_record_read_count() const;
 #endif
 #endif
 
