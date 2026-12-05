@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="DSTools" inherits="RefCounted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Stateless helpers for editor and project tooling.
+	</brief_description>
+	<description>
+		[DSTools] groups small, GDScript-facing utilities that need no backend state, GPU resources, RID lifetimes or thread affinity. The first helper reports the VRAM footprint of an already-imported texture by reading its imported [code].ctex[/code] header, using the same format and mip-chain math as the Godot texture inspector. It does not decode the image data or require a rendering device.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="estimate_imported_texture_bytes" qualifiers="static">
+			<return type="int" />
+			<param index="0" name="source_res" type="String" />
+			<description>Returns the estimated VRAM footprint, in bytes, of the imported texture for the source image at [param source_res]. The value matches the "Memory" line Godot shows in the texture inspector: width multiplied by height multiplied by the format's bytes per pixel, shifted for 4-bpp compressed formats, then increased by roughly 1.333x for a full mip chain. Only the [code].ctex[/code] header is read; no image data is decoded and no rendering device is needed. Returns [code]0[/code] when the source has no readable [code].ctex[/code] artifact, uses an unsupported container (such as a layered texture array), or has a header this version cannot parse.</description>
+		</method>
+	</methods>
+</class>

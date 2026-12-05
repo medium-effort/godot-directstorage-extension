@@ -44,8 +44,27 @@ func after_each() -> void:
 		var zglob := ProjectSettings.globalize_path(_zip_to_clean)
 		if FileAccess.file_exists(zglob):
 			DirAccess.remove_absolute(zglob)
+		_cleanup_empty_backup_dir(CORE.DEFAULT_BACKUP_DIR)
 	Helpers.rm_dir_recursive(TEST_DIR)
 	Helpers.rm_dir_recursive(V5_DIR)
+
+
+func _cleanup_empty_backup_dir(dir_res: String) -> void:
+	var abs_dir := ProjectSettings.globalize_path(dir_res)
+	var da := DirAccess.open(abs_dir)
+	if da == null:
+		return
+	var files := da.get_files()
+	var dirs := da.get_directories()
+	if not dirs.is_empty():
+		return
+	for fn in files:
+		if fn != ".gdignore":
+			return
+	var gdignore := abs_dir.path_join(".gdignore")
+	if FileAccess.file_exists(gdignore):
+		DirAccess.remove_absolute(gdignore)
+	DirAccess.remove_absolute(abs_dir)
 
 
 func test_parameter_mapping() -> void:

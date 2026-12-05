@@ -28,9 +28,14 @@ const TARGET_VERSION := IMPORTER.FORMAT_VERSION
 const LAYERED_IMPORTER_VERSION := LAYERED_IMPORTER_SCRIPT.FORMAT_VERSION
 const SCHEMA := 1
 const SUPPORTED_EXTS := ["png", "jpg", "jpeg", "webp", "tga", "dds", "exr"]
-const SKIP_DIRS := [".godot", ".git", ".migration_backup"]
+const SKIP_DIRS := [".godot", ".git", ".migration_backup", ".dsgd_migration_backup"]
 const ADDON_TREE := "addons/directstorage_accelerator"
-const DEFAULT_BACKUP_DIR := "res://addons/directstorage_accelerator/.migration_backup"
+const DEFAULT_BACKUP_DIR := "res://.dsgd_migration_backup"
+const LEGACY_BACKUP_DIR := "res://addons/directstorage_accelerator/.migration_backup"
+## Derived cache for estimated_bytes, mirroring the import manifest's
+## disk-backed pattern: rebuild on miss/stale, prune entries no longer present.
+const FOOTPRINT_CACHE_PATH := "res://.godot/dsgd/footprint_cache.json"
+const FOOTPRINT_CACHE_SCHEMA := 1
 
 ## ZIPPacker.ZipAppend.APPEND_CREATE, duplicated as an int because naming the
 ## class here would make this whole file a parse error on an engine built
@@ -46,6 +51,14 @@ const ACTION_SKIP := 0
 const ACTION_VRAM_COMPRESSED := 1
 const ACTION_VRAM_UNCOMPRESSED := 2
 const ACTION_NORMAL_MAP := 3
+
+## Selection presets are checkbox defaults only. They never change importer
+## parameters, and small textures stay eligible and manually checkable.
+const PRESET_DROP_IN := 0
+const PRESET_SCENE_PREWARM := 1
+const PRESET_ALL_ELIGIBLE := 2
+const TIER_LARGE_BYTES := 16 * 1024 * 1024
+const TIER_MEDIUM_BYTES := 512 * 1024
 
 ## First 4 bytes of a readable .dstex file ("DTEX").
 const DSTEX_MAGIC := [0x44, 0x54, 0x45, 0x58]
@@ -294,7 +307,9 @@ static func _existing_ds_params(cp: ConfigFile) -> Dictionary:
 
 ## Maps Godot default texture parameters to DirectStorage parameters.
 ## Returns [mapped_dict_or_null, reason_string, is_eligible_bool].
-static func map_texture_params(params: Dictionary) -> Array:
+## Large Lossless textures (>= TIER_LARGE_BYTES) are promoted to DirectStorage
+## Uncompressed so 2D/mobile projects can stream heavy assets without BC7 padding.
+static func map_texture_params(params: Dictionary, estimated_bytes: int = 0) -> Array:
 	var mode := str(params.get("compress/mode", "2")).strip_edges()
 	var mapped := DS_DEFAULTS.duplicate()
 
@@ -319,8 +334,14 @@ static func map_texture_params(params: Dictionary) -> Array:
 		mapped["compression/mode"] = "0"
 		mapped["compression/high_quality"] = "true"
 		return [mapped, "VRAM Compressed (BPTC) -> DirectStorage VRAM Compressed (BC7 via compression/high_quality)", true]
-	elif mode in ["0", "1", "4"]:
-		var mode_name := "Lossless" if mode == "0" else ("Lossy" if mode == "1" else "Basis Universal")
+	elif mode == "0":
+		if estimated_bytes >= TIER_LARGE_BYTES:
+			mapped["compression/mode"] = "1"
+			mapped["compression/high_quality"] = "false"
+			return [mapped, "Large Lossless (>= 16 MiB) -> DirectStorage Uncompressed", true]
+		return [null, "Small/medium Lossless (< 16 MiB) - better kept on .ctex (override via Action)", false]
+	elif mode in ["1", "4"]:
+		var mode_name := "Lossy" if mode == "1" else "Basis Universal"
 		return [null, "Incompatible compress/mode=%s (%s) — requires default importer" % [mode, mode_name], false]
 
 	return [mapped, "Default DirectStorage parameters applied", true]
@@ -427,6 +448,113 @@ static func action_mode_for_entry(entry: Dictionary, action: int) -> String:
 
 
 # ==============================================================================
+# Footprint Tiers & Selection Presets
+# ==============================================================================
+
+## LARGE / MEDIUM / SMALL by estimated uncompressed VRAM footprint.
+static func recommendation_tier(bytes: int) -> String:
+	if bytes >= TIER_LARGE_BYTES:
+		return "LARGE"
+	if bytes >= TIER_MEDIUM_BYTES:
+		return "MEDIUM"
+	return "SMALL"
+
+
+static func _format_bytes(bytes: int) -> String:
+	if bytes >= 1024 * 1024:
+		return "%.1f MiB" % (float(bytes) / (1024.0 * 1024.0))
+	if bytes >= 1024:
+		return "%.0f KiB" % (float(bytes) / 1024.0)
+	return "%d B" % bytes
+
+
+## Column 2 note for an eligible row. Status/ineligibility reasons are composed
+## by the dialog and take precedence over this text.
+static func recommendation_note(bytes: int) -> String:
+	var size := _format_bytes(bytes)
+	match recommendation_tier(bytes):
+		"LARGE":
+			return "Recommended (%s) - benefits both load() and DSPreloader" % size
+		"MEDIUM":
+			return "Migrate if using DSPreloader (%s) - slower in plain load()" % size
+		_:
+			return "Keep .ctex (%s) - migrate only if batch-prewarmed" % size
+
+
+static func preset_auto_check_threshold(preset: int) -> int:
+	match preset:
+		PRESET_SCENE_PREWARM:
+			return TIER_MEDIUM_BYTES
+		PRESET_ALL_ELIGIBLE:
+			return 0
+		_:
+			return TIER_LARGE_BYTES
+
+
+static func should_auto_check(bytes: int, preset: int) -> bool:
+	return bytes >= preset_auto_check_threshold(preset)
+
+
+## The imported .ctex header gives the exact inspector footprint without decoding
+## the image. Sources that have not been imported yet fall back to file size.
+static func _estimate_footprint_bytes(src_res: String) -> int:
+	var bytes := 0
+	if ClassDB.class_exists("DSTools"):
+		bytes = int(DSTools.estimate_imported_texture_bytes(src_res))
+	if bytes <= 0:
+		var f := FileAccess.open(src_res, FileAccess.READ)
+		if f != null:
+			bytes = int(f.get_length())
+			f.close()
+	return maxi(bytes, 0)
+
+
+static func _blank_footprint_cache() -> Dictionary:
+	return {"schema": FOOTPRINT_CACHE_SCHEMA, "entries": {}}
+
+
+static func _load_footprint_cache() -> Dictionary:
+	if not FileAccess.file_exists(FOOTPRINT_CACHE_PATH):
+		return _blank_footprint_cache()
+	var f := FileAccess.open(FOOTPRINT_CACHE_PATH, FileAccess.READ)
+	if f == null:
+		return _blank_footprint_cache()
+	var text := f.get_as_text()
+	f.close()
+	var parsed: Variant = JSON.parse_string(text)
+	if not parsed is Dictionary:
+		return _blank_footprint_cache()
+	var cache := parsed as Dictionary
+	if int(cache.get("schema", -1)) != FOOTPRINT_CACHE_SCHEMA:
+		return _blank_footprint_cache()
+	if not cache.has("entries") or not cache["entries"] is Dictionary:
+		return _blank_footprint_cache()
+	return cache
+
+
+static func _save_footprint_cache(cache: Dictionary) -> void:
+	var err := _atomic_write_bytes(FOOTPRINT_CACHE_PATH, JSON.stringify(cache, "\t").to_utf8_buffer())
+	if err != OK:
+		push_warning("Migration: could not write footprint cache: %s" % error_string(err))
+
+
+## Cheap invalidation key: source/sidecar/artifact mtimes plus the destination
+## path. Reimports and migrations rewrite the sidecar or artifact, so a stale
+## estimate is never reused without a statistics pass over the texture.
+static func _footprint_cache_key(src_res: String, entry: Dictionary) -> String:
+	var src_mtime := FileAccess.get_modified_time(src_res)
+	var import_mtime := FileAccess.get_modified_time(src_res + ".import")
+	var artifact := ""
+	for d in entry.get("old_dests", []):
+		var dest := str(d)
+		var low := dest.to_lower()
+		if low.ends_with(".dstex") or low.ends_with(".ctex"):
+			artifact = "%s:%d" % [dest, FileAccess.get_modified_time(dest)]
+			break
+	return "%d|%d|%s" % [src_mtime, import_mtime, artifact]
+
+
+# ==============================================================================
 # Project Scanning & Asset Classification
 # ==============================================================================
 
@@ -441,9 +569,44 @@ static func _import_value_to_string(p_value: Variant) -> String:
 
 ## Scans the project from res:// and classifies every supported image file.
 ## Returns an array of entry dictionaries sorted alphabetically by source path.
+## Each entry carries estimated_bytes for the selection presets and tier notes.
 static func scan(excludes: Array = []) -> Array[Dictionary]:
 	var plan: Array[Dictionary] = []
 	_walk_dir("res://", excludes, plan)
+
+	var cache := _load_footprint_cache()
+	var cached_entries: Dictionary = cache.get("entries", {})
+	var used: Dictionary = {}
+	var dirty := false
+	for entry in plan:
+		var src := str(entry.get("source", ""))
+		used[src] = true
+		var key := _footprint_cache_key(src, entry)
+		var cached: Dictionary = cached_entries.get(src, {})
+		if cached.has("estimated_bytes") and str(cached.get("key", "")) == key:
+			entry["estimated_bytes"] = int(cached["estimated_bytes"])
+		else:
+			entry["estimated_bytes"] = _estimate_footprint_bytes(src)
+			cached_entries[src] = {"key": key, "estimated_bytes": int(entry["estimated_bytes"])}
+			dirty = true
+		if entry.has("_lossless_params"):
+			var lparams: Dictionary = entry["_lossless_params"]
+			entry.erase("_lossless_params")
+			var lres := map_texture_params(lparams, int(entry["estimated_bytes"]))
+			if bool(lres[2]):
+				entry["mode"] = "adopt"
+				entry["base_mode"] = "adopt"
+				entry["eligible"] = true
+				entry["reason"] = str(lres[1])
+				entry["mapped_params"] = lres[0]
+	for src in cached_entries.keys():
+		if not used.has(src):
+			cached_entries.erase(src)
+			dirty = true
+	if dirty:
+		cache["entries"] = cached_entries
+		_save_footprint_cache(cache)
+
 	plan.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
 		return str(a.get("source", "")) < str(b.get("source", ""))
 	)
@@ -592,7 +755,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 			var is_eligible: bool = mapped_res[2]
 
 			if not is_eligible:
-				plan.append({
+				var skip_entry := {
 					"source": src_res,
 					"mode": "skip",
 					"base_mode": "skip",
@@ -603,7 +766,10 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					"uid": uid,
 					"old_dests": old_dests,
 					"mapped_params": {},
-				})
+				}
+				if ext != "dds" and str(params.get("compress/mode", "2")).strip_edges() == "0":
+					skip_entry["_lossless_params"] = params
+				plan.append(skip_entry)
 			else:
 				plan.append({
 					"source": src_res,
@@ -694,7 +860,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 # ==============================================================================
 
 ## Creates a ZIP backup containing the exact original .import files and a manifest.json.
-## The backup is saved inside backup_dir (default: res://addons/directstorage_accelerator/.migration_backup).
+## The backup is saved inside backup_dir (default: res://.dsgd_migration_backup).
 static func create_zip_backup(entries_to_backup: Array, backup_dir: String = DEFAULT_BACKUP_DIR) -> Dictionary:
 	var abs_backup_dir := ProjectSettings.globalize_path(backup_dir)
 	if not DirAccess.dir_exists_absolute(abs_backup_dir):
@@ -784,17 +950,23 @@ static func create_zip_backup(entries_to_backup: Array, backup_dir: String = DEF
 	}
 
 
-## Lists all existing backup ZIP files in backup_dir, sorted newest first.
+## Lists all existing backup ZIP files in backup_dir (plus legacy addon backup dir
+## when using the default path), sorted newest first by backup filename.
 static func get_available_backups(backup_dir: String = DEFAULT_BACKUP_DIR) -> Array[String]:
+	var dirs: Array[String] = [backup_dir]
+	if backup_dir == DEFAULT_BACKUP_DIR and LEGACY_BACKUP_DIR != backup_dir:
+		dirs.append(LEGACY_BACKUP_DIR)
 	var out: Array[String] = []
-	var da := DirAccess.open(backup_dir)
-	if da == null:
-		return out
-	for fn in da.get_files():
-		if fn.ends_with(".zip") and fn.begins_with("backup_"):
-			out.append(backup_dir.path_join(fn))
-	out.sort()
-	out.reverse()
+	for dir_path in dirs:
+		var da := DirAccess.open(dir_path)
+		if da == null:
+			continue
+		for fn in da.get_files():
+			if fn.ends_with(".zip") and fn.begins_with("backup_"):
+				out.append(dir_path.path_join(fn))
+	out.sort_custom(func(a: String, b: String) -> bool:
+		return a.get_file() > b.get_file()
+	)
 	return out
 
 

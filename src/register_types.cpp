@@ -22,6 +22,7 @@
 #include "integration/ds_resource_format_loader.h"
 #include "integration/ds_texture_cache.h"
 #include "integration/ds_texture_owner.h"
+#include "tools/ds_tools.h"
 
 #include <gdextension_interface.h>
 #include <godot_cpp/classes/engine.hpp>
@@ -144,6 +145,7 @@ void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_lev
 	ClassDB::register_class<GDeflateDecompressor>();
 	ClassDB::register_class<DSTex>();
 	ClassDB::register_class<DSPkg>();
+	ClassDB::register_class<DSTools>();
 	ClassDB::register_class<DSTextureCache>();
 	ClassDB::register_class<DSResourceFormatLoader>();
 	// Internal helper (not exposed to scripting): lifetime owner for device

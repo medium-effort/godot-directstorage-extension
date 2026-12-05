@@ -764,6 +764,7 @@ project_sources = (
     Glob("src/compression/*.cpp") +
     Glob("src/formats/*.cpp") +
     Glob("src/integration/*.cpp") +
+    Glob("src/tools/*.cpp") +
     Glob("src/platform/fallback/*.cpp")
 )
 thirdparty_sources = (

@@ -11,7 +11,17 @@ To unlock DirectStorage's batched GPU DMA path, you need **one minimal change** 
 
 ## When to Replace `load()` vs. Keep Vanilla `.ctex`
 
-Because the migration tool currently selects all eligible textures by default, avoid migrating every small UI/icon texture blindly:
+The migration tool uses selection presets instead of checking every eligible texture. The default **Drop-in load()** preset checks only textures at or above 16 MiB, because unmodified `ResourceLoader.load()` calls are much slower on small and medium DirectStorage textures. **Scene Prewarm** checks textures at or above 512 KiB once scene loads use `DSPreloader`, and **All Eligible** checks everything. Small textures stay eligible and manually checkable under every preset.
+
+| Preset | Auto-checks | Use when |
+| :--- | :--- | :--- |
+| **Drop-in load() (No Code Changes)** (default) | Estimated VRAM footprint >= 16 MiB | Scene loads still go through `ResourceLoader.load()` |
+| **Scene Prewarm (DSPreloader)** | Estimated VRAM footprint >= 512 KiB | Scene loads go through `DSPreloader.prewarm_scene_async()` |
+| **All Eligible** | Every eligible texture | Prioritizing GDeflate disk compression, or packing all textures into `textures.dspkg` with `DSPreloader` |
+
+The footprint is read from the already-imported texture header, so it matches the memory size shown in Godot's texture inspector. Each eligible row also shows a recommendation: large textures benefit both `load()` and `DSPreloader`, medium textures need `DSPreloader` to win, and small textures are usually best kept as `.ctex` unless batch-prewarmed.
+
+Avoid migrating every small UI/icon texture blindly:
 
 | Asset / Scene Profile | What to Do | Why (Measured vs. Vanilla `load()`) |
 | :--- | :--- | :--- |

@@ -40,6 +40,7 @@ project/addons/directstorage_accelerator/bin/.versions/
 project/addons/directstorage_accelerator/bin/.pending.json
 project/addons/directstorage_accelerator/bin/.runtime.json
 # Migration tool backup archive folder (contains user .import backups and .gdignore).
+project/.dsgd_migration_backup/
 project/addons/directstorage_accelerator/.migration_backup/
 
 # ==============================================================================

@@ -19,6 +19,12 @@ extends Window
 const CORE = preload("res://addons/directstorage_accelerator/tools/ds_migration_core.gd")
 
 const BATCH_SIZE := 50
+const COL_ASSET := 0
+const COL_SIZE := 1
+const COL_ACTION := 2
+## Hover must settle before the detail panel changes; fast mouse movement
+## across the tree should not flash unrelated rows in the panel.
+const DETAIL_HOVER_DELAY_SEC := 0.3
 ## ConfirmationDialog modes: the dialog is shared by the restore confirmation and
 ## the "restart the editor" prompt that follows a committed restore.
 const CONFIRM_RESTORE := "restore"
@@ -34,12 +40,20 @@ const ACTION_LABELS := [
 	"Migrate - Normal Map",
 ]
 
+const PRESET_HINTS := [
+	"Checks >= 16 MiB (safe for load()). Use Scene Prewarm + DSPreloader for 2x-3.5x speedups.",
+	"Checks >= 512 KiB for DSPreloader batch prewarming; tiny UI/icon sprites stay .ctex.",
+	"Checks every eligible texture. Best when prioritizing GDeflate disk compression and full textures.dspkg packing with DSPreloader.",
+]
+
 @onready var _background: Panel = $Background
 @onready var _layout: VBoxContainer = $Layout
 
 # Controls
 @onready var _filter_edit: LineEdit = %FilterEdit
 @onready var _status_filter_option: OptionButton = %StatusFilterOption
+@onready var _preset_option: OptionButton = %PresetOption
+@onready var _preset_hint_label: Label = %PresetHintLabel
 @onready var _select_all_button: Button = %SelectAllButton
 @onready var _deselect_all_button: Button = %DeselectAllButton
 @onready var _expand_all_button: Button = %ExpandAllButton
@@ -51,6 +65,9 @@ const ACTION_LABELS := [
 
 @onready var _content_split: VSplitContainer = %ContentSplit
 @onready var _asset_tree: Tree = %AssetTree
+@onready var _detail_header: PanelContainer = %DetailHeader
+@onready var _detail_title: Label = %DetailTitle
+@onready var _detail_body: RichTextLabel = %DetailBody
 @onready var _summary_label: Label = %SummaryLabel
 @onready var _auto_delete_check: CheckBox = %AutoDeleteCheck
 
@@ -67,6 +84,7 @@ const ACTION_LABELS := [
 
 var _plan: Array[Dictionary] = []
 var _file_items: Array[TreeItem] = []
+var _preset_index := CORE.PRESET_DROP_IN
 var _is_busy := false
 var _pending_restore_zip := ""
 ## Which action the shared confirmation dialog is confirming (CONFIRM_*).
@@ -81,6 +99,10 @@ var _popup_action_applied := false
 var _is_scrolling := false
 var _popup_just_closed_time: int = 0
 var _popup_just_opened_time: int = 0
+var _hover_candidate: TreeItem = null
+var _hover_item: TreeItem = null
+var _hover_elapsed := 0.0
+var _suppress_item_selected := false
 
 
 func _ready() -> void:
@@ -100,8 +122,10 @@ func _ready() -> void:
 
 	_filter_edit.text_changed.connect(_on_filter_changed)
 	_status_filter_option.item_selected.connect(_on_status_filter_selected)
+	_preset_option.item_selected.connect(_on_preset_selected)
 
 	_asset_tree.item_edited.connect(_on_tree_item_edited)
+	_asset_tree.item_selected.connect(_on_asset_item_selected)
 	_asset_tree.custom_popup_edited.connect(_on_tree_custom_popup_edited)
 	_asset_tree.gui_input.connect(_on_tree_gui_input)
 	for child in _asset_tree.get_children(true):
@@ -112,6 +136,7 @@ func _ready() -> void:
 	_confirm_dialog.confirmed.connect(_on_confirm_dialog_confirmed)
 	_confirm_dialog.canceled.connect(_on_confirm_dialog_canceled)
 
+	_setup_preset_options()
 	_setup_tree_columns()
 	_setup_status_options()
 	_setup_action_popup()
@@ -132,13 +157,14 @@ func _on_close_requested() -> void:
 func _setup_tree_columns() -> void:
 	_asset_tree.columns = 3
 	_asset_tree.column_titles_visible = true
-	_asset_tree.set_column_title(0, "Asset / Directory")
-	_asset_tree.set_column_title(1, "Action")
-	_asset_tree.set_column_title(2, "Details")
-	_asset_tree.set_column_expand(0, true)
-	_asset_tree.set_column_expand(1, false)
-	_asset_tree.set_column_custom_minimum_width(1, 260)
-	_asset_tree.set_column_expand(2, true)
+	_asset_tree.set_column_title(COL_ASSET, "Asset / Directory")
+	_asset_tree.set_column_title(COL_SIZE, "Size")
+	_asset_tree.set_column_title(COL_ACTION, "Action")
+	_asset_tree.set_column_expand(COL_ASSET, true)
+	_asset_tree.set_column_expand(COL_SIZE, false)
+	_asset_tree.set_column_custom_minimum_width(COL_SIZE, 90)
+	_asset_tree.set_column_expand(COL_ACTION, false)
+	_asset_tree.set_column_custom_minimum_width(COL_ACTION, 270)
 
 
 func _setup_status_options() -> void:
@@ -149,6 +175,161 @@ func _setup_status_options() -> void:
 	_status_filter_option.add_item("Upgrade Only", 3)
 	_status_filter_option.add_item("Up to Date Only", 4)
 	_status_filter_option.add_item("Skipped Only", 5)
+
+
+func _setup_preset_options() -> void:
+	_preset_option.clear()
+	_preset_option.add_item("Drop-in load() (No Code Changes)", CORE.PRESET_DROP_IN)
+	_preset_option.add_item("Scene Prewarm (DSPreloader)", CORE.PRESET_SCENE_PREWARM)
+	_preset_option.add_item("All Eligible", CORE.PRESET_ALL_ELIGIBLE)
+	_preset_option.selected = CORE.PRESET_DROP_IN
+	_preset_index = CORE.PRESET_DROP_IN
+	_set_preset_hint(PRESET_HINTS[CORE.PRESET_DROP_IN])
+
+
+func _set_preset_hint(hint: String) -> void:
+	_preset_hint_label.text = hint
+	_preset_hint_label.tooltip_text = hint
+	_preset_option.tooltip_text = hint
+
+
+func _detail_counts(item: TreeItem) -> Dictionary:
+	if item == null:
+		return {"total": 0, "checked": 0}
+	var meta: Dictionary = item.get_metadata(0)
+	if not meta.get("is_dir", false):
+		var entry: Dictionary = meta.get("entry", {})
+		if not bool(entry.get("eligible", false)):
+			return {"total": 0, "checked": 0}
+		return {"total": 1, "checked": 1 if item.is_checked(0) else 0}
+	var total := 0
+	var checked := 0
+	var child := item.get_first_child()
+	while child != null:
+		var counts := _detail_counts(child)
+		total += int(counts["total"])
+		checked += int(counts["checked"])
+		child = child.get_next()
+	return {"total": total, "checked": checked}
+
+
+func _on_asset_item_selected() -> void:
+	if _suppress_item_selected:
+		return
+	# Tree.item_selected has no arguments in Godot 4.7; read the selection.
+	var selected := _asset_tree.get_selected()
+	_hover_item = selected
+	_hover_candidate = selected
+	_hover_elapsed = 0.0
+	_update_detail_panel(selected)
+
+
+func _process(delta: float) -> void:
+	if not visible or not is_node_ready():
+		return
+	var pos := _asset_tree.get_local_mouse_position()
+	var in_tree := Rect2(Vector2.ZERO, _asset_tree.size).has_point(pos)
+	_update_hover_detail(_asset_tree.get_item_at_position(pos) if in_tree else null, delta)
+
+
+func _update_hover_detail(item: TreeItem, delta: float) -> void:
+	# While the action popup is open the pointer is over the menu, not the row
+	# the user is editing. Keep the details and selection on that row.
+	if _action_popup != null and _action_popup.visible:
+		return
+	if item != _hover_candidate:
+		_hover_candidate = item
+		_hover_elapsed = 0.0
+		return
+	if item == null:
+		return
+	_hover_elapsed += delta
+	if _hover_elapsed >= DETAIL_HOVER_DELAY_SEC and item != _hover_item:
+		_hover_item = item
+		_update_detail_panel(item)
+
+
+## Hover-driven details should also move the tree cursor, but selecting an
+## item that is already selected (or emitting item_selected back into the
+## hover handler) would just reset the debounce for no visible change.
+func _select_item_without_echo(item: TreeItem) -> void:
+	if item == null or not item.is_selectable(0):
+		return
+	if _asset_tree.get_selected() == item:
+		return
+	_suppress_item_selected = true
+	_asset_tree.set_selected(item, 0)
+	_suppress_item_selected = false
+
+
+func _update_detail_panel(item: TreeItem) -> void:
+	if item == null:
+		_detail_title.text = "No selection"
+		_detail_body.text = "Select a texture or folder in the tree to see its migration details."
+		return
+
+	# Selection is part of the same update as the panel text. Doing it later in
+	# the hover handler made the tree cursor visibly lag the detail text.
+	_select_item_without_echo(item)
+
+	var meta: Dictionary = item.get_metadata(0)
+	if meta.get("is_dir", false):
+		var path := str(meta.get("path", "res://"))
+		var counts := _detail_counts(item)
+		_detail_title.text = path.get_file() if path != "res://" else "res://"
+		_detail_body.text = "Folder: %s\nEligible: %d\nSelected: %d" % [
+			path, int(counts["total"]), int(counts["checked"])
+		]
+		return
+
+	var entry: Dictionary = meta.get("entry", {})
+	var src := str(entry.get("source", ""))
+	var bytes := int(entry.get("estimated_bytes", 0))
+	var eligible := bool(entry.get("eligible", false))
+	var mode := str(entry.get("mode", "skip"))
+	var reason := str(entry.get("detail_reason", entry.get("reason", "")))
+	var lines: Array[String] = []
+	if eligible:
+		lines.append("Recommendation: %s" % CORE.recommendation_note(bytes))
+		lines.append("Action: %s" % item.get_text(COL_ACTION))
+		if not reason.is_empty():
+			var format_desc := reason.split(" -> ")[0]
+			lines.append("Current format: %s" % format_desc)
+	else:
+		if mode == "up_to_date":
+			lines.append("Status: Already using DirectStorage")
+		else:
+			lines.append("Status: Not eligible for migration")
+		if not reason.is_empty():
+			lines.append("Reason: %s" % reason)
+	lines.append("Path: %s" % src)
+	var uid := str(entry.get("uid", ""))
+	if not uid.is_empty():
+		lines.append("UID: %s" % uid)
+
+	_detail_title.text = src.get_file()
+	_detail_body.text = "\n".join(PackedStringArray(lines))
+
+
+func _on_preset_selected(idx: int) -> void:
+	_preset_index = idx
+	if idx >= 0 and idx < PRESET_HINTS.size():
+		_set_preset_hint(PRESET_HINTS[idx])
+	_apply_preset_selection()
+
+
+func _apply_preset_selection() -> void:
+	for item in _file_items:
+		var meta: Dictionary = item.get_metadata(0)
+		if meta.get("is_dir", false):
+			continue
+		var entry: Dictionary = meta.get("entry", {})
+		var eligible := bool(entry.get("eligible", false))
+		var checked := eligible and CORE.should_auto_check(int(entry.get("estimated_bytes", 0)), _preset_index)
+		item.set_checked(0, checked)
+		item.set_indeterminate(0, false)
+	_update_folder_check_states(_asset_tree.get_root())
+	_update_summary_and_actions()
 
 
 # ==============================================================================
@@ -184,6 +365,10 @@ func _apply_editor_theme_look() -> void:
 		_layout.offset_right = -dialog_style.get_margin(SIDE_RIGHT)
 		_layout.offset_bottom = -dialog_style.get_margin(SIDE_BOTTOM)
 
+	var header_style: StyleBox = editor_theme.get_stylebox("title_button_normal", "Tree")
+	if header_style != null:
+		_detail_header.add_theme_stylebox_override("panel", header_style)
+
 
 func _strip_editor_theme() -> void:
 	theme = null
@@ -193,6 +378,7 @@ func _strip_editor_theme() -> void:
 	if _action_popup != null:
 		_action_popup.theme = null
 	_background.remove_theme_stylebox_override("panel")
+	_detail_header.remove_theme_stylebox_override("panel")
 
 
 func _notification(what: int) -> void:
@@ -273,57 +459,63 @@ func _rebuild_tree() -> void:
 		# Create file item
 		var file_name := parts[parts.size() - 1]
 		var file_item := _asset_tree.create_item(parent_item)
-		file_item.set_cell_mode(0, TreeItem.CELL_MODE_CHECK)
-		file_item.set_text(0, file_name)
-		file_item.set_icon(0, _get_file_icon(file_name.get_extension()))
-		file_item.set_tooltip_text(0, src_res)
-		file_item.set_metadata(0, {"is_dir": false, "entry": entry})
+		file_item.set_cell_mode(COL_ASSET, TreeItem.CELL_MODE_CHECK)
+		var est_bytes := int(entry.get("estimated_bytes", 0))
+		var eligible: bool = entry.get("eligible", false)
+		file_item.set_text(COL_ASSET, file_name)
+		file_item.set_icon(COL_ASSET, _get_file_icon(file_name.get_extension()))
+		if eligible:
+			file_item.set_tooltip_text(COL_ASSET, "%s\n%s" % [src_res, CORE.recommendation_note(est_bytes)])
+		else:
+			file_item.set_tooltip_text(COL_ASSET, src_res)
+		file_item.set_metadata(COL_ASSET, {"is_dir": false, "entry": entry})
 		_file_items.append(file_item)
 
+		file_item.set_cell_mode(COL_SIZE, TreeItem.CELL_MODE_STRING)
+		file_item.set_editable(COL_SIZE, false)
+		file_item.set_text_alignment(COL_SIZE, HORIZONTAL_ALIGNMENT_RIGHT)
+		file_item.set_text(COL_SIZE, CORE._format_bytes(est_bytes) if est_bytes > 0 or eligible else "")
+
 		var mode: String = entry.get("mode", "skip")
-		var eligible: bool = entry.get("eligible", false)
 		var reason: String = entry.get("reason", "")
 		var iver: int = entry.get("importer_version", 0)
 
 		if mode == "up_to_date":
-			file_item.set_cell_mode(1, TreeItem.CELL_MODE_STRING)
-			file_item.set_text(1, "Up to date (DirectStorage Texture)")
-			file_item.set_editable(1, false)
-			file_item.set_text(2, "Valid .dstex artifact verified")
-			file_item.set_checked(0, false)
-			file_item.set_editable(0, false)
-			file_item.set_selectable(0, false)
+			file_item.set_cell_mode(COL_ACTION, TreeItem.CELL_MODE_STRING)
+			file_item.set_text(COL_ACTION, "Up to date (DirectStorage Texture)")
+			file_item.set_editable(COL_ACTION, false)
+			file_item.set_checked(COL_ASSET, false)
+			file_item.set_editable(COL_ASSET, false)
+			file_item.set_selectable(COL_ASSET, false)
 			var disabled_color := Color(1, 1, 1, 0.4)
-			file_item.set_custom_color(0, disabled_color)
-			file_item.set_custom_color(1, disabled_color)
-			file_item.set_custom_color(2, disabled_color)
+			file_item.set_custom_color(COL_ASSET, disabled_color)
+			file_item.set_custom_color(COL_SIZE, disabled_color)
+			file_item.set_custom_color(COL_ACTION, disabled_color)
 		else:
 			# Interactive Custom Dropdown Button (CELL_MODE_CUSTOM)
-			file_item.set_cell_mode(1, TreeItem.CELL_MODE_CUSTOM)
-			file_item.set_custom_as_button(1, true)
-			file_item.set_editable(1, true)
-			file_item.set_tooltip_text(1, "Click to choose migration action")
+			file_item.set_cell_mode(COL_ACTION, TreeItem.CELL_MODE_CUSTOM)
+			file_item.set_custom_as_button(COL_ACTION, true)
+			file_item.set_editable(COL_ACTION, true)
+			file_item.set_tooltip_text(COL_ACTION, "Click to choose migration action")
 
 			var action_idx := 0
 			if eligible:
 				var mapped_params: Dictionary = entry.get("mapped_params", {})
 				action_idx = CORE.action_for_params(mapped_params)
 
-				file_item.set_text(1, ACTION_LABELS[action_idx])
-				file_item.set_checked(0, true)
-				file_item.set_editable(0, true)
-				file_item.set_selectable(0, true)
-				file_item.set_text(2, reason)
+				file_item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
+				file_item.set_checked(COL_ASSET, CORE.should_auto_check(est_bytes, _preset_index))
+				file_item.set_editable(COL_ASSET, true)
+				file_item.set_selectable(COL_ASSET, true)
 			else:
 				action_idx = 0 # Skip
-				file_item.set_text(1, ACTION_LABELS[action_idx])
-				file_item.set_checked(0, false)
-				file_item.set_editable(0, false)
-				file_item.set_selectable(0, true)
-				file_item.set_text(2, reason)
+				file_item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
+				file_item.set_checked(COL_ASSET, false)
+				file_item.set_editable(COL_ASSET, false)
+				file_item.set_selectable(COL_ASSET, true)
 				var disabled_color := Color(1, 1, 1, 0.4)
-				file_item.set_custom_color(0, disabled_color)
-				file_item.set_custom_color(2, disabled_color)
+				file_item.set_custom_color(COL_ASSET, disabled_color)
+				file_item.set_custom_color(COL_SIZE, disabled_color)
 
 	_update_folder_check_states(root_item)
 	_apply_filters()
@@ -359,7 +551,7 @@ func _apply_filters() -> void:
 		var meta: Dictionary = file_item.get_metadata(0)
 		var entry: Dictionary = meta.get("entry", {})
 		var src_path := str(entry.get("source", "")).to_lower()
-		var file_name := file_item.get_text(0).to_lower()
+		var file_name := src_path.get_file()
 		var mode: String = entry.get("mode", "skip")
 		var eligible: bool = entry.get("eligible", false)
 
@@ -441,11 +633,11 @@ func _on_tree_gui_input(event: InputEvent) -> void:
 
 	# Left mouse button click directly on action cell
 	if mb.button_index == MOUSE_BUTTON_LEFT and mb.is_pressed():
-		var m_pos := _asset_tree.get_local_mouse_position()
+		var m_pos := mb.position
 		var clicked_item := _asset_tree.get_item_at_position(m_pos)
 		var clicked_col := _asset_tree.get_column_at_position(m_pos)
 
-		if clicked_item != null and clicked_col == 1:
+		if clicked_item != null and clicked_col == COL_ACTION:
 			var meta: Dictionary = clicked_item.get_metadata(0)
 			if not meta.get("is_dir", false):
 				_asset_tree.accept_event()
@@ -454,7 +646,7 @@ func _on_tree_gui_input(event: InputEvent) -> void:
 
 func _on_tree_custom_popup_edited(_arrow_clicked: bool) -> void:
 	var item := _asset_tree.get_edited()
-	if item != null and _asset_tree.get_edited_column() == 1:
+	if item != null and _asset_tree.get_edited_column() == COL_ACTION:
 		var meta: Dictionary = item.get_metadata(0)
 		if not meta.get("is_dir", false):
 			_toggle_or_open_popup_for_item(item)
@@ -516,7 +708,7 @@ func _open_action_popup_for_item(item: TreeItem) -> void:
 	_popup_just_opened_time = Time.get_ticks_msec()
 
 	# Position popup right below the cell relative to Window parent
-	var cell_rect := _asset_tree.get_item_area_rect(item, 1)
+	var cell_rect := _asset_tree.get_item_area_rect(item, COL_ACTION)
 	var local_pos := Vector2i(_asset_tree.global_position) + Vector2i(int(cell_rect.position.x), int(cell_rect.position.y + cell_rect.size.y))
 	var popup_size := Vector2i(int(cell_rect.size.x), 0)
 
@@ -560,7 +752,7 @@ func _deferred_check_quick_switch() -> void:
 	var clicked_item := _asset_tree.get_item_at_position(m_pos)
 	var clicked_col := _asset_tree.get_column_at_position(m_pos)
 
-	if clicked_item != null and clicked_col == 1 and clicked_item != closing_item:
+	if clicked_item != null and clicked_col == COL_ACTION and clicked_item != closing_item:
 		var meta: Dictionary = clicked_item.get_metadata(0)
 		if not meta.get("is_dir", false):
 			_open_action_popup_for_item(clicked_item)
@@ -598,26 +790,27 @@ func _on_tree_item_edited() -> void:
 			if not bool(entry.get("eligible", false)) and item.is_checked(0):
 				item.set_checked(0, false)
 		_update_folder_check_states(_asset_tree.get_root())
+		_set_preset_hint("Custom selection (modified manually). Re-select a preset to reset.")
 		_update_summary_and_actions()
 
-	elif col == 1:
+	elif col == COL_ACTION:
 		# Action cell clicked!
 		if not meta.get("is_dir", false):
 			_toggle_or_open_popup_for_item(item)
 
 
 func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int) -> void:
-	item.set_text(1, ACTION_LABELS[action_idx])
+	item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
 	match action_idx:
 		CORE.ACTION_SKIP: # Skip (Keep Texture2D)
 			entry["eligible"] = false
 			entry["mode"] = "skip"
 			item.set_checked(0, false)
 			item.set_editable(0, false)
-			item.set_text(2, "Skipped by user (kept on default texture importer)")
+			entry["detail_reason"] = "Skipped by user (kept on default texture importer)"
 			var disabled_color := Color(1, 1, 1, 0.4)
-			item.set_custom_color(0, disabled_color)
-			item.set_custom_color(2, disabled_color)
+			item.set_custom_color(COL_ASSET, disabled_color)
+			item.set_custom_color(COL_SIZE, disabled_color)
 
 		CORE.ACTION_VRAM_COMPRESSED: # Migrate: VRAM Compressed
 			entry["eligible"] = true
@@ -625,9 +818,9 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_VRAM_COMPRESSED)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
-			item.set_text(2, "VRAM Compressed (BC/S3TC) -> compression/mode=0")
-			item.clear_custom_color(0)
-			item.clear_custom_color(2)
+			entry["detail_reason"] = "VRAM Compressed (BC/S3TC) -> compression/mode=0"
+			item.clear_custom_color(COL_ASSET)
+			item.clear_custom_color(COL_SIZE)
 
 		CORE.ACTION_VRAM_UNCOMPRESSED: # Migrate: VRAM Uncompressed
 			entry["eligible"] = true
@@ -635,9 +828,9 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_VRAM_UNCOMPRESSED)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
-			item.set_text(2, "VRAM Uncompressed -> compression/mode=1")
-			item.clear_custom_color(0)
-			item.clear_custom_color(2)
+			entry["detail_reason"] = "VRAM Uncompressed -> compression/mode=1"
+			item.clear_custom_color(COL_ASSET)
+			item.clear_custom_color(COL_SIZE)
 
 		CORE.ACTION_NORMAL_MAP: # Migrate: Normal Map
 			entry["eligible"] = true
@@ -645,9 +838,9 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_NORMAL_MAP)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
-			item.set_text(2, "Normal Map -> compress/normal_map=1, compression/color_space=0")
-			item.clear_custom_color(0)
-			item.clear_custom_color(2)
+			entry["detail_reason"] = "Normal Map -> compress/normal_map=1, compression/color_space=0"
+			item.clear_custom_color(COL_ASSET)
+			item.clear_custom_color(COL_SIZE)
 
 
 func _set_dir_checked_recursive(item: TreeItem, checked: bool) -> void:
@@ -718,6 +911,7 @@ func _on_select_all_pressed() -> void:
 			item.set_checked(0, false)
 			item.set_indeterminate(0, false)
 	_update_folder_check_states(_asset_tree.get_root())
+	_set_preset_hint("Custom selection (all eligible). Re-select a preset to reset.")
 	_update_summary_and_actions()
 
 
@@ -726,6 +920,7 @@ func _on_deselect_all_pressed() -> void:
 		item.set_checked(0, false)
 		item.set_indeterminate(0, false)
 	_update_folder_check_states(_asset_tree.get_root())
+	_set_preset_hint("Custom selection (none selected). Re-select a preset to reset.")
 	_update_summary_and_actions()
 
 
@@ -788,6 +983,7 @@ func _update_summary_and_actions() -> void:
 	]
 	_migrate_button.text = "Migrate Selected (%d)" % selected_count
 	_migrate_button.disabled = (_is_busy or selected_count == 0)
+	_update_detail_panel(_asset_tree.get_selected())
 
 
 # ==============================================================================
