@@ -172,6 +172,12 @@ static func _create_slicer() -> Object:
 	return ClassDB.instantiate(&"DSSceneSlicer")
 
 
+static func _create_pso_warmer() -> Object:
+	if not ClassDB.class_exists(&"DSPsoWarmer"):
+		return null
+	return ClassDB.instantiate(&"DSPsoWarmer")
+
+
 static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: SceneTree) -> void:
 	var prog: Array = [0.0]
 	while not task.is_done():
@@ -501,8 +507,85 @@ static func add_child_to_node_async(
 		await tree.process_frame
 
 
+## Frame-budgeted offscreen GPU pipeline/PSO warmup for one or more [PackedScene]s.
+## Scans unique material/shader/vertex-format/particle permutations without
+## instantiating the scenes and renders small probes across frames into an
+## isolated [SubViewport] matching [param host]'s viewport flags.
+static func warm_scene_pipelines_async(
+	host: Node,
+	scenes: Array[PackedScene],
+	budget_usec: int = 4000,
+	force: bool = false,
+	max_probes_per_frame: int = 4,
+	environment_override: Environment = null
+) -> Dictionary:
+	var empty_stats := {
+		"ok": false,
+		"permutations": 0,
+		"frames": 0,
+		"elapsed_ms": 0.0,
+		"max_frame_ms": 0.0,
+		"skipped_from_cache": false,
+	}
+	if host == null or not host.is_inside_tree():
+		return empty_stats
+	var tree: SceneTree = _get_scene_tree()
+	var warmer: Object = _create_pso_warmer()
+	if tree == null or warmer == null:
+		return empty_stats
+
+	var t0: int = Time.get_ticks_usec()
+	warmer.set("max_probes_per_frame", clampi(max_probes_per_frame, 1, 8))
+	if environment_override != null:
+		warmer.set("environment_override", environment_override)
+	if not bool(warmer.call("start", host, scenes, force)):
+		return empty_stats
+
+	if bool(warmer.call("is_done")):
+		return {
+			"ok": true,
+			"permutations": int(warmer.call("get_permutation_count")),
+			"frames": 0,
+			"elapsed_ms": float(Time.get_ticks_usec() - t0) / 1000.0,
+			"max_frame_ms": 0.0,
+			"skipped_from_cache": bool(warmer.call("was_skipped_from_cache")),
+		}
+
+	var frames: int = 0
+	var max_frame_ms: float = 0.0
+	var prev_usec: int = Time.get_ticks_usec()
+	while not bool(warmer.call("is_done")) and int(warmer.call("get_phase")) != 0:
+		if not is_instance_valid(host) or not host.is_inside_tree():
+			warmer.call("cancel")
+			break
+		var done_now: bool = bool(warmer.call("tick", budget_usec))
+		if not done_now:
+			await tree.process_frame
+		var now_usec: int = Time.get_ticks_usec()
+		var step_ms: float = float(now_usec - prev_usec) / 1000.0
+		prev_usec = now_usec
+		frames += 1
+		max_frame_ms = maxf(max_frame_ms, step_ms)
+		if done_now:
+			break
+
+	if is_instance_valid(host) and host.is_inside_tree():
+		await tree.process_frame
+
+	return {
+		"ok": bool(warmer.call("is_done")),
+		"permutations": int(warmer.call("get_permutation_count")),
+		"frames": frames,
+		"elapsed_ms": float(Time.get_ticks_usec() - t0) / 1000.0,
+		"max_frame_ms": max_frame_ms,
+		"skipped_from_cache": bool(warmer.call("was_skipped_from_cache")),
+	}
+
+
 ## Full 3-phase frame-budgeted mount (time-sliced instantiation, depth-aware
 ## progressive attach, and optional capped reveal) for a [PackedScene].
+## When [param warm_pso] is [code]true[/code], runs [method warm_scene_pipelines_async]
+## first to pre-compile GPU driver pipelines before mounting.
 ## Falls back to synchronous instantiate + [method Node.add_child] when small
 ## or unsupported.
 static func mount_scene_async(
@@ -511,10 +594,16 @@ static func mount_scene_async(
 	budget_usec: int = 4000,
 	staged_reveal: bool = false,
 	max_slice_depth: int = 4,
-	max_reveals_per_tick: int = 2
+	max_reveals_per_tick: int = 2,
+	warm_pso: bool = false
 ) -> Node:
 	if parent == null or packed == null:
 		return null
+	if warm_pso and parent.is_inside_tree():
+		var warm_scenes: Array[PackedScene] = [packed]
+		await warm_scene_pipelines_async(parent, warm_scenes, budget_usec, false)
+		if not is_instance_valid(parent) or not parent.is_inside_tree():
+			return null
 	var tree: SceneTree = _get_scene_tree()
 	var st: SceneState = packed.get_state()
 	if (

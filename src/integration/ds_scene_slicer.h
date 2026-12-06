@@ -144,7 +144,7 @@ private:
 	static int64_t _count_scene_nodes(const Ref<SceneState> &p_state, int p_depth = 0);
 	static bool _is_node_path_property(Node *p_node, const StringName &p_prop_name, const Variant &p_val);
 
-	Variant _remap_local_resource(const Variant &p_value, InstFrame &p_frame);
+	Variant _remap_local_resource(const Variant &p_value, InstFrame &p_frame, int p_depth = 0);
 	bool _step_instantiate(int64_t p_start_usec, int64_t p_budget);
 	bool _prepare_attach_from_root(Node *p_target_parent, Node *p_root);
 	void _collect_parked_branches(Node *p_parent, int32_t p_depth);

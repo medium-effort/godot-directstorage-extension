@@ -210,7 +210,10 @@ bool DSSceneSlicer::_is_node_path_property(Node *p_node, const StringName &p_pro
 	return false;
 }
 
-Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &p_frame) {
+Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &p_frame, int p_depth) {
+	if (p_depth >= 16) {
+		return p_value;
+	}
 	if (p_value.get_type() == Variant::OBJECT) {
 		Ref<Resource> res = p_value;
 		if (res.is_null() || !res->is_local_to_scene()) {
@@ -233,8 +236,9 @@ Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &
 		Array src = p_value;
 		Array dup = src.duplicate();
 		for (int64_t i = 0; i < dup.size(); ++i) {
-			if (dup[i].get_type() == Variant::OBJECT) {
-				dup[i] = _remap_local_resource(dup[i], p_frame);
+			const Variant::Type elem_type = dup[i].get_type();
+			if (elem_type == Variant::OBJECT || elem_type == Variant::ARRAY || elem_type == Variant::DICTIONARY) {
+				dup[i] = _remap_local_resource(dup[i], p_frame, p_depth + 1);
 			}
 		}
 		return dup;
@@ -246,8 +250,9 @@ Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &
 		for (int64_t i = 0; i < keys.size(); ++i) {
 			Variant k = keys[i];
 			Variant v = dup[k];
-			if (v.get_type() == Variant::OBJECT) {
-				dup[k] = _remap_local_resource(v, p_frame);
+			const Variant::Type val_type = v.get_type();
+			if (val_type == Variant::OBJECT || val_type == Variant::ARRAY || val_type == Variant::DICTIONARY) {
+				dup[k] = _remap_local_resource(v, p_frame, p_depth + 1);
 			}
 		}
 		return dup;
@@ -666,16 +671,18 @@ void DSSceneSlicer::_collect_parked_branches(Node *p_parent, int32_t p_depth) {
 }
 
 bool DSSceneSlicer::_prepare_attach_from_root(Node *p_target_parent, Node *p_root) {
-	pending = memnew(Node);
-	pending->set_name("DSSceneSlicerPending");
-
 	root_id = p_root->get_instance_id();
 	attach_queue.clear();
 	attach_cursor = 0;
 	reveal_queue.clear();
 	reveal_cursor = 0;
 
-	_collect_parked_branches(p_root, 1);
+	const bool root_has_script = p_root->get_script().get_type() != Variant::NIL;
+	if (slice_scripted_containers || !root_has_script) {
+		pending = memnew(Node);
+		pending->set_name("DSSceneSlicerPending");
+		_collect_parked_branches(p_root, 1);
+	}
 
 	p_target_parent->add_child(p_root);
 
@@ -684,8 +691,10 @@ bool DSSceneSlicer::_prepare_attach_from_root(Node *p_target_parent, Node *p_roo
 	} else if (staged_reveal && !reveal_queue.empty()) {
 		phase = PHASE_REVEALING;
 	} else {
-		memdelete(pending);
-		pending = nullptr;
+		if (pending != nullptr) {
+			memdelete(pending);
+			pending = nullptr;
+		}
 		phase = PHASE_DONE;
 	}
 	return true;

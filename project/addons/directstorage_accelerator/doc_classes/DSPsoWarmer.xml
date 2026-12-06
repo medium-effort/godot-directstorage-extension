@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="DSPsoWarmer" inherits="RefCounted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Frame-budgeted offscreen GPU pipeline/PSO warmer for PackedScenes.
+	</brief_description>
+	<description>
+		[DSPsoWarmer] scans [PackedScene] hierarchies under a wall-clock microsecond budget without instantiating the scene, deduplicates unique material/shader/vertex-format/shadow/skinning/particle permutations, and renders small 1-triangle probe meshes across frames into an isolated [SubViewport] mirroring the target [Viewport]'s render-target flags. This amortizes synchronous D3D12/Vulkan driver PSO compilation during loading instead of stalling the first rendered frame.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="cancel">
+			<return type="void" />
+			<description>Detaches shared probe resources, frees any active offscreen [SubViewport], clears collected permutations, and resets the warmer to [constant PHASE_IDLE].</description>
+		</method>
+		<method name="clear_cache" qualifiers="const">
+			<return type="void" />
+			<description>Removes the saved PSO warmup fingerprint file at [member cache_path] if it exists.</description>
+		</method>
+		<method name="compute_fingerprint" qualifiers="const">
+			<return type="String" />
+			<param index="0" name="viewport" type="Viewport" default="null" />
+			<description>Computes a hardware, driver, engine version, executable mtime, and [Viewport] configuration fingerprint string used to skip redundant warmups.</description>
+		</method>
+		<method name="get_adaptive_batching" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if probe batch size adapts dynamically to measured frame times.</description>
+		</method>
+		<method name="get_cache_path" qualifiers="const">
+			<return type="String" />
+			<description>Returns the path where the PSO warmup fingerprint cache is stored.</description>
+		</method>
+		<method name="get_environment_override" qualifiers="const">
+			<return type="Environment" />
+			<description>Returns the optional [Environment] override applied to the warmup rig.</description>
+		</method>
+		<method name="get_include_lights" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if shadowed directional, omni, and spot lights are added to the warmup rig.</description>
+		</method>
+		<method name="get_max_probes_per_frame" qualifiers="const">
+			<return type="int" />
+			<description>Returns the maximum number of probe slots rendered per warmup frame.</description>
+		</method>
+		<method name="get_permutation_count" qualifiers="const">
+			<return type="int" />
+			<description>Returns the number of unique material/pipeline permutations discovered during scanning.</description>
+		</method>
+		<method name="get_phase" qualifiers="const">
+			<return type="int" enum="DSPsoWarmer.Phase" />
+			<description>Returns the current warmer phase ([constant PHASE_IDLE], [constant PHASE_SCANNING], [constant PHASE_WARMING], [constant PHASE_CLEANUP], or [constant PHASE_DONE]).</description>
+		</method>
+		<method name="get_scan_progress" qualifiers="const">
+			<return type="Vector2i" />
+			<description>Returns [code](nodes_scanned, nodes_total_discovered)[/code] for [constant PHASE_SCANNING].</description>
+		</method>
+		<method name="get_scan_spawnable_scenes" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if [MultiplayerSpawner] [code]_spawnable_scenes[/code] paths are automatically loaded and scanned.</description>
+		</method>
+		<method name="get_viewport_size" qualifiers="const">
+			<return type="int" />
+			<description>Returns the width and height in pixels of the offscreen warmup [SubViewport].</description>
+		</method>
+		<method name="get_warm_progress" qualifiers="const">
+			<return type="Vector2i" />
+			<description>Returns [code](warmed_permutations, total_permutations)[/code] for [constant PHASE_WARMING].</description>
+		</method>
+		<method name="is_cache_warm" qualifiers="const">
+			<return type="bool" />
+			<param index="0" name="viewport" type="Viewport" default="null" />
+			<param index="1" name="scenes" type="PackedScene[]" default="[]" />
+			<description>Returns [code]true[/code] when [member cache_path] exists and matches [method compute_fingerprint] for [param viewport] and the [param scenes] set (or the legacy global key when [param scenes] is empty).</description>
+		</method>
+		<method name="is_done" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] when warmup or scan-only execution has reached [constant PHASE_DONE].</description>
+		</method>
+		<method name="set_adaptive_batching">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Controls whether probe batch size adapts dynamically based on previous frame duration.</description>
+		</method>
+		<method name="set_cache_path">
+			<return type="void" />
+			<param index="0" name="path" type="String" />
+			<description>Sets the fingerprint cache file path. Set to an empty string to disable caching.</description>
+		</method>
+		<method name="set_environment_override">
+			<return type="void" />
+			<param index="0" name="env" type="Environment" />
+			<description>Sets an optional [Environment] override used on the warmup rig instead of the first scanned scene [Environment].</description>
+		</method>
+		<method name="set_include_lights">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Controls whether shadowed directional, omni, and spot lights are included in the warmup rig.</description>
+		</method>
+		<method name="set_max_probes_per_frame">
+			<return type="void" />
+			<param index="0" name="count" type="int" />
+			<description>Sets the maximum number of probe slots (clamped to [code][1, 8][/code]) rendered per warmup frame.</description>
+		</method>
+		<method name="set_scan_spawnable_scenes">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Controls whether [MultiplayerSpawner] [code]_spawnable_scenes[/code] paths are loaded and scanned for runtime-spawned permutations.</description>
+		</method>
+		<method name="set_viewport_size">
+			<return type="void" />
+			<param index="0" name="size" type="int" />
+			<description>Sets the offscreen warmup [SubViewport] dimensions in pixels (clamped to [code][64, 512][/code]).</description>
+		</method>
+		<method name="start">
+			<return type="bool" />
+			<param index="0" name="host" type="Node" />
+			<param index="1" name="scenes" type="PackedScene[]" />
+			<param index="2" name="force" type="bool" default="false" />
+			<description>Begins scanning and warming permutations from [param scenes] using an offscreen [SubViewport] attached under [param host]. Skips immediately when running headless or when [method is_cache_warm] is [code]true[/code] and [param force] is [code]false[/code]. Returns [code]false[/code] if called off the main thread or if [param host] is invalid or not in the tree.</description>
+		</method>
+		<method name="start_scan_only">
+			<return type="bool" />
+			<param index="0" name="scenes" type="PackedScene[]" />
+			<description>Begins [constant PHASE_SCANNING] on [param scenes] without creating a [SubViewport] or rendering probes. Transitions directly to [constant PHASE_DONE] once scanning finishes.</description>
+		</method>
+		<method name="tick">
+			<return type="bool" />
+			<param index="0" name="budget_usec" type="int" default="4000" />
+			<description>Advances one step of scanning, probe batch submission, or cleanup. Returns [code]true[/code] once [constant PHASE_DONE] is reached.</description>
+		</method>
+		<method name="was_skipped_from_cache" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if the most recent [method start] call skipped warmup because the fingerprint cache matched.</description>
+		</method>
+	</methods>
+	<members>
+		<member name="adaptive_batching" type="bool" setter="set_adaptive_batching" getter="get_adaptive_batching" default="true">
+			When [code]true[/code], scales the number of probes per frame between [code]1[/code] and [member max_probes_per_frame] based on frame time.
+		</member>
+		<member name="cache_path" type="String" setter="set_cache_path" getter="get_cache_path" default="&quot;user://ds_pso_warmup_cache.cfg&quot;">
+			Path to the [ConfigFile] storing the last warmed hardware and viewport fingerprint.
+		</member>
+		<member name="environment_override" type="Environment" setter="set_environment_override" getter="get_environment_override">
+			Optional [Environment] resource applied to the offscreen warmup rig (useful when runtime settings mutate SSAO, SSIL, glow, fog, or SDFGI flags dynamically).
+		</member>
+		<member name="include_lights" type="bool" setter="set_include_lights" getter="get_include_lights" default="true">
+			When [code]true[/code], creates faint shadowed directional, omni, and spot lights on the warmup rig to warm shadow and light passes.
+		</member>
+		<member name="max_probes_per_frame" type="int" setter="set_max_probes_per_frame" getter="get_max_probes_per_frame" default="4">
+			Maximum probe permutations rendered per frame during [constant PHASE_WARMING].
+		</member>
+		<member name="scan_spawnable_scenes" type="bool" setter="set_scan_spawnable_scenes" getter="get_scan_spawnable_scenes" default="true">
+			When [code]true[/code], scans [PackedScene]s listed in [MultiplayerSpawner] [code]_spawnable_scenes[/code] properties.
+		</member>
+		<member name="viewport_size" type="int" setter="set_viewport_size" getter="get_viewport_size" default="256">
+			Square resolution in pixels of the offscreen warmup [SubViewport].
+		</member>
+	</members>
+	<signals>
+		<signal name="finished">
+			<description>Emitted once when [DSPsoWarmer] reaches [constant PHASE_DONE].</description>
+		</signal>
+	</signals>
+	<constants>
+		<constant name="PHASE_IDLE" value="0" enum="Phase">
+			Initial state before [method start] or after [method cancel].
+		</constant>
+		<constant name="PHASE_SCANNING" value="1" enum="Phase">
+			Time-sliced [SceneState] traversal collecting unique pipeline permutations.
+		</constant>
+		<constant name="PHASE_WARMING" value="2" enum="Phase">
+			Rendering probe batches into the isolated offscreen [SubViewport].
+		</constant>
+		<constant name="PHASE_CLEANUP" value="3" enum="Phase">
+			Detaching shared probe resources, freeing the offscreen [SubViewport], and saving the fingerprint cache.
+		</constant>
+		<constant name="PHASE_DONE" value="4" enum="Phase">
+			All scanning, warming, and cleanup work has finished.
+		</constant>
+	</constants>
+</class>

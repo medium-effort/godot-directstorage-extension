@@ -9,7 +9,7 @@
 		2. [constant PHASE_ATTACHING]: Detaches independent branches off-tree (recursing through scriptless containers up to [member max_slice_depth]), attaches the root to the target parent, then moves branches to their target parents in O(1) per node.
 		3. [constant PHASE_REVEALING]: When [code]staged_reveal[/code] is [code]true[/code], restores visibility on attached leaf branches capped at [member max_reveals_per_tick] per tick after a 1-frame boundary to spread GPU PSO compilation across frames.
 
-		[b]Important lifecycle caveat:[/b] [method Node._ready] on the scene root executes immediately when the root is attached in [method start] (or at the end of [constant PHASE_INSTANTIATING]), [i]before[/i] parked children arrive. The root node itself must therefore not rely on [code]@onready[/code] child lookups. Scripted child containers remain atomic by default ([member slice_scripted_containers] = [code]false[/code]) so their internal [code]@onready[/code] lookups stay valid. Tree operations are main-thread only.
+		[b]Important lifecycle caveat:[/b] When the scene root itself has an attached script, [DSSceneSlicer] still slices Phase 1 ([constant PHASE_INSTANTIATING]) off-tree, then attaches the root atomically with its children intact by default ([member slice_scripted_containers] = [code]false[/code]) so [code]@onready[/code] and child-dependent [method Node._ready] logic stay valid. Scripted child containers also remain atomic by default. Set [member slice_scripted_containers] = [code]true[/code] only if scripted roots/containers do not depend on children in [method Node._ready]. Tree operations are main-thread only.
 	</description>
 	<tutorials>
 	</tutorials>
@@ -118,7 +118,7 @@
 			When [code]true[/code], [method start] instantiates [PackedScene] nodes incrementally from [SceneState] across [method tick] calls instead of running [method PackedScene.instantiate] synchronously inside [method start].
 		</member>
 		<member name="slice_scripted_containers" type="bool" setter="set_slice_scripted_containers" getter="get_slice_scripted_containers" default="false">
-			When [code]false[/code], containers with an attached script are parked and attached atomically so their [code]@onready[/code] and child-dependent [method Node._ready] logic remain intact. Set to [code]true[/code] only when scripted containers do not depend on their children in [method Node._ready].
+			When [code]false[/code], scripted scene roots and scripted container nodes are attached atomically (after Phase 1 sliced instantiation completes) so their [code]@onready[/code] and child-dependent [method Node._ready] logic remain intact. Set to [code]true[/code] only when scripted roots and containers do not depend on their children in [method Node._ready].
 		</member>
 	</members>
 	<signals>

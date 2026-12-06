@@ -19,6 +19,7 @@
 #include "core/ds_request.h"
 #include "formats/dspkg_format.h"
 #include "formats/dstex_format.h"
+#include "integration/ds_pso_warmer.h"
 #include "integration/ds_resource_format_loader.h"
 #include "integration/ds_scene_slicer.h"
 #include "integration/ds_texture_cache.h"
@@ -151,6 +152,7 @@ void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_lev
 	ClassDB::register_class<DSPkg>();
 	ClassDB::register_class<DSTools>();
 	ClassDB::register_class<DSSceneSlicer>();
+	ClassDB::register_class<DSPsoWarmer>();
 	ClassDB::register_class<DSTextureCache>();
 	ClassDB::register_class<DSResourceFormatLoader>();
 	// Internal helper (not exposed to scripting): lifetime owner for device
