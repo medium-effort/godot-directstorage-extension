@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<class name="DSSceneSlicer" inherits="RefCounted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
+	<brief_description>
+		Attaches an off-tree instantiated scene across multiple frames.
+	</brief_description>
+	<description>
+		[DSSceneSlicer] is an optional helper for large scene transitions. It instantiates a [PackedScene] off-tree, parks its top-level branches in an off-tree container, attaches the root to the target parent, then moves the branches to the parent a few at a time under a wall-clock microsecond budget. It does not replace [method PackedScene.instantiate] or [method Node.add_child], and the final node tree is the same as a plain attach.
+
+		Only independent branches are safe to slice. [method Node._ready] runs when each branch is attached, so siblings may not exist yet. Scenes that use [NodePath] lookups between siblings must use a plain one-shot attach. Tree operations are main-thread only. Keep a loading overlay visible through the root attach and one drawn frame, because first-frame pipeline compilation is not removed by slicing.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="start">
+			<return type="bool" />
+			<param index="0" name="parent" type="Node" />
+			<param index="1" name="packed" type="PackedScene" />
+			<param index="2" name="staged_reveal" type="bool" default="false" />
+			<description>Instantiates [param packed] off-tree, detaches its top-level branches into an off-tree container, and adds the instantiated root to [param parent]. When [param staged_reveal] is true, branches are hidden while attaching and are revealed a few at a time by [method tick]. Returns [code]false[/code] if called off the main thread or if the arguments are invalid. Existing state is cancelled before starting again.</description>
+		</method>
+		<method name="tick">
+			<return type="bool" />
+			<param index="0" name="budget_usec" type="int" default="4000" />
+			<description>Attaches parked branches to the root until the wall-clock budget [param budget_usec] is reached or no branches remain. If [method start] used [code]staged_reveal = true[/code], also reveals attached branches a few at a time under the same budget. Returns [code]true[/code] when all attach and reveal work is complete and emits [signal finished] on that call. Budget with [method Time.get_ticks_usec], not [code]_process(delta)[/code], which is clamped by the engine.</description>
+		</method>
+		<method name="is_done">
+			<return type="bool" />
+			<description>Returns [code]true[/code] when a start has completed, no parked branches remain, and any staged reveal has finished.</description>
+		</method>
+		<method name="get_progress">
+			<return type="Vector2i" />
+			<description>Returns [code](attached, total)[/code] branch counts for the current attach.</description>
+		</method>
+		<method name="get_reveal_progress">
+			<return type="Vector2i" />
+			<description>Returns [code](revealed, total)[/code] branch counts for the staged reveal. Both values are 0 when staged reveal was not requested.</description>
+		</method>
+		<method name="get_root">
+			<return type="Node" />
+			<description>Returns the instantiated root node, or [code]null[/code] before a successful [method start] or after [method cancel].</description>
+		</method>
+		<method name="cancel">
+			<return type="void" />
+			<description>Frees any parked branches and clears the helper state. The already-attached root is left in the tree.</description>
+		</method>
+	</methods>
+	<signals>
+		<signal name="finished">
+			<description>Emitted when [method tick] finishes the final attach or reveal step.</description>
+		</signal>
+	</signals>
+</class>
