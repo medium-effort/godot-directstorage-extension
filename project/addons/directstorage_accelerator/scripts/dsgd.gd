@@ -1,0 +1,551 @@
+# SPDX-FileCopyrightText: 2026 MediumEffort
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See LICENSE-MIT in the repository/addon root.
+
+class_name DSGD
+extends RefCounted
+
+## High-level drop-in facade for DirectStorage-accelerated loading and
+## frame-budgeted scene mounting.
+##
+## Every drop-in method preserves Godot's leading arguments, defaults, and
+## return types, and automatically falls back to standard Godot APIs when an
+## asset, mode, or scene is unsupported or too small to benefit from slicing.
+
+const PRELOADER_SCRIPT := preload("res://addons/directstorage_accelerator/scripts/ds_preloader.gd")
+const LOAD_TASK_SCRIPT := preload("res://addons/directstorage_accelerator/scripts/ds_load_task.gd")
+
+## Minimum node count before time-sliced instantiation or attachment engages.
+const SLICE_NODE_THRESHOLD: int = 32
+
+## Active scene prewarms keyed by resource path:
+## path -> { "scene_tag": int, "runtime": Node }
+static var _active_scene_loads: Dictionary = {}
+
+## Active single-texture prewarms keyed by resource path:
+## path -> { "tex_tag": int, "runtime": Node, "type_hint": String, "cancelled": bool }
+static var _active_texture_loads: Dictionary = {}
+
+
+class _ScenePrewarmBridge extends RefCounted:
+	var task: RefCounted = null
+	var runtime: Node = null
+	var scene_tag: int = 0
+	var path: String = ""
+	var active_loads: Dictionary = {}
+	var _self_ref: RefCounted = null
+
+	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_active_loads: Dictionary) -> void:
+		task = p_task
+		runtime = p_runtime
+		scene_tag = p_tag
+		path = p_path
+		active_loads = p_active_loads
+		_self_ref = self
+		runtime.connect("scene_prewarm_progress", _on_progress)
+		runtime.connect("scene_prewarm_finished", _on_finished)
+		task._set_cancel_callback(_on_cancel)
+
+	func _cleanup() -> void:
+		if runtime != null and is_instance_valid(runtime):
+			if runtime.is_connected("scene_prewarm_progress", _on_progress):
+				runtime.disconnect("scene_prewarm_progress", _on_progress)
+			if runtime.is_connected("scene_prewarm_finished", _on_finished):
+				runtime.disconnect("scene_prewarm_finished", _on_finished)
+		_self_ref = null
+
+	func _on_progress(tag: int, stage: String, ratio: float) -> void:
+		if tag != scene_tag or task == null:
+			return
+		task._set_progress(stage, ratio)
+
+	func _on_finished(tag: int, _finished_path: String, packed: PackedScene) -> void:
+		if tag != scene_tag or task == null:
+			return
+		if runtime != null and is_instance_valid(runtime):
+			runtime.call("take_scene_prewarm_result", scene_tag)
+		active_loads.erase(path)
+		_cleanup()
+		task._complete(packed)
+
+	func _on_cancel() -> void:
+		if runtime != null and is_instance_valid(runtime):
+			runtime.call("cancel_scene_prewarm", scene_tag)
+		active_loads.erase(path)
+		_cleanup()
+		if task != null:
+			task._complete(null)
+
+
+static func _is_scene_path(path: String) -> bool:
+	var ext: String = path.get_extension().to_lower()
+	return ext == "tscn" or ext == "scn"
+
+
+static func _is_texture_path(path: String) -> bool:
+	return PRELOADER_SCRIPT.PREWARMABLE_EXTENSIONS.has(path.get_extension().to_lower())
+
+
+class _TexturePrewarmBridge extends RefCounted:
+	var task: RefCounted = null
+	var runtime: Node = null
+	var tex_tag: int = 0
+	var path: String = ""
+	var type_hint: String = ""
+	var active_loads: Dictionary = {}
+	var _self_ref: RefCounted = null
+
+	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_type_hint: String, p_active_loads: Dictionary) -> void:
+		task = p_task
+		runtime = p_runtime
+		tex_tag = p_tag
+		path = p_path
+		type_hint = p_type_hint
+		active_loads = p_active_loads
+		_self_ref = self
+		runtime.connect("prewarm_progress", _on_progress)
+		runtime.connect("prewarm_finished", _on_finished)
+		task._set_cancel_callback(_on_cancel)
+
+	func _cleanup() -> void:
+		if runtime != null and is_instance_valid(runtime):
+			if runtime.is_connected("prewarm_progress", _on_progress):
+				runtime.disconnect("prewarm_progress", _on_progress)
+			if runtime.is_connected("prewarm_finished", _on_finished):
+				runtime.disconnect("prewarm_finished", _on_finished)
+			runtime.call("untrack_prewarm", tex_tag)
+		_self_ref = null
+
+	func _on_progress(tag: int, done: int, total: int) -> void:
+		if tag != tex_tag or task == null:
+			return
+		var ratio: float = clampf(float(done) / float(maxi(1, total)), 0.0, 1.0)
+		task._set_progress("textures", ratio)
+
+	func _on_finished(tag: int) -> void:
+		if tag != tex_tag or task == null:
+			return
+		active_loads.erase(path)
+		_cleanup()
+		var res: Resource = ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REUSE)
+		task._complete(res)
+
+	func _on_cancel() -> void:
+		PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
+		active_loads.erase(path)
+		_cleanup()
+		if task != null:
+			task._complete(null)
+
+
+static func _count_nodes_bounded(node: Node, limit: int) -> int:
+	if node == null or limit <= 0:
+		return 0
+	var stack: Array[Node] = [node]
+	var count: int = 0
+	while not stack.is_empty():
+		var cur: Node = stack.pop_back()
+		count += 1
+		if count >= limit:
+			return count
+		var child_count: int = cur.get_child_count()
+		for i in child_count:
+			stack.append(cur.get_child(i))
+	return count
+
+
+static func _get_runtime() -> Node:
+	return PRELOADER_SCRIPT._get_stream_pump()
+
+
+static func _get_scene_tree() -> SceneTree:
+	var loop: MainLoop = Engine.get_main_loop()
+	if loop is SceneTree:
+		return loop as SceneTree
+	return null
+
+
+static func _create_slicer() -> Object:
+	if not ClassDB.class_exists(&"DSSceneSlicer"):
+		return null
+	return ClassDB.instantiate(&"DSSceneSlicer")
+
+
+static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: SceneTree) -> void:
+	var prog: Array = [0.0]
+	while not task.is_done():
+		var status: ResourceLoader.ThreadLoadStatus = ResourceLoader.load_threaded_get_status(path, prog)
+		if task.is_cancelled():
+			if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+				await tree.process_frame
+				continue
+			if status == ResourceLoader.THREAD_LOAD_LOADED:
+				var discarded: Resource = ResourceLoader.load_threaded_get(path)
+				discarded = null
+			task._complete(null)
+			return
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
+			var p: float = float(prog[0]) if not prog.is_empty() else 0.0
+			task._set_progress("loading", p)
+			await tree.process_frame
+		elif status == ResourceLoader.THREAD_LOAD_LOADED:
+			var res: Resource = ResourceLoader.load_threaded_get(path)
+			task._complete(res)
+			return
+		else:
+			task._complete(null)
+			return
+
+
+## Drop-in replacement for [method ResourceLoader.load].
+## Uses DirectStorage GPU loading and [DSTextureCache] automatically for
+## supported assets when [param cache_mode] is [constant ResourceLoader.CACHE_MODE_REUSE],
+## and falls back seamlessly to Godot's loader otherwise.
+static func load(
+	path: String,
+	type_hint: String = "",
+	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+) -> Resource:
+	return ResourceLoader.load(path, type_hint, cache_mode)
+
+
+## Drop-in replacement for [method ResourceLoader.load_threaded_request].
+## Routes scene paths through [DSRuntime] texture prewarm + single-threaded
+## [code]CACHE_MODE_REUSE[/code] scene load when available, falling back to
+## [method ResourceLoader.load_threaded_request] for non-scenes or other modes.
+static func load_threaded_request(
+	path: String,
+	type_hint: String = "",
+	use_sub_threads: bool = false,
+	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+) -> Error:
+	if path.is_empty():
+		return ERR_INVALID_PARAMETER
+	var runtime: Node = _get_runtime()
+	if _is_scene_path(path) and cache_mode == ResourceLoader.CACHE_MODE_REUSE and runtime != null:
+		if _active_scene_loads.has(path):
+			return OK
+		var deps: PackedStringArray = PRELOADER_SCRIPT.collect_scene_textures(path)
+		var scene_tag: int = int(runtime.call("start_scene_prewarm", path, deps))
+		if scene_tag > 0:
+			_active_scene_loads[path] = {
+				"scene_tag": scene_tag,
+				"runtime": runtime,
+			}
+			return OK
+	if _is_texture_path(path) and cache_mode == ResourceLoader.CACHE_MODE_REUSE and runtime != null and PRELOADER_SCRIPT.is_stream_prewarm_available():
+		if _active_texture_loads.has(path):
+			return OK
+		var tex_arr := PackedStringArray([path])
+		var tex_tag: int = PRELOADER_SCRIPT.prewarm_gpu_async(tex_arr) if PRELOADER_SCRIPT.is_gpu_prewarm_available() else PRELOADER_SCRIPT.prewarm_async(tex_arr)
+		if tex_tag > 0:
+			runtime.call("track_prewarm", tex_tag)
+			_active_texture_loads[path] = {
+				"tex_tag": tex_tag,
+				"runtime": runtime,
+				"type_hint": type_hint,
+				"cancelled": false,
+			}
+			return OK
+	return ResourceLoader.load_threaded_request(path, type_hint, use_sub_threads, cache_mode)
+
+
+## Drop-in replacement for [method ResourceLoader.load_threaded_get_status].
+static func load_threaded_get_status(path: String, progress: Array = []) -> ResourceLoader.ThreadLoadStatus:
+	if _active_scene_loads.has(path):
+		var entry: Dictionary = _active_scene_loads[path]
+		var runtime: Node = entry.get("runtime", null)
+		var scene_tag: int = int(entry.get("scene_tag", 0))
+		if runtime != null and is_instance_valid(runtime) and scene_tag > 0:
+			var st: Dictionary = runtime.call("get_scene_prewarm_state", scene_tag)
+			if progress != null:
+				if progress.is_empty():
+					progress.append(float(st.get("progress", 0.0)))
+				else:
+					progress[0] = float(st.get("progress", 0.0))
+			if bool(st.get("active", false)):
+				return ResourceLoader.THREAD_LOAD_IN_PROGRESS
+			if bool(st.get("cancelled", false)):
+				return ResourceLoader.THREAD_LOAD_FAILED
+			return ResourceLoader.THREAD_LOAD_LOADED if float(st.get("progress", 0.0)) >= 1.0 else ResourceLoader.THREAD_LOAD_FAILED
+		_active_scene_loads.erase(path)
+	if _active_texture_loads.has(path):
+		var t_entry: Dictionary = _active_texture_loads[path]
+		var tex_tag: int = int(t_entry.get("tex_tag", 0))
+		if bool(t_entry.get("cancelled", false)):
+			return ResourceLoader.THREAD_LOAD_FAILED
+		var tp: Vector2i = PRELOADER_SCRIPT.get_prewarm_progress(tex_tag)
+		var ratio: float = clampf(float(tp.x) / float(maxi(1, tp.y)), 0.0, 1.0)
+		if progress != null:
+			if progress.is_empty():
+				progress.append(ratio)
+			else:
+				progress[0] = ratio
+		return ResourceLoader.THREAD_LOAD_LOADED if PRELOADER_SCRIPT.is_prewarm_complete(tex_tag) else ResourceLoader.THREAD_LOAD_IN_PROGRESS
+	return ResourceLoader.load_threaded_get_status(path, progress)
+
+
+## Drop-in replacement for [method ResourceLoader.load_threaded_get].
+static func load_threaded_get(path: String) -> Resource:
+	if _active_scene_loads.has(path):
+		var entry: Dictionary = _active_scene_loads[path]
+		_active_scene_loads.erase(path)
+		var runtime: Node = entry.get("runtime", null)
+		var scene_tag: int = int(entry.get("scene_tag", 0))
+		if runtime != null and is_instance_valid(runtime) and scene_tag > 0:
+			var packed: PackedScene = runtime.call("take_scene_prewarm_result", scene_tag) as PackedScene
+			if packed != null:
+				return packed
+	if _active_texture_loads.has(path):
+		var t_entry: Dictionary = _active_texture_loads[path]
+		_active_texture_loads.erase(path)
+		var t_runtime: Node = t_entry.get("runtime", null)
+		var tex_tag: int = int(t_entry.get("tex_tag", 0))
+		var t_hint: String = String(t_entry.get("type_hint", ""))
+		if t_runtime != null and is_instance_valid(t_runtime) and tex_tag > 0:
+			t_runtime.call("untrack_prewarm", tex_tag)
+		return ResourceLoader.load(path, t_hint, ResourceLoader.CACHE_MODE_REUSE)
+	return ResourceLoader.load_threaded_get(path)
+
+
+## Cancels an in-flight load started by [method load_threaded_request] or
+## [method request_load], draining any [ResourceLoader] state safely.
+static func cancel_load(path: String) -> void:
+	if _active_scene_loads.has(path):
+		var entry: Dictionary = _active_scene_loads[path]
+		_active_scene_loads.erase(path)
+		var runtime: Node = entry.get("runtime", null)
+		var scene_tag: int = int(entry.get("scene_tag", 0))
+		if runtime != null and is_instance_valid(runtime) and scene_tag > 0:
+			runtime.call("cancel_scene_prewarm", scene_tag)
+	if _active_texture_loads.has(path):
+		var t_entry: Dictionary = _active_texture_loads[path]
+		t_entry["cancelled"] = true
+		_active_texture_loads.erase(path)
+		var t_runtime: Node = t_entry.get("runtime", null)
+		var tex_tag: int = int(t_entry.get("tex_tag", 0))
+		if tex_tag > 0:
+			PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
+		if t_runtime != null and is_instance_valid(t_runtime) and tex_tag > 0:
+			t_runtime.call("untrack_prewarm", tex_tag)
+
+
+## Starts an asynchronous load and returns a [DSLoadTask] handle with
+## [signal DSLoadTask.progress], [signal DSLoadTask.finished], and [method DSLoadTask.cancel].
+static func request_load(
+	path: String,
+	type_hint: String = "",
+	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+) -> LOAD_TASK_SCRIPT:
+	var task: LOAD_TASK_SCRIPT = LOAD_TASK_SCRIPT.new(path)
+	var tree: SceneTree = _get_scene_tree()
+	if tree == null:
+		task._complete(ResourceLoader.load(path, type_hint, cache_mode))
+		return task
+
+	var err: Error = load_threaded_request(path, type_hint, false, cache_mode)
+	if err != OK:
+		task._complete(null)
+		return task
+
+	if _active_scene_loads.has(path):
+		var entry: Dictionary = _active_scene_loads[path]
+		var runtime: Node = entry.get("runtime", null)
+		var scene_tag: int = int(entry.get("scene_tag", 0))
+		if runtime != null and is_instance_valid(runtime) and scene_tag > 0:
+			var bridge := _ScenePrewarmBridge.new()
+			bridge.start_listening(task, runtime, scene_tag, path, _active_scene_loads)
+			return task
+
+	if _active_texture_loads.has(path):
+		var t_entry: Dictionary = _active_texture_loads[path]
+		var t_runtime: Node = t_entry.get("runtime", null)
+		var tex_tag: int = int(t_entry.get("tex_tag", 0))
+		if t_runtime != null and is_instance_valid(t_runtime) and tex_tag > 0:
+			if PRELOADER_SCRIPT.is_prewarm_complete(tex_tag):
+				_active_texture_loads.erase(path)
+				t_runtime.call("untrack_prewarm", tex_tag)
+				task._complete(ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REUSE))
+				return task
+			var t_bridge := _TexturePrewarmBridge.new()
+			t_bridge.start_listening(task, t_runtime, tex_tag, path, type_hint, _active_texture_loads)
+			return task
+
+	_poll_vanilla_threaded_load(task, path, tree)
+	return task
+
+
+## One-liner coroutine that prewarms and loads a resource without blocking the
+## main thread, returning the loaded [Resource] (or [code]null[/code] on failure).
+static func load_async(
+	path: String,
+	type_hint: String = "",
+	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+) -> Resource:
+	var task: LOAD_TASK_SCRIPT = request_load(path, type_hint, cache_mode)
+	if task.is_done():
+		return task.get_result()
+	return await task.finished
+
+
+## Synchronous drop-in wrapper for [method PackedScene.instantiate].
+static func instantiate_packed_scene(
+	packed: PackedScene,
+	edit_state: PackedScene.GenEditState = PackedScene.GEN_EDIT_STATE_DISABLED
+) -> Node:
+	if packed == null:
+		return null
+	return packed.instantiate(edit_state)
+
+
+## Time-sliced async version of [method PackedScene.instantiate] backed by
+## [DSSceneSlicer]. Falls back to synchronous [method PackedScene.instantiate]
+## for small scenes (< 32 nodes), non-disabled edit states, or missing SceneTree.
+static func instantiate_packed_scene_async(
+	packed: PackedScene,
+	edit_state: PackedScene.GenEditState = PackedScene.GEN_EDIT_STATE_DISABLED,
+	budget_usec: int = 4000
+) -> Node:
+	if packed == null:
+		return null
+	var tree: SceneTree = _get_scene_tree()
+	var st: SceneState = packed.get_state()
+	if (
+		edit_state != PackedScene.GEN_EDIT_STATE_DISABLED
+		or tree == null
+		or st == null
+		or st.get_node_count() < SLICE_NODE_THRESHOLD
+	):
+		return packed.instantiate(edit_state)
+
+	var slicer: Object = _create_slicer()
+	if slicer == null or not bool(slicer.call("start_instantiate_only", packed)):
+		return packed.instantiate(edit_state)
+
+	while not bool(slicer.call("is_done")) and int(slicer.call("get_phase")) != 0:
+		if bool(slicer.call("tick", budget_usec)):
+			break
+		await tree.process_frame
+
+	var result: Node = slicer.call("take_root") as Node
+	if result == null:
+		return packed.instantiate(edit_state)
+	return result
+
+
+## Drop-in replacement for [method Node.add_child].
+## When [param parent] is in the [SceneTree], [param node] has no script
+## (preserving [code]@onready[/code] guarantees), has >= 32 descendants, and
+## [DSRuntime] + [DSSceneSlicer] are available, parks and attaches branches
+## progressively across frames. Otherwise calls [method Node.add_child] directly.
+static func add_child_to_node(
+	parent: Node,
+	node: Node,
+	force_readable_name: bool = false,
+	internal: Node.InternalMode = Node.INTERNAL_MODE_DISABLED,
+	budget_usec: int = 4000,
+	staged_reveal: bool = false
+) -> void:
+	if parent == null or node == null:
+		return
+	var runtime: Node = _get_runtime()
+	if (
+		not parent.is_inside_tree()
+		or internal != Node.INTERNAL_MODE_DISABLED
+		or node.get_script() != null
+		or runtime == null
+		or _count_nodes_bounded(node, SLICE_NODE_THRESHOLD) < SLICE_NODE_THRESHOLD
+	):
+		parent.add_child(node, force_readable_name, internal)
+		return
+
+	var slicer: Object = _create_slicer()
+	if slicer == null or not bool(slicer.call("start_from_node", parent, node, staged_reveal)):
+		parent.add_child(node, force_readable_name, internal)
+		return
+	runtime.call("register_scene_slicer", slicer, budget_usec)
+
+
+## Awaitable version of [method add_child_to_node] that resolves once all
+## sliced branches (and any staged reveal) have finished attaching.
+static func add_child_to_node_async(
+	parent: Node,
+	node: Node,
+	force_readable_name: bool = false,
+	internal: Node.InternalMode = Node.INTERNAL_MODE_DISABLED,
+	budget_usec: int = 4000,
+	staged_reveal: bool = false
+) -> void:
+	if parent == null or node == null:
+		return
+	var tree: SceneTree = _get_scene_tree()
+	if (
+		tree == null
+		or not parent.is_inside_tree()
+		or internal != Node.INTERNAL_MODE_DISABLED
+		or node.get_script() != null
+		or _count_nodes_bounded(node, SLICE_NODE_THRESHOLD) < SLICE_NODE_THRESHOLD
+	):
+		parent.add_child(node, force_readable_name, internal)
+		return
+
+	var slicer: Object = _create_slicer()
+	if slicer == null or not bool(slicer.call("start_from_node", parent, node, staged_reveal)):
+		parent.add_child(node, force_readable_name, internal)
+		return
+
+	while not bool(slicer.call("is_done")) and int(slicer.call("get_phase")) != 0:
+		if bool(slicer.call("tick", budget_usec)):
+			break
+		await tree.process_frame
+
+
+## Full 3-phase frame-budgeted mount (time-sliced instantiation, depth-aware
+## progressive attach, and optional capped reveal) for a [PackedScene].
+## Falls back to synchronous instantiate + [method Node.add_child] when small
+## or unsupported.
+static func mount_scene_async(
+	parent: Node,
+	packed: PackedScene,
+	budget_usec: int = 4000,
+	staged_reveal: bool = false,
+	max_slice_depth: int = 4,
+	max_reveals_per_tick: int = 2
+) -> Node:
+	if parent == null or packed == null:
+		return null
+	var tree: SceneTree = _get_scene_tree()
+	var st: SceneState = packed.get_state()
+	if (
+		tree == null
+		or not parent.is_inside_tree()
+		or st == null
+		or st.get_node_count() < SLICE_NODE_THRESHOLD
+	):
+		var fallback_root: Node = packed.instantiate()
+		if fallback_root != null:
+			parent.add_child(fallback_root)
+		return fallback_root
+
+	var slicer: Object = _create_slicer()
+	if slicer == null:
+		var fallback_root: Node = packed.instantiate()
+		if fallback_root != null:
+			parent.add_child(fallback_root)
+		return fallback_root
+
+	slicer.set("max_slice_depth", max_slice_depth)
+	slicer.set("max_reveals_per_tick", max_reveals_per_tick)
+	if not bool(slicer.call("start", parent, packed, staged_reveal)):
+		var fallback_root: Node = packed.instantiate()
+		if fallback_root != null:
+			parent.add_child(fallback_root)
+		return fallback_root
+
+	while not bool(slicer.call("is_done")) and int(slicer.call("get_phase")) != 0:
+		if bool(slicer.call("tick", budget_usec)):
+			break
+		await tree.process_frame
+
+	return slicer.call("get_root") as Node

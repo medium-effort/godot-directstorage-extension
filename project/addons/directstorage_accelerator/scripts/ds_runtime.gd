@@ -106,6 +106,8 @@ var _has_prewarm_api: bool = false
 ## Cached primary autoload node for secondary alias nodes.
 var _primary_runtime: Node = null
 var _reload_signals_connected: bool = false
+## Active DSSceneSlicer instances driven across frames by `_process()`.
+var _active_slicers: Array[Dictionary] = []
 ## Streaming profile: false = loading screen (max throughput), true = active
 ## gameplay background streaming (completion-gated GPU + adaptive headroom).
 var _background_pacing: bool = false
@@ -909,6 +911,11 @@ func _on_node_added_warning_check(node: Node) -> void:
 
 
 func _exit_tree() -> void:
+	for entry in _active_slicers:
+		var slicer: Object = entry.get("slicer", null)
+		if slicer != null and is_instance_valid(slicer):
+			slicer.call("cancel")
+	_active_slicers.clear()
 	if _lightmap_node_added_connected:
 		var tree: SceneTree = get_tree()
 		if tree != null and tree.node_added.is_connected(_on_node_added_warning_check):
@@ -951,6 +958,7 @@ func _process(delta: float) -> void:
 	var ctx: Object = _native_context_for_frame()
 	if ctx == null or not ctx.is_initialized():
 		_poll_scene_prewarms()
+		_poll_scene_slicers()
 		return
 	# Single compatibility guard for older extension binaries. The native
 	# pump is the only async path now; without it sync loads still work.
@@ -959,6 +967,7 @@ func _process(delta: float) -> void:
 			_stream_api_missing_warned = true
 			push_warning(LOG_PREFIX + "DSRuntime: tick_stream API missing; async prewarm disabled, sync loads unaffected.")
 		_poll_scene_prewarms()
+		_poll_scene_slicers()
 		return
 	var streaming_active: bool = (
 		not _tracked_tags.is_empty()
@@ -968,6 +977,7 @@ func _process(delta: float) -> void:
 		_publish_pressure_label(ctx)
 	_poll_prewarm_progress(ctx)
 	_poll_scene_prewarms()
+	_poll_scene_slicers()
 
 
 ## Derives every cached capability from one context, called at boot and on reload.
@@ -1110,7 +1120,7 @@ func _poll_scene_prewarms() -> void:
 			if bool(entry["cancelled"]):
 				if tex_tag <= 0 or PRELOADER_SCRIPT.is_prewarm_complete(tex_tag):
 					_finish_scene_prewarm(scene_tag, scene_path, null)
-				continue
+					continue
 			var frac: float = 0.0
 			if tex_tag > 0:
 				var tex_prog: Vector2i = PRELOADER_SCRIPT.get_prewarm_progress(tex_tag)
@@ -1150,6 +1160,51 @@ func _poll_scene_prewarms() -> void:
 					var discarded: Resource = ResourceLoader.load_threaded_get(scene_path)
 					discarded = null
 				_finish_scene_prewarm(scene_tag, scene_path, null)
+
+
+## Registers a [DSSceneSlicer] to be ticked automatically once per frame until
+## it finishes or is cancelled.
+func register_scene_slicer(slicer: RefCounted, budget_usec: int = 4000) -> void:
+	if slicer == null or not is_instance_valid(slicer):
+		return
+	for entry in _active_slicers:
+		if entry.get("slicer", null) == slicer:
+			return
+	_active_slicers.append({
+		"slicer": slicer,
+		"budget_usec": maxi(0, budget_usec),
+	})
+
+
+## Removes a [DSSceneSlicer] from per-frame driving.
+func unregister_scene_slicer(slicer: RefCounted) -> void:
+	for i in range(_active_slicers.size() - 1, -1, -1):
+		if _active_slicers[i].get("slicer", null) == slicer:
+			_active_slicers.remove_at(i)
+
+
+func _poll_scene_slicers() -> void:
+	if _active_slicers.is_empty():
+		return
+	var snapshot: Array[Dictionary] = _active_slicers.duplicate()
+	var to_remove: Array[Object] = []
+	for entry in snapshot:
+		var slicer: Object = entry.get("slicer", null)
+		if slicer == null or not is_instance_valid(slicer):
+			to_remove.append(slicer)
+			continue
+		if bool(slicer.call("is_done")) or int(slicer.call("get_phase")) == 0:
+			to_remove.append(slicer)
+			continue
+		var budget: int = int(entry.get("budget_usec", 4000))
+		var done: bool = bool(slicer.call("tick", budget))
+		if done or int(slicer.call("get_phase")) == 0:
+			to_remove.append(slicer)
+	if not to_remove.is_empty():
+		for i in range(_active_slicers.size() - 1, -1, -1):
+			var s: Object = _active_slicers[i].get("slicer", null)
+			if s == null or not is_instance_valid(s) or to_remove.has(s):
+				_active_slicers.remove_at(i)
 
 
 ## Shuts down [DSContext] before the autoload is deleted.

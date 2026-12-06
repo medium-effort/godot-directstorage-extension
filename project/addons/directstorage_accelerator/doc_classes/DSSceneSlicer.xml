@@ -1,52 +1,146 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <class name="DSSceneSlicer" inherits="RefCounted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="../../../doc/class.xsd">
 	<brief_description>
-		Attaches an off-tree instantiated scene across multiple frames.
+		Frame-sliced 3-phase scene mounting helper for large scenes.
 	</brief_description>
 	<description>
-		[DSSceneSlicer] is an optional helper for large scene transitions. It instantiates a [PackedScene] off-tree, parks its top-level branches in an off-tree container, attaches the root to the target parent, then moves the branches to the parent a few at a time under a wall-clock microsecond budget. It does not replace [method PackedScene.instantiate] or [method Node.add_child], and the final node tree is the same as a plain attach.
+		[DSSceneSlicer] is an optional helper for large scene transitions that breaks instantiation, tree attachment, and initial reveal across multiple frames under a wall-clock microsecond budget:
+		1. [constant PHASE_INSTANTIATING]: When [member slice_instantiate] is [code]true[/code], incrementally builds the [PackedScene] hierarchy from [SceneState] on the main thread, avoiding both the synchronous [method PackedScene.instantiate] hitch and worker-thread engine races.
+		2. [constant PHASE_ATTACHING]: Detaches independent branches off-tree (recursing through scriptless containers up to [member max_slice_depth]), attaches the root to the target parent, then moves branches to their target parents in O(1) per node.
+		3. [constant PHASE_REVEALING]: When [code]staged_reveal[/code] is [code]true[/code], restores visibility on attached leaf branches capped at [member max_reveals_per_tick] per tick after a 1-frame boundary to spread GPU PSO compilation across frames.
 
-		Only independent branches are safe to slice. [method Node._ready] runs when each branch is attached, so siblings may not exist yet. Scenes that use [NodePath] lookups between siblings must use a plain one-shot attach. Tree operations are main-thread only. Keep a loading overlay visible through the root attach and one drawn frame, because first-frame pipeline compilation is not removed by slicing.
+		[b]Important lifecycle caveat:[/b] [method Node._ready] on the scene root executes immediately when the root is attached in [method start] (or at the end of [constant PHASE_INSTANTIATING]), [i]before[/i] parked children arrive. The root node itself must therefore not rely on [code]@onready[/code] child lookups. Scripted child containers remain atomic by default ([member slice_scripted_containers] = [code]false[/code]) so their internal [code]@onready[/code] lookups stay valid. Tree operations are main-thread only.
 	</description>
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="cancel">
+			<return type="void" />
+			<description>Frees any unattached root or parked branches and resets the helper to [constant PHASE_IDLE]. If the root was already attached to the target parent, it remains in the tree.</description>
+		</method>
+		<method name="get_instantiate_progress" qualifiers="const">
+			<return type="Vector2i" />
+			<description>Returns [code](instantiated, total)[/code] node counts for [constant PHASE_INSTANTIATING]. Both values are 0 when [member slice_instantiate] is [code]false[/code] or when started via [method start_from_node].</description>
+		</method>
+		<method name="get_max_reveals_per_tick" qualifiers="const">
+			<return type="int" />
+			<description>Returns the maximum number of branches revealed per [method tick] call during [constant PHASE_REVEALING].</description>
+		</method>
+		<method name="get_max_slice_depth" qualifiers="const">
+			<return type="int" />
+			<description>Returns the maximum hierarchy depth used when parking branches off-tree.</description>
+		</method>
+		<method name="get_phase" qualifiers="const">
+			<return type="int" enum="DSSceneSlicer.Phase" />
+			<description>Returns the current pipeline phase ([constant PHASE_IDLE], [constant PHASE_INSTANTIATING], [constant PHASE_ATTACHING], [constant PHASE_REVEALING], or [constant PHASE_DONE]).</description>
+		</method>
+		<method name="get_progress" qualifiers="const">
+			<return type="Vector2i" />
+			<description>Returns [code](attached, total)[/code] branch counts for [constant PHASE_ATTACHING].</description>
+		</method>
+		<method name="get_reveal_progress" qualifiers="const">
+			<return type="Vector2i" />
+			<description>Returns [code](revealed, total)[/code] branch counts for [constant PHASE_REVEALING]. Both values are 0 when staged reveal was not requested.</description>
+		</method>
+		<method name="get_root" qualifiers="const">
+			<return type="Node" />
+			<description>Returns the instantiated root node, or [code]null[/code] before creation, after [method cancel], or if the root was freed externally.</description>
+		</method>
+		<method name="get_slice_instantiate" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if [method start] instantiates scenes incrementally from [SceneState].</description>
+		</method>
+		<method name="get_slice_scripted_containers" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if scripted container nodes may be recursively split when parking branches.</description>
+		</method>
+		<method name="is_done" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] when all instantiation, attach, and staged reveal work has completed ([constant PHASE_DONE]).</description>
+		</method>
+		<method name="set_max_reveals_per_tick">
+			<return type="void" />
+			<param index="0" name="count" type="int" />
+			<description>Sets the maximum number of branches revealed per [method tick] call during [constant PHASE_REVEALING].</description>
+		</method>
+		<method name="set_max_slice_depth">
+			<return type="void" />
+			<param index="0" name="depth" type="int" />
+			<description>Sets the maximum hierarchy depth (clamped to [code][1, 32][/code]) when parking branches off-tree.</description>
+		</method>
+		<method name="set_slice_instantiate">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Controls whether [method start] instantiates scenes incrementally from [SceneState].</description>
+		</method>
+		<method name="set_slice_scripted_containers">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Controls whether scripted container nodes may be recursively split when parking branches.</description>
+		</method>
 		<method name="start">
 			<return type="bool" />
 			<param index="0" name="parent" type="Node" />
 			<param index="1" name="packed" type="PackedScene" />
 			<param index="2" name="staged_reveal" type="bool" default="false" />
-			<description>Instantiates [param packed] off-tree, detaches its top-level branches into an off-tree container, and adds the instantiated root to [param parent]. When [param staged_reveal] is true, branches are hidden while attaching and are revealed a few at a time by [method tick]. Returns [code]false[/code] if called off the main thread or if the arguments are invalid. Existing state is cancelled before starting again.</description>
+			<description>Begins mounting [param packed] under [param parent]. When [member slice_instantiate] is [code]true[/code], enters [constant PHASE_INSTANTIATING] with zero synchronous instantiation hitch; otherwise instantiates synchronously and enters [constant PHASE_ATTACHING] (or [constant PHASE_DONE] for 0-child scenes). When [param staged_reveal] is [code]true[/code], visible leaf branches are hidden while attaching and revealed by [method tick] up to [member max_reveals_per_tick] per tick. Returns [code]false[/code] if called off the main thread or if arguments are invalid.</description>
+		</method>
+		<method name="start_from_node">
+			<return type="bool" />
+			<param index="0" name="parent" type="Node" />
+			<param index="1" name="root" type="Node" />
+			<param index="2" name="staged_reveal" type="bool" default="false" />
+			<description>Begins mounting an already-instantiated off-tree [param root] under [param parent] without re-instantiating. Parks branches off-tree, attaches [param root] to [param parent], and enters [constant PHASE_ATTACHING]. Returns [code]false[/code] if called off the main thread, if [param root] is already in a tree or has a parent, or if arguments are invalid.</description>
+		</method>
+		<method name="start_instantiate_only">
+			<return type="bool" />
+			<param index="0" name="packed" type="PackedScene" />
+			<description>Begins incremental off-tree instantiation of [param packed] ([constant PHASE_INSTANTIATING]) without attaching the result to any parent. Once [method tick] returns [code]true[/code], call [method take_root] to claim ownership of the off-tree root node.</description>
+		</method>
+		<method name="take_root">
+			<return type="Node" />
+			<description>Transfers ownership of the off-tree root node created by [method start_instantiate_only] once [constant PHASE_DONE] is reached, returning [code]null[/code] if not ready, already taken, or started via [method start] / [method start_from_node].</description>
 		</method>
 		<method name="tick">
 			<return type="bool" />
 			<param index="0" name="budget_usec" type="int" default="4000" />
-			<description>Attaches parked branches to the root until the wall-clock budget [param budget_usec] is reached or no branches remain. If [method start] used [code]staged_reveal = true[/code], also reveals attached branches a few at a time under the same budget. Returns [code]true[/code] when all attach and reveal work is complete and emits [signal finished] on that call. Budget with [method Time.get_ticks_usec], not [code]_process(delta)[/code], which is clamped by the engine.</description>
-		</method>
-		<method name="is_done">
-			<return type="bool" />
-			<description>Returns [code]true[/code] when a start has completed, no parked branches remain, and any staged reveal has finished.</description>
-		</method>
-		<method name="get_progress">
-			<return type="Vector2i" />
-			<description>Returns [code](attached, total)[/code] branch counts for the current attach.</description>
-		</method>
-		<method name="get_reveal_progress">
-			<return type="Vector2i" />
-			<description>Returns [code](revealed, total)[/code] branch counts for the staged reveal. Both values are 0 when staged reveal was not requested.</description>
-		</method>
-		<method name="get_root">
-			<return type="Node" />
-			<description>Returns the instantiated root node, or [code]null[/code] before a successful [method start] or after [method cancel].</description>
-		</method>
-		<method name="cancel">
-			<return type="void" />
-			<description>Frees any parked branches and clears the helper state. The already-attached root is left in the tree.</description>
+			<description>Advances the active phase until the wall-clock budget [param budget_usec] is reached (or [member max_reveals_per_tick] during [constant PHASE_REVEALING]). Returns [code]true[/code] when [constant PHASE_DONE] is reached and emits [signal finished] exactly once on completion. Budget with [method Time.get_ticks_usec], not [code]_process(delta)[/code], which is clamped by the engine.</description>
 		</method>
 	</methods>
+	<members>
+		<member name="max_reveals_per_tick" type="int" setter="set_max_reveals_per_tick" getter="get_max_reveals_per_tick" default="2">
+			Maximum number of branches revealed per [method tick] call during [constant PHASE_REVEALING] when [code]staged_reveal[/code] is enabled. Set to [code]0[/code] to uncap count and budget only by [code]budget_usec[/code].
+		</member>
+		<member name="max_slice_depth" type="int" setter="set_max_slice_depth" getter="get_max_slice_depth" default="4">
+			Maximum hierarchy depth (clamped to [code][1, 32][/code]) to recurse when parking branches off-tree. Depth 1 slices only direct children of the root; higher values split large scriptless container nodes into smaller per-frame attach units.
+		</member>
+		<member name="slice_instantiate" type="bool" setter="set_slice_instantiate" getter="get_slice_instantiate" default="true">
+			When [code]true[/code], [method start] instantiates [PackedScene] nodes incrementally from [SceneState] across [method tick] calls instead of running [method PackedScene.instantiate] synchronously inside [method start].
+		</member>
+		<member name="slice_scripted_containers" type="bool" setter="set_slice_scripted_containers" getter="get_slice_scripted_containers" default="false">
+			When [code]false[/code], containers with an attached script are parked and attached atomically so their [code]@onready[/code] and child-dependent [method Node._ready] logic remain intact. Set to [code]true[/code] only when scripted containers do not depend on their children in [method Node._ready].
+		</member>
+	</members>
 	<signals>
 		<signal name="finished">
-			<description>Emitted when [method tick] finishes the final attach or reveal step.</description>
+			<description>Emitted once when [method tick] reaches [constant PHASE_DONE].</description>
 		</signal>
 	</signals>
+	<constants>
+		<constant name="PHASE_IDLE" value="0" enum="Phase">
+			No scene mount is active.
+		</constant>
+		<constant name="PHASE_INSTANTIATING" value="1" enum="Phase">
+			Incrementally instantiating nodes, properties, and connections from [SceneState].
+		</constant>
+		<constant name="PHASE_ATTACHING" value="2" enum="Phase">
+			Progressively attaching parked branches into the [SceneTree].
+		</constant>
+		<constant name="PHASE_REVEALING" value="3" enum="Phase">
+			Progressively restoring visibility on attached leaf branches.
+		</constant>
+		<constant name="PHASE_DONE" value="4" enum="Phase">
+			All mounting work is complete.
+		</constant>
+	</constants>
 </class>
