@@ -1410,6 +1410,79 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 		}
 	}
 
+	// Tier 1: O(1) prebuilt scene-dependency index inside textures.dspkg.
+	const String archive_path = resolve_archive_path();
+	if (!archive_path.is_empty()) {
+		Ref<DSPkg> archive;
+		{
+			std::lock_guard<std::mutex> lock(state().archive_mutex);
+			State &s = state();
+			if (s.archive.is_valid() && s.archive_path == archive_path) {
+				archive = s.archive;
+			}
+		}
+		if (archive.is_null()) {
+			Ref<DSPkg> fresh = dsgd_texture_pipeline::open_archive_with_pairing(
+					archive_path, s_preloader_unauth_dedup, "DirectStorage Preloader", true);
+			if (fresh.is_valid()) {
+				std::lock_guard<std::mutex> lock(state().archive_mutex);
+				State &s = state();
+				if (s.archive.is_valid() && s.archive_path == archive_path) {
+					archive = s.archive;
+				} else {
+					s.archive_path = archive_path;
+					s.archive = fresh;
+					archive = fresh;
+				}
+			}
+		}
+		if (archive.is_valid() && archive->has_scene_dependencies()) {
+			const PackedStringArray indexed_deps = archive->get_scene_dependencies(root_scene);
+			if (!indexed_deps.is_empty()) {
+				ProjectSettings *ps = ProjectSettings::get_singleton();
+				const bool skip_import_check = ps != nullptr &&
+						static_cast<bool>(ps->get_setting("dsgd_extension/skip_archive_import_check", false));
+				std::unordered_set<std::string> indexed_set;
+				std::vector<String> indexed_list;
+				indexed_list.reserve(static_cast<size_t>(indexed_deps.size()));
+				for (int64_t i = 0; i < indexed_deps.size(); ++i) {
+					const String &dep_path = indexed_deps[i];
+					if (!is_engine_source_path(dep_path)) {
+						continue;
+					}
+					if (!skip_import_check) {
+						const Dictionary info = archive->get_entry_info(dep_path);
+						if (!info.is_empty() && static_cast<bool>(info.get("as_image_texture", false))) {
+							continue;
+						}
+					}
+					const std::string dep_key(dep_path.utf8().get_data());
+					if (indexed_set.insert(dep_key).second) {
+						indexed_list.push_back(dep_path);
+					}
+				}
+				if (!indexed_list.empty()) {
+					std::sort(indexed_list.begin(), indexed_list.end(), [](const String &a, const String &b) {
+						return a < b;
+					});
+					PackedStringArray out;
+					out.resize(static_cast<int64_t>(indexed_list.size()));
+					for (size_t i = 0; i < indexed_list.size(); ++i) {
+						out.set(static_cast<int64_t>(i), indexed_list[i]);
+					}
+					{
+						std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+						if (s_scene_deps_cache.size() >= 256) {
+							s_scene_deps_cache.clear();
+						}
+						s_scene_deps_cache[cache_key] = out;
+					}
+					return out;
+				}
+			}
+		}
+	}
+
 	ResourceLoader *rl = ResourceLoader::get_singleton();
 	if (rl == nullptr) {
 		return PackedStringArray();
