@@ -3376,3 +3376,126 @@ GDEX_TEST(dspkg, gdeflate_validated_flag_set_when_valid_and_cleared_on_mismatch)
 		GDEX_EXPECT_EQ(static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED), 0);
 	}
 }
+
+GDEX_TEST_T(dspkg, scene_dependencies_roundtrip_and_entries_unchanged, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_scene_deps.dstex";
+	const char *pkg_path = "user://gdextest_scene_deps.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x1234ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://main/tex_a.png"), godot::String(dstex_path))),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://shared/tex_b.png"), godot::String(dstex_path))),
+			static_cast<int64_t>(godot::OK));
+
+	godot::PackedStringArray deps;
+	deps.push_back("res://shared/tex_b.png");
+	deps.push_back("res://main/tex_a.png");
+	deps.push_back("res://shared/tex_b.png");
+	deps.push_back("res://unpacked/missing.png");
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_scene_dependencies(godot::String("res://main/level.tscn"), deps)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x1234ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_EXPECT_TRUE(reader->has_scene_dependencies());
+	GDEX_EXPECT_EQ(reader->get_entry_count(), 2);
+	godot::Array entries = reader->get_entries();
+	GDEX_EXPECT_EQ(static_cast<int64_t>(entries.size()), static_cast<int64_t>(2));
+
+	godot::PackedStringArray got = reader->get_scene_dependencies(godot::String("res://main/level.tscn"));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(got.size()), static_cast<int64_t>(2));
+	GDEX_EXPECT_TRUE(got[0] == godot::String("res://main/tex_a.png"));
+	GDEX_EXPECT_TRUE(got[1] == godot::String("res://shared/tex_b.png"));
+
+	godot::PackedStringArray miss = reader->get_scene_dependencies(godot::String("res://other/level.tscn"));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(miss.size()), static_cast<int64_t>(0));
+}
+
+GDEX_TEST_T(dspkg, scene_dependencies_encrypted_toc_roundtrip, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_scene_deps_enc.dstex";
+	const char *pkg_path = "user://gdextest_scene_deps_enc.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+
+	godot::PackedByteArray key_bytes;
+	key_bytes.resize(32);
+	for (int i = 0; i < 32; ++i) {
+		key_bytes.set(i, static_cast<uint8_t>(0xA0 + i));
+	}
+	const int scope_token = godot::DSPkg::begin_global_key_scope(key_bytes);
+	GDEX_ASSERT_TRUE(scope_token > 0);
+	ctx.add_teardown([scope_token]() {
+		godot::DSPkg::end_global_key_scope(scope_token);
+	});
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x5678ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_encryption_key_bytes(key_bytes)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://zone/tex_1.png"), godot::String(dstex_path))),
+			static_cast<int64_t>(godot::OK));
+	godot::PackedStringArray deps;
+	deps.push_back("res://zone/tex_1.png");
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_scene_dependencies(godot::String("res://zone/level.tscn"), deps)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x5678ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_EXPECT_TRUE(reader->has_scene_dependencies());
+	godot::PackedStringArray got = reader->get_scene_dependencies(godot::String("res://zone/level.tscn"));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(got.size()), static_cast<int64_t>(1));
+	GDEX_EXPECT_TRUE(got[0] == godot::String("res://zone/tex_1.png"));
+}
+
+GDEX_TEST_T(dspkg, archive_without_scene_dependencies_returns_false_and_empty, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_no_scene_deps.dstex";
+	const char *pkg_path = "user://gdextest_no_scene_deps.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String("res://plain/tex.png"), godot::String(dstex_path))),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path))), static_cast<int64_t>(godot::OK));
+	GDEX_EXPECT_FALSE(reader->has_scene_dependencies());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(reader->get_scene_dependencies(godot::String("res://plain/level.tscn")).size()),
+			static_cast<int64_t>(0));
+}

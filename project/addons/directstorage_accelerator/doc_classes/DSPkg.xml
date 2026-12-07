@@ -165,5 +165,20 @@
 			<return type="int" />
 			<description>Returns the configured repack codec, or -1 when the source codec is kept.</description>
 		</method>
+		<method name="set_scene_dependencies">
+			<return type="int" />
+			<param index="0" name="scene_path" type="String" />
+			<param index="1" name="dependencies" type="PackedStringArray" />
+			<description>Records the list of prewarmable texture resource paths referenced by [param scene_path] so [method finalize] stores an O(1) scene-dependency index in the v5 header extension table. Returns [constant OK] on success, [constant ERR_UNCONFIGURED] when not building, or [constant ERR_INVALID_PARAMETER] if [param scene_path] is empty.</description>
+		</method>
+		<method name="has_scene_dependencies" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if the currently opened archive contains a prebuilt scene-dependency index.</description>
+		</method>
+		<method name="get_scene_dependencies" qualifiers="const">
+			<return type="PackedStringArray" />
+			<param index="0" name="scene_path" type="String" />
+			<description>Returns the indexed texture dependency paths for [param scene_path] from the opened archive, or an empty [PackedStringArray] when the archive has no scene-dependency index or [param scene_path] is not indexed.</description>
+		</method>
 	</methods>
 </class>

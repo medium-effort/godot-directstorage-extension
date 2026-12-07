@@ -114,6 +114,8 @@ var _target_dspkg_path: String = ""
 const LEGACY_TEMP_DSPKG_PATH: String = "user://temp_textures.dspkg"
 ## Archive entry paths successfully added in this export.
 var _archive_entries: Dictionary = {}
+## Exported scene paths (.tscn / .scn) recorded for prebuilt scene-dependency indexing.
+var _exported_scenes: Array[String] = []
 ## Payloads removed from the PCK. Any skip means the game can only load that
 ## texture from the archive, so this - not the add count - decides the contract.
 var _skipped_payloads: int = 0
@@ -364,6 +366,7 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 	_merge_license_files = _option_bool(OPTION_MERGE_LICENSE_FILES, true) if _is_windows_export else false
 
 	_archive_entries.clear()
+	_exported_scenes.clear()
 	_skipped_payloads = 0
 	_expect_archive = false
 	_archive_failed = false
@@ -674,6 +677,11 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 		print(LOG_PREFIX + "Preserving remap metadata in PCK: ", path)
 		return
 
+	var ext := path.get_extension().to_lower()
+	if ext == "tscn" or ext == "scn":
+		_exported_scenes.append(path)
+		return
+
 	var dstex_path := _resolve_dstex_path(path)
 	if dstex_path.is_empty():
 		return
@@ -798,6 +806,7 @@ func _export_end() -> void:
 		_cleanup_staging()
 		_remove_file_silent(_target_dspkg_path)
 	elif _dspkg != null and _outcome != _policy.OUTCOME_DISABLED and _outcome != _policy.OUTCOME_FAILED and not _archive_entries.is_empty():
+		_populate_scene_dependencies()
 		var err: Error = _dspkg.finalize()
 		if err != OK:
 			dspkg_ok = false
@@ -1471,3 +1480,58 @@ func _report_storage_failure(stage: String, err: Error, abs_path: String) -> voi
 		detail += "."
 	detail += " Partial archives were removed."
 	push_error(detail)
+
+
+static func _resolve_scene_dep_path(raw_dep: String) -> String:
+	var path: String = raw_dep.strip_edges()
+	if path.is_empty():
+		return ""
+	var sep_idx: int = path.find("::")
+	if sep_idx >= 0:
+		var suffix: String = path.substr(sep_idx + 2).strip_edges()
+		if not suffix.is_empty():
+			path = suffix
+	if path.begins_with("uid://"):
+		var uid: int = ResourceUID.text_to_id(path)
+		if uid != ResourceUID.INVALID_ID and ResourceUID.has_id(uid):
+			return ResourceUID.get_id_path(uid)
+		return ""
+	return path
+
+
+func _collect_scene_archive_deps(scene_path: String) -> PackedStringArray:
+	const TRAVERSABLE_EXTS: PackedStringArray = ["tscn", "scn", "tres", "res", "material", "godot", "glb", "gltf", "lmbake"]
+	var found: Dictionary = {}
+	var visited: Dictionary = {}
+	var stack: Array[String] = [_resolve_scene_dep_path(scene_path)]
+	while not stack.is_empty():
+		var current: String = stack.pop_back()
+		if current.is_empty() or visited.has(current):
+			continue
+		visited[current] = true
+		if not ResourceLoader.exists(current):
+			continue
+		for dep in ResourceLoader.get_dependencies(current):
+			var dep_path := _resolve_scene_dep_path(dep)
+			if dep_path.is_empty() or visited.has(dep_path):
+				continue
+			if _archive_entries.has(dep_path):
+				found[dep_path] = true
+			elif TRAVERSABLE_EXTS.has(dep_path.get_extension().to_lower()):
+				stack.push_back(dep_path)
+	var out := PackedStringArray(found.keys())
+	out.sort()
+	return out
+
+
+func _populate_scene_dependencies() -> void:
+	if _dspkg == null or _exported_scenes.is_empty() or not _dspkg.has_method("set_scene_dependencies"):
+		return
+	var indexed_count: int = 0
+	for scene_path in _exported_scenes:
+		var deps := _collect_scene_archive_deps(scene_path)
+		if not deps.is_empty():
+			if _dspkg.call("set_scene_dependencies", scene_path, deps) == OK:
+				indexed_count += 1
+	if indexed_count > 0:
+		print(LOG_PREFIX + "Indexed texture dependencies for ", indexed_count, " exported scene(s).")

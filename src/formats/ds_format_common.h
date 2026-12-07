@@ -57,10 +57,12 @@ constexpr uint64_t DSPKG_CAP_SHARED_PAYLOAD = 1ULL << 7;
 // A v5 TEXTURE entry carries DS_TLV_TAG_TEXTURE_LAYERED and stores
 // mip_count * depth_or_layers subresource records.
 constexpr uint64_t DSPKG_CAP_LAYERED_TEXTURE = 1ULL << 8;
+// v5 header extension table carries DS_TLV_TAG_SCENE_DEPS (prebuilt scene->texture index).
+constexpr uint64_t DSPKG_CAP_SCENE_DEPS = 1ULL << 9;
 constexpr uint64_t DSPKG_CAP_KNOWN_MASK =
 		DSPKG_CAP_ZSTD | DSPKG_CAP_GACL | DSPKG_CAP_CHUNKED | DSPKG_CAP_CONTENT_HASH |
 		DSPKG_CAP_MESH | DSPKG_CAP_CRYPTO_V2 | DSPKG_CAP_MULTI_ARCHIVE |
-		DSPKG_CAP_SHARED_PAYLOAD | DSPKG_CAP_LAYERED_TEXTURE;
+		DSPKG_CAP_SHARED_PAYLOAD | DSPKG_CAP_LAYERED_TEXTURE | DSPKG_CAP_SCENE_DEPS;
 
 // DSTex v3 capability word layout. Bits 0-7 and 8-15 carry the codec and GACL
 // transform directly; bit 16 is the chunked summary; bits 17-63 are reserved.
@@ -89,6 +91,9 @@ constexpr uint32_t DS_TLV_TAG_TEXTURE_LOGICAL = 0x0005;
 // layer/depth count. Requires DSPKG_CAP_LAYERED_TEXTURE and a v5 TEXTURE
 // entry. Absent means a standard 2D texture.
 constexpr uint32_t DS_TLV_TAG_TEXTURE_LAYERED = 0x0006;
+// Prebuilt scene->texture dependency index in v5 header extension table.
+// Requires DSPKG_CAP_SCENE_DEPS.
+constexpr uint32_t DS_TLV_TAG_SCENE_DEPS = 0x0007;
 constexpr uint32_t DS_TLV_TAG_EXPERIMENTAL_MIN = 0x8000;
 constexpr uint32_t DS_TLV_HEADER_SIZE = 8;
 constexpr uint32_t DS_TLV_MAX_PAYLOAD = 1024 * 1024;

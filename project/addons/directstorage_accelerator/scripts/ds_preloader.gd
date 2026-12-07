@@ -225,31 +225,45 @@ static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedSt
 		if not normalized.is_empty():
 			dirs[normalized] = true
 
-	# Fast-path for exported builds / packages: when textures.dspkg exists and coverage dirs are provided,
-	# query DSPkg entries directly (<0.5 ms) and avoid the slow 100+ ms recursive dependency crawl.
+	# Fast-path for exported builds / packages:
+	# Tier 1: O(1) prebuilt scene-dependency index inside textures.dspkg (works even when extra_scan_dirs is empty).
+	# Tier 2: extra_scan_dirs prefix scan of DSPkg.get_entries() (<0.5 ms).
 	var pkg_path: String = _resolve_dspkg_path()
 	var skip_import_check := bool(ProjectSettings.get_setting("dsgd_extension/skip_archive_import_check", false))
-	if not extra_scan_dirs.is_empty() and not pkg_path.is_empty() and ClassDB.class_exists("DSPkg"):
+	if not pkg_path.is_empty() and ClassDB.class_exists("DSPkg"):
 		var dspkg: RefCounted = ClassDB.instantiate("DSPkg")
-		if dspkg != null and dspkg.has_method("open") and dspkg.has_method("get_entries"):
+		if dspkg != null and dspkg.has_method("open"):
 			var archive_id: int = int(ProjectSettings.get_setting("dsgd_extension/archive_id", 0))
 			if dspkg.call("open", pkg_path, archive_id) == OK:
-				var pkg_entries: Array = dspkg.call("get_entries")
-				for entry in pkg_entries:
-					var entry_str := String(entry)
-					if not _is_prewarmable_texture(entry_str):
-						continue
-					var in_coverage := false
-					for dir in dirs.keys():
-						if entry_str.begins_with(dir):
-							in_coverage = true
-							break
-					if in_coverage and not _is_archive_entry_excluded(dspkg, entry_str, skip_import_check):
-						found[entry_str] = true
-				if not found.is_empty():
-					var out := PackedStringArray(found.keys())
-					out.sort()
-					return out
+				if not root_scene.is_empty() and dspkg.has_method("has_scene_dependencies") and dspkg.has_method("get_scene_dependencies") and bool(dspkg.call("has_scene_dependencies")):
+					var indexed_deps: PackedStringArray = dspkg.call("get_scene_dependencies", root_scene)
+					for dep_entry in indexed_deps:
+						var dep_str := String(dep_entry)
+						if not _is_prewarmable_texture(dep_str):
+							continue
+						if not _is_archive_entry_excluded(dspkg, dep_str, skip_import_check):
+							found[dep_str] = true
+					if not found.is_empty():
+						var indexed_out := PackedStringArray(found.keys())
+						indexed_out.sort()
+						return indexed_out
+				if not extra_scan_dirs.is_empty() and dspkg.has_method("get_entries"):
+					var pkg_entries: Array = dspkg.call("get_entries")
+					for entry in pkg_entries:
+						var entry_str := String(entry)
+						if not _is_prewarmable_texture(entry_str):
+							continue
+						var in_coverage := false
+						for dir in dirs.keys():
+							if entry_str.begins_with(dir):
+								in_coverage = true
+								break
+						if in_coverage and not _is_archive_entry_excluded(dspkg, entry_str, skip_import_check):
+							found[entry_str] = true
+					if not found.is_empty():
+						var out := PackedStringArray(found.keys())
+						out.sort()
+						return out
 
 	var visited: Dictionary = {}
 	var stack: Array[String] = []

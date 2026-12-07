@@ -263,6 +263,7 @@ private:
 	int repack_target = -1;
 	int repack_level = 3;
 	std::vector<DSPkgStagedEntry> staging_entries;
+	HashMap<String, PackedStringArray> staged_scene_deps;
 	bool is_building = false;
 	bool m_encryption_enabled = false;
 	std::array<uint8_t, 32> m_encryption_key = {};
@@ -289,6 +290,8 @@ private:
 	HashMap<String, DSPkgEntry> entries_by_path;
 	HashMap<uint64_t, Vector<DSPkgEntry>> entries_by_hash;
 	HashMap<uint64_t, DSPkgOffsetEntry> entries_by_offset;
+	HashMap<String, PackedStringArray> scene_dependencies;
+	bool has_scene_deps_index = false;
 	bool is_opened = false;
 	bool gdeflate_validated = false;
 
@@ -326,6 +329,7 @@ public:
 	Error set_repack_compression_format(int p_format, int p_level = 3);
 	int get_repack_compression_format() const;
 	Error add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata = Dictionary());
+	Error set_scene_dependencies(const String &p_scene_path, const PackedStringArray &p_dependencies);
 	Error set_encryption_key(const String &p_key_hex);
 	Error set_encryption_key_bytes(const PackedByteArray &p_key_bytes);
 	Error finalize();
@@ -375,6 +379,8 @@ public:
 	Array get_mip_entries_for_offset(uint64_t p_offset) const;
 	int get_entry_count() const;
 	Array get_entries() const;
+	bool has_scene_dependencies() const;
+	PackedStringArray get_scene_dependencies(const String &p_scene_path) const;
 };
 
 } // namespace godot
