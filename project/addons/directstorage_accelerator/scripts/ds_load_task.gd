@@ -25,6 +25,7 @@ var _done: bool = false
 var _cancelled: bool = false
 var _result: Resource = null
 var _cancel_cb: Callable = Callable()
+var _prefer_gpu: bool = true
 
 
 func _init(p_path: String = "") -> void:
@@ -62,6 +63,11 @@ func get_result() -> Resource:
 	return _result
 
 
+## Returns the [method DSGD.get_debug_prefer_gpu] route active when this task was created.
+func get_prefer_gpu() -> bool:
+	return _prefer_gpu
+
+
 ## Cancels the underlying load and drains any background [ResourceLoader] state
 ## so strong references are not retained.
 func cancel() -> void:
@@ -75,6 +81,10 @@ func cancel() -> void:
 
 func _set_cancel_callback(cb: Callable) -> void:
 	_cancel_cb = cb
+
+
+func _set_prefer_gpu(prefer_gpu: bool) -> void:
+	_prefer_gpu = prefer_gpu
 
 
 func _set_progress(stage: String, ratio: float) -> void:

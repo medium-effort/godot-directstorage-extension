@@ -30,6 +30,7 @@
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/resource_loader.hpp>
+#include <godot_cpp/classes/resource_uid.hpp>
 #include <godot_cpp/classes/texture.hpp>
 #include <godot_cpp/classes/texture2d_array.hpp>
 #include <godot_cpp/classes/texture2d_array_rd.hpp>
@@ -49,12 +50,17 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace godot {
 
 std::mutex DSPreloader::scene_prep_mutex;
 std::vector<DSPreloader::ScenePrepJob *> DSPreloader::scene_prep_jobs;
 std::vector<DSPreloader::CompletedScenePrep> DSPreloader::completed_scene_preps;
+static std::mutex s_scene_deps_mutex;
+static std::unordered_map<std::string, PackedStringArray> s_scene_deps_cache;
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
@@ -1355,18 +1361,141 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 	}
 }
 
+static String resolve_dependency_path_native(const String &p_dep) {
+	String s = p_dep.strip_edges();
+	if (s.is_empty()) {
+		return String();
+	}
+	if (s.contains("::")) {
+		// Section 2 is fallback path per ResourceFormatLoader spec: uid::type::path or uid::::path.
+		const String fallback = s.get_slice("::", 2).strip_edges();
+		if (!fallback.is_empty() && (fallback.begins_with("res://") || fallback.begins_with("user://"))) {
+			return fallback;
+		}
+		s = s.get_slice("::", 0).strip_edges();
+	}
+	if (s.begins_with("uid://")) {
+		ResourceUID *uid_mgr = ResourceUID::get_singleton();
+		if (uid_mgr != nullptr) {
+			const int64_t uid = uid_mgr->text_to_id(s);
+			if (uid != ResourceUID::INVALID_ID && uid_mgr->has_id(uid)) {
+				const String resolved = uid_mgr->get_id_path(uid);
+				if (!resolved.is_empty()) {
+					return resolved;
+				}
+			}
+		}
+	}
+	return s;
+}
+
+static bool is_traversable_resource_native(const String &p_path) {
+	const String ext = p_path.get_extension().to_lower();
+	return ext == "tscn" || ext == "scn" || ext == "tres" || ext == "res" ||
+		ext == "material" || ext == "godot" || ext == "glb" || ext == "gltf" ||
+		ext == "lmbake";
+}
+
+PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_scene_path) {
+	const String root_scene = resolve_dependency_path_native(p_scene_path);
+	if (root_scene.is_empty()) {
+		return PackedStringArray();
+	}
+	const std::string cache_key(root_scene.utf8().get_data());
+	{
+		std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+		auto it = s_scene_deps_cache.find(cache_key);
+		if (it != s_scene_deps_cache.end()) {
+			return it->second;
+		}
+	}
+
+	ResourceLoader *rl = ResourceLoader::get_singleton();
+	if (rl == nullptr) {
+		return PackedStringArray();
+	}
+
+	std::unordered_set<std::string> visited;
+	std::unordered_set<std::string> found_set;
+	std::vector<String> found_list;
+	std::vector<String> stack;
+	stack.push_back(root_scene);
+
+	while (!stack.empty()) {
+		const String current = stack.back();
+		stack.pop_back();
+		if (current.is_empty()) {
+			continue;
+		}
+		const std::string cur_key(current.utf8().get_data());
+		if (!visited.insert(cur_key).second) {
+			continue;
+		}
+		if (!rl->exists(current)) {
+			continue;
+		}
+		const PackedStringArray deps = rl->get_dependencies(current);
+		for (int64_t i = 0; i < deps.size(); i++) {
+			const String dep_path = resolve_dependency_path_native(deps[i]);
+			if (dep_path.is_empty()) {
+				continue;
+			}
+			const std::string dep_key(dep_path.utf8().get_data());
+			if (visited.find(dep_key) != visited.end()) {
+				continue;
+			}
+			if (is_engine_source_path(dep_path)) {
+				if (found_set.insert(dep_key).second) {
+					found_list.push_back(dep_path);
+				}
+			} else if (is_traversable_resource_native(dep_path)) {
+				stack.push_back(dep_path);
+			}
+		}
+	}
+
+	std::sort(found_list.begin(), found_list.end(), [](const String &a, const String &b) {
+		return a < b;
+	});
+	PackedStringArray out;
+	out.resize(static_cast<int64_t>(found_list.size()));
+	for (size_t i = 0; i < found_list.size(); i++) {
+		out.set(static_cast<int64_t>(i), found_list[i]);
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+		if (s_scene_deps_cache.size() >= 256) {
+			s_scene_deps_cache.clear();
+		}
+		s_scene_deps_cache[cache_key] = out;
+	}
+	return out;
+}
+
+void DSPreloader::clear_scene_deps_cache() {
+	std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+	s_scene_deps_cache.clear();
+}
+
 void DSPreloader::scene_prep_entry(void *p_userdata) {
 	ScenePrepJob *job = static_cast<ScenePrepJob *>(p_userdata);
 	if (job == nullptr) {
 		return;
 	}
+	PackedStringArray paths = job->paths;
+	if (paths.is_empty() && !job->scene_path.is_empty()) {
+		paths = collect_scene_textures_native(job->scene_path);
+	}
 	uint64_t tag = 0;
-	if (job->prefer_gpu) {
-		tag = prewarm_gpu_async(job->paths, job->chunk_size, true, job->max_chunk_bytes);
-	} else if (job->paced_cpu) {
-		tag = prewarm_cpu_paced_async(job->paths);
-	} else {
-		tag = prewarm_async(job->paths);
+	if (!paths.is_empty()) {
+		if (job->prefer_gpu) {
+			tag = prewarm_gpu_async(paths, job->chunk_size, true, job->max_chunk_bytes);
+		} else if (job->paced_cpu) {
+			tag = prewarm_cpu_paced_async(paths);
+		} else {
+			tag = prewarm_async(paths);
+		}
 	}
 	bool cancel = false;
 	{
@@ -1384,7 +1513,8 @@ void DSPreloader::scene_prep_entry(void *p_userdata) {
 }
 
 int64_t DSPreloader::queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
-		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu) {
+		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu,
+		const String &p_scene_path) {
 	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 	if (pool == nullptr) {
 		return -1;
@@ -1392,6 +1522,7 @@ int64_t DSPreloader::queue_scene_prep(int64_t p_scene_tag, const PackedStringArr
 	ScenePrepJob *job = new ScenePrepJob();
 	job->scene_tag = p_scene_tag;
 	job->paths = p_paths;
+	job->scene_path = p_scene_path;
 	job->chunk_size = p_chunk_size;
 	job->prefer_gpu = p_prefer_gpu;
 	job->max_chunk_bytes = p_max_chunk_bytes;
@@ -3582,6 +3713,7 @@ void DSPreloader::shutdown() {
 		state().shutdown_generation++;
 		state().pending_cv.notify_all();
 	}
+	clear_scene_deps_cache();
 	// Stage 1 scene prep tasks: bounded drain, then reap. A job whose worker
 	// is still inside it is deliberately leaked rather than freed underneath it.
 	{

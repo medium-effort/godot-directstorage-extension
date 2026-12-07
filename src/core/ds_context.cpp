@@ -2164,9 +2164,10 @@ void DSContext::reset_stream_slice_stats() {
 }
 
 int64_t DSContext::queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
-		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu) {
+		int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu,
+		const String &p_scene_path) {
 	return DSPreloader::queue_scene_prep(p_scene_tag, p_paths, p_chunk_size,
-			p_prefer_gpu, p_max_chunk_bytes, p_paced_cpu);
+			p_prefer_gpu, p_max_chunk_bytes, p_paced_cpu, p_scene_path);
 }
 
 Array DSContext::take_completed_scene_preps() {
@@ -2592,7 +2593,7 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_stream_background_pacing", "enabled"), &DSContext::set_stream_background_pacing);
 	ClassDB::bind_method(D_METHOD("is_stream_background_pacing"), &DSContext::is_stream_background_pacing);
 	ClassDB::bind_method(D_METHOD("reset_stream_slice_stats"), &DSContext::reset_stream_slice_stats);
-	ClassDB::bind_method(D_METHOD("queue_scene_prep", "scene_tag", "paths", "chunk_size", "prefer_gpu", "max_chunk_bytes", "paced_cpu"), &DSContext::queue_scene_prep);
+	ClassDB::bind_method(D_METHOD("queue_scene_prep", "scene_tag", "paths", "chunk_size", "prefer_gpu", "max_chunk_bytes", "paced_cpu", "scene_path"), &DSContext::queue_scene_prep, DEFVAL(String()));
 	ClassDB::bind_method(D_METHOD("take_completed_scene_preps"), &DSContext::take_completed_scene_preps);
 	ClassDB::bind_method(D_METHOD("cancel_scene_prep", "scene_tag"), &DSContext::cancel_scene_prep);
 	ClassDB::bind_method(D_METHOD("prewarm_async", "paths"), &DSContext::prewarm_async);

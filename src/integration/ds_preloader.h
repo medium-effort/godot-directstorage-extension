@@ -178,7 +178,10 @@ public:
 	// inside tick_stream() before the GPU pump so newly queued textures can be
 	// pumped on the next frame. Stage 2 scene loading stays in GDScript.
 	static int64_t queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,
-			int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu);
+			int p_chunk_size, bool p_prefer_gpu, int64_t p_max_chunk_bytes, bool p_paced_cpu,
+			const String &p_scene_path = String());
+	static PackedStringArray collect_scene_textures_native(const String &p_scene_path);
+	static void clear_scene_deps_cache();
 	static void reap_scene_prep_tasks();
 	static Array take_completed_scene_preps();
 	static void cancel_scene_prep(int64_t p_scene_tag);
@@ -396,6 +399,7 @@ private:
 	struct ScenePrepJob {
 		int64_t scene_tag = 0;
 		PackedStringArray paths;
+		String scene_path;
 		int chunk_size = 16;
 		bool prefer_gpu = true;
 		int64_t max_chunk_bytes = 0;

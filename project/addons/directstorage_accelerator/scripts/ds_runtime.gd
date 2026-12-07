@@ -283,7 +283,7 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 	var scene_tag: int = _next_scene_tag
 	_next_scene_tag += 1
 	var prep_task_id: int = -1
-	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available():
+	if (not deps.is_empty() or not scene_path.is_empty()) and PRELOADER_SCRIPT.is_stream_prewarm_available():
 		var ctx: Object = _native_context_for_frame()
 		if ctx != null and ctx.is_initialized() and _has_native_driver:
 			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
@@ -291,7 +291,7 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 			var resolved_chunk_bytes: int = max_chunk_bytes
 			if resolved_chunk_bytes <= 0 and _background_pacing:
 				resolved_chunk_bytes = gpu_bg_default_chunk_bytes
-			prep_task_id = int(ctx.queue_scene_prep(scene_tag, deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu))
+			prep_task_id = int(ctx.queue_scene_prep(scene_tag, deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu, scene_path))
 	_scene_prewarms[scene_tag] = {
 		"scene_path": scene_path,
 		"tex_tag": 0,

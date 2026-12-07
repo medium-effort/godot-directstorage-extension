@@ -22,6 +22,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <utility>
 
 namespace godot {
 
@@ -211,51 +212,173 @@ bool DSSceneSlicer::_is_node_path_property(Node *p_node, const StringName &p_pro
 }
 
 Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &p_frame, int p_depth) {
+	bool changed = false;
+	return _remap_local_resource_impl(p_value, p_frame, p_depth, changed);
+}
+
+Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFrame &p_frame, int p_depth, bool &r_changed) {
+	r_changed = false;
 	if (p_depth >= 16) {
 		return p_value;
 	}
 	if (p_value.get_type() == Variant::OBJECT) {
 		Ref<Resource> res = p_value;
-		if (res.is_null() || !res->is_local_to_scene()) {
+		if (res.is_null()) {
 			return p_value;
 		}
 		const uint64_t id = res->get_instance_id();
 		auto it = p_frame.local_resources.find(id);
 		if (it != p_frame.local_resources.end()) {
+			r_changed = true;
 			return it->second;
 		}
+		if (p_frame.non_local_resources.count(id) > 0) {
+			return p_value;
+		}
+		if (p_frame.visiting_resources.count(id) > 0) {
+			return p_value;
+		}
+		if (res->is_class("PackedScene") || res->is_class("Script")) {
+			p_frame.non_local_resources.insert(id);
+			return p_value;
+		}
+
+		struct VisitingGuard {
+			std::unordered_set<uint64_t> &set;
+			uint64_t key;
+			VisitingGuard(std::unordered_set<uint64_t> &p_set, uint64_t p_key) : set(p_set), key(p_key) {
+				set.insert(key);
+			}
+			~VisitingGuard() {
+				set.erase(key);
+			}
+		} guard(p_frame.visiting_resources, id);
+
+		auto should_scan_prop = [](const Dictionary &p_prop, StringName &r_name) -> bool {
+			const int usage = p_prop.get("usage", 0);
+			if ((usage & PROPERTY_USAGE_STORAGE) == 0) {
+				return false;
+			}
+			r_name = p_prop.get("name", StringName());
+			if (r_name == StringName("script") ||
+					r_name == StringName("resource_local_to_scene") ||
+					r_name == StringName("resource_path") ||
+					r_name == StringName("resource_name")) {
+				return false;
+			}
+			const int prop_type = p_prop.get("type", Variant::NIL);
+			return prop_type == Variant::OBJECT ||
+					prop_type == Variant::ARRAY ||
+					prop_type == Variant::DICTIONARY ||
+					prop_type == Variant::NIL;
+		};
+
+		if (res->is_local_to_scene()) {
+			Ref<Resource> dup = res->duplicate();
+			if (dup.is_null()) {
+				return p_value;
+			}
+			p_frame.local_resources.emplace(id, dup);
+			p_frame.pending_local_setup.push_back(dup);
+
+			TypedArray<Dictionary> props = dup->get_property_list();
+			for (int64_t i = 0; i < props.size(); ++i) {
+				StringName prop_name;
+				if (!should_scan_prop(props[i], prop_name)) {
+					continue;
+				}
+				Variant sub_val = dup->get(prop_name);
+				const Variant::Type vt = sub_val.get_type();
+				if (vt != Variant::OBJECT && vt != Variant::ARRAY && vt != Variant::DICTIONARY) {
+					continue;
+				}
+				bool sub_changed = false;
+				Variant remapped = _remap_local_resource_impl(sub_val, p_frame, p_depth + 1, sub_changed);
+				if (sub_changed) {
+					dup->set(prop_name, remapped);
+				}
+			}
+
+			r_changed = true;
+			return dup;
+		}
+
+		std::vector<std::pair<StringName, Variant>> changed_props;
+		TypedArray<Dictionary> props = res->get_property_list();
+		for (int64_t i = 0; i < props.size(); ++i) {
+			StringName prop_name;
+			if (!should_scan_prop(props[i], prop_name)) {
+				continue;
+			}
+			Variant sub_val = res->get(prop_name);
+			const Variant::Type vt = sub_val.get_type();
+			if (vt != Variant::OBJECT && vt != Variant::ARRAY && vt != Variant::DICTIONARY) {
+				continue;
+			}
+			bool sub_changed = false;
+			Variant remapped = _remap_local_resource_impl(sub_val, p_frame, p_depth + 1, sub_changed);
+			if (sub_changed) {
+				changed_props.emplace_back(prop_name, remapped);
+			}
+		}
+
+		if (changed_props.empty()) {
+			p_frame.non_local_resources.insert(id);
+			return p_value;
+		}
+
 		Ref<Resource> dup = res->duplicate();
 		if (dup.is_null()) {
 			return p_value;
 		}
+		for (const auto &kv : changed_props) {
+			dup->set(kv.first, kv.second);
+		}
 		p_frame.local_resources.emplace(id, dup);
 		p_frame.pending_local_setup.push_back(dup);
+		r_changed = true;
 		return dup;
 	}
 	if (p_value.get_type() == Variant::ARRAY) {
 		Array src = p_value;
-		Array dup = src.duplicate();
-		for (int64_t i = 0; i < dup.size(); ++i) {
-			const Variant::Type elem_type = dup[i].get_type();
+		Array dup;
+		for (int64_t i = 0; i < src.size(); ++i) {
+			const Variant::Type elem_type = src[i].get_type();
 			if (elem_type == Variant::OBJECT || elem_type == Variant::ARRAY || elem_type == Variant::DICTIONARY) {
-				dup[i] = _remap_local_resource(dup[i], p_frame, p_depth + 1);
+				bool elem_changed = false;
+				Variant remapped = _remap_local_resource_impl(src[i], p_frame, p_depth + 1, elem_changed);
+				if (elem_changed) {
+					if (!r_changed) {
+						dup = src.duplicate();
+						r_changed = true;
+					}
+					dup[i] = remapped;
+				}
 			}
 		}
-		return dup;
+		return r_changed ? Variant(dup) : p_value;
 	}
 	if (p_value.get_type() == Variant::DICTIONARY) {
 		Dictionary src = p_value;
-		Dictionary dup = src.duplicate();
-		Array keys = dup.keys();
+		Dictionary dup;
+		Array keys = src.keys();
 		for (int64_t i = 0; i < keys.size(); ++i) {
 			Variant k = keys[i];
-			Variant v = dup[k];
+			Variant v = src[k];
 			const Variant::Type val_type = v.get_type();
 			if (val_type == Variant::OBJECT || val_type == Variant::ARRAY || val_type == Variant::DICTIONARY) {
-				dup[k] = _remap_local_resource(v, p_frame, p_depth + 1);
+				bool val_changed = false;
+				Variant remapped = _remap_local_resource_impl(v, p_frame, p_depth + 1, val_changed);
+				if (val_changed) {
+					if (!r_changed) {
+						dup = src.duplicate();
+						r_changed = true;
+					}
+					dup[k] = remapped;
+				}
 			}
 		}
-		return dup;
+		return r_changed ? Variant(dup) : p_value;
 	}
 	return p_value;
 }

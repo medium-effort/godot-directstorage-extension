@@ -27,6 +27,39 @@ static var _active_scene_loads: Dictionary = {}
 ## path -> { "tex_tag": int, "runtime": Node, "type_hint": String, "cancelled": bool }
 static var _active_texture_loads: Dictionary = {}
 
+## Debug/benchmark override controlling whether high-level prewarm requests
+## prefer GPU VRAM (true, default) or System RAM / ImageTexture (false).
+static var _debug_prefer_gpu: bool = true
+
+
+## Sets whether high-level prewarm requests prefer GPU VRAM ([code]true[/code],
+## default) or CPU/RAM [ImageTexture] destinations ([code]false[/code]).
+##
+## Intentionally active in both debug and release builds so exported benchmark
+## runs can toggle the destination without changing drop-in call sites.
+static func set_debug_prefer_gpu(prefer_gpu: bool) -> void:
+	_debug_prefer_gpu = prefer_gpu
+
+
+## Returns the current high-level prewarm destination preference.
+static func get_debug_prefer_gpu() -> bool:
+	return _debug_prefer_gpu
+
+
+## Returns [code]true[/code] when the native [DSTextureCache] binding exposes
+## [method DSTextureCache.prewarm_gpu_async] with the [code]prefer_gpu[/code]
+## parameter (at least 4 arguments).
+static func supports_prefer_gpu() -> bool:
+	if not ClassDB.class_exists("DSTextureCache"):
+		return false
+	if not ClassDB.class_has_method("DSTextureCache", &"prewarm_gpu_async"):
+		return false
+	for method_info: Dictionary in ClassDB.class_get_method_list("DSTextureCache"):
+		if method_info.get("name", "") == "prewarm_gpu_async":
+			var args: Array = method_info.get("args", [])
+			return args.size() >= 4
+	return false
+
 
 class _ScenePrewarmBridge extends RefCounted:
 	var task: RefCounted = null
@@ -204,16 +237,18 @@ static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: Sc
 			return
 
 
-## Drop-in replacement for [method ResourceLoader.load].
-## Uses DirectStorage GPU loading and [DSTextureCache] automatically for
-## supported assets when [param cache_mode] is [constant ResourceLoader.CACHE_MODE_REUSE],
-## and falls back seamlessly to Godot's loader otherwise.
-static func load(
-	path: String,
-	type_hint: String = "",
-	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
-) -> Resource:
-	return ResourceLoader.load(path, type_hint, cache_mode)
+# Disabled: standard load() / ResourceLoader.load() already routes through
+# DSResourceFormatLoader (DirectStorage GPU DMA + DSTextureCache) under
+# CACHE_MODE_REUSE, so a pass-through adds no optimization and could mislead
+# callers into thinking regular load() bypasses DirectStorage. Re-enable only
+# if synchronous batched texture prewarming for .tscn/.scn paths is added.
+#
+# static func load(
+# 	path: String,
+# 	type_hint: String = "",
+# 	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+# ) -> Resource:
+# 	return ResourceLoader.load(path, type_hint, cache_mode)
 
 
 ## Drop-in replacement for [method ResourceLoader.load_threaded_request].
@@ -232,8 +267,7 @@ static func load_threaded_request(
 	if _is_scene_path(path) and cache_mode == ResourceLoader.CACHE_MODE_REUSE and runtime != null:
 		if _active_scene_loads.has(path):
 			return OK
-		var deps: PackedStringArray = PRELOADER_SCRIPT.collect_scene_textures(path)
-		var scene_tag: int = int(runtime.call("start_scene_prewarm", path, deps))
+		var scene_tag: int = int(runtime.call("start_scene_prewarm", path, PackedStringArray(), 16, _debug_prefer_gpu))
 		if scene_tag > 0:
 			_active_scene_loads[path] = {
 				"scene_tag": scene_tag,
@@ -244,7 +278,7 @@ static func load_threaded_request(
 		if _active_texture_loads.has(path):
 			return OK
 		var tex_arr := PackedStringArray([path])
-		var tex_tag: int = PRELOADER_SCRIPT.prewarm_gpu_async(tex_arr) if PRELOADER_SCRIPT.is_gpu_prewarm_available() else PRELOADER_SCRIPT.prewarm_async(tex_arr)
+		var tex_tag: int = PRELOADER_SCRIPT.prewarm_gpu_async(tex_arr, 16, _debug_prefer_gpu) if PRELOADER_SCRIPT.is_gpu_prewarm_available() else PRELOADER_SCRIPT.prewarm_async(tex_arr)
 		if tex_tag > 0:
 			runtime.call("track_prewarm", tex_tag)
 			_active_texture_loads[path] = {
@@ -345,6 +379,7 @@ static func request_load(
 	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
 ) -> LOAD_TASK_SCRIPT:
 	var task: LOAD_TASK_SCRIPT = LOAD_TASK_SCRIPT.new(path)
+	task._set_prefer_gpu(_debug_prefer_gpu)
 	var tree: SceneTree = _get_scene_tree()
 	if tree == null:
 		task._complete(ResourceLoader.load(path, type_hint, cache_mode))
@@ -395,19 +430,30 @@ static func load_async(
 	return await task.finished
 
 
-## Synchronous drop-in wrapper for [method PackedScene.instantiate].
-static func instantiate_packed_scene(
-	packed: PackedScene,
-	edit_state: PackedScene.GenEditState = PackedScene.GEN_EDIT_STATE_DISABLED
-) -> Node:
-	if packed == null:
-		return null
-	return packed.instantiate(edit_state)
+# Disabled: a synchronous -> Node wrapper cannot be time-sliced across frames
+# and cannot beat Godot's engine-internal C++ PackedScene.instantiate(). Use
+# packed.instantiate() directly for synchronous instantiation, or
+# DSGD.instantiate_packed_scene_async() / DSGD.mount_scene_async() for
+# frame-budgeted instantiation.
+#
+# static func instantiate_packed_scene(
+# 	packed: PackedScene,
+# 	edit_state: PackedScene.GenEditState = PackedScene.GEN_EDIT_STATE_DISABLED
+# ) -> Node:
+# 	if packed == null:
+# 		return null
+# 	return packed.instantiate(edit_state)
 
 
-## Time-sliced async version of [method PackedScene.instantiate] backed by
-## [DSSceneSlicer]. Falls back to synchronous [method PackedScene.instantiate]
+## Low-level time-sliced async version of [method PackedScene.instantiate] backed
+## by [DSSceneSlicer]. Falls back to synchronous [method PackedScene.instantiate]
 ## for small scenes (< 32 nodes), non-disabled edit states, or missing SceneTree.
+##
+## Most callers should prefer [method mount_scene_async], which handles parent
+## lifecycle cleanup automatically. Because this method has no parent owner and
+## suspends across frames, callers must check validity / [method Node.is_inside_tree]
+## after [code]await[/code] and call [method Node.queue_free] on the returned
+## detached [Node] if aborting.
 static func instantiate_packed_scene_async(
 	packed: PackedScene,
 	edit_state: PackedScene.GenEditState = PackedScene.GEN_EDIT_STATE_DISABLED,
