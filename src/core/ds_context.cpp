@@ -2072,7 +2072,11 @@ bool DSContext::is_resource_in_flight(const RID &p_rid) const {
 }
 
 void DSContext::set_stream_background_pacing(bool p_enabled) {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	stream_background_pacing.store(p_enabled, std::memory_order_relaxed);
+	if (stream_driver != nullptr) {
+		stream_driver->set_background_pacing(p_enabled);
+	}
 }
 
 bool DSContext::is_stream_background_pacing() const {

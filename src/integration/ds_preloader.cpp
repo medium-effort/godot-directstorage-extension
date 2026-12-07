@@ -2178,7 +2178,11 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 }
 
 void DSPreloader::pump_gpu_prewarm() {
+	// Probe availability outside state().mutex so repeated calls in a frame
+	// do not hold the preloader lock across RenderingServer/DSContext queries.
+	const bool gpu_available = is_gpu_prewarm_available();
 	bool have_chunk = false;
+	bool has_orphans = false;
 	{
 		std::lock_guard<std::mutex> lock(state().mutex);
 		State &s = state();
@@ -2205,17 +2209,18 @@ void DSPreloader::pump_gpu_prewarm() {
 		// is_gpu_prewarm_available() gates NEW admission only. Chunks already
 		// posted are drained by process_gpu_chunk_on_render_thread(); chunks
 		// still queued here must be failed now, or the tag wedges forever.
-		while (ctx != nullptr && !is_gpu_prewarm_available() && !s.gpu_chunks.empty()) {
+		while (ctx != nullptr && !gpu_available && !s.gpu_chunks.empty()) {
 			GpuChunk dead_chunk = s.gpu_chunks.front();
 			s.gpu_chunks.pop_front();
 			drain_unposted_chunk(dead_chunk);
 		}
 		const size_t max_in_flight_chunks = s.background_pacing.load(std::memory_order_relaxed) ? 4 : 8;
-		if (s.gpu_posted_chunks.size() < max_in_flight_chunks && !s.gpu_chunks.empty() && is_gpu_prewarm_available()) {
+		if (s.gpu_posted_chunks.size() < max_in_flight_chunks && !s.gpu_chunks.empty() && gpu_available) {
 			s.gpu_posted_chunks.push_back(s.gpu_chunks.front());
 			s.gpu_chunks.pop_front();
 			have_chunk = true;
 		}
+		has_orphans = !s.gpu_orphans.empty() && !s.gpu_orphan_free_posted;
 	}
 	if (have_chunk) {
 		// Post WITHOUT state().mutex held. Beyond classic lock-order
@@ -2235,7 +2240,9 @@ void DSPreloader::pump_gpu_prewarm() {
 			}
 		}
 	}
-	pump_gpu_orphans();
+	if (has_orphans) {
+		pump_gpu_orphans();
+	}
 }
 
 void DSPreloader::alloc_gpu_item_on_render_thread(RenderingDevice *p_rd, DSContext *p_ctx, uint64_t p_tag, const GpuChunkItem &p_item) {

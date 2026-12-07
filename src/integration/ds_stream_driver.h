@@ -147,6 +147,7 @@ private:
 	int gpu_window_chunks = 1;
 	int gpu_pump_frames_since = 0;
 	int gpu_pump_cooldown_frames = 0;
+	int gpu_loading_burst_streak = 0;
 
 	bool cpu_window_init = false;
 	int cpu_window_items = 4;

@@ -7,6 +7,7 @@
 #include "gdextest/assert.h"
 #include "gdextest/registry.h"
 
+#include "core/ds_context.h"
 #include "integration/ds_stream_driver.h"
 
 #include <godot_cpp/classes/time.hpp>
@@ -127,4 +128,28 @@ GDEX_TEST_T(stream_driver, probe_deadline_leaks_only_wedged_task, TAG_UNIT) {
 	wedged.shutdown();
 	GDEX_EXPECT_TRUE(DSStreamDriver::_debug_last_shutdown_leaked_for_testing());
 	DSStreamDriver::_debug_release_task_gate_for_testing();
+}
+
+GDEX_TEST_T(stream_driver, set_stream_background_pacing_updates_live_driver, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	const bool prev_bg = ds->is_stream_background_pacing();
+	ds->set_stream_background_pacing(false);
+	ds->tick_stream(0.016, false);
+	godot::DSStreamDriver *driver = ds->get_stream_driver();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+	GDEX_EXPECT_FALSE(driver->get_pacing().background_pacing);
+
+	ds->set_stream_background_pacing(true);
+	GDEX_EXPECT_TRUE(driver->get_pacing().background_pacing);
+
+	ds->set_stream_background_pacing(false);
+	GDEX_EXPECT_FALSE(driver->get_pacing().background_pacing);
+
+	ds->set_stream_background_pacing(prev_bg);
 }

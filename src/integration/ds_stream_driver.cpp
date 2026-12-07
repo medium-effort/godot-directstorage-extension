@@ -219,10 +219,12 @@ void DSStreamDriver::reset_stats() {
 	smooth_streak = 2;
 	gpu_pump_frames_since = 0;
 	gpu_pump_cooldown_frames = 0;
+	gpu_loading_burst_streak = 0;
 	gpu_window_chunks = 1;
 	cpu_window_init = false;
 	cpu_pump_cooldown_frames = 0;
 	cpu_poll_cooldown_frames = 0;
+	gpu_loading_burst_streak = 0;
 	pressure_label_changed = false;
 	// EMA and baseline deliberately survive, matching DSRuntime.reset_slice_stats().
 }
@@ -233,6 +235,7 @@ void DSStreamDriver::set_background_pacing(bool p_enabled) {
 	// from loading mode cannot carry into gameplay mode or vice versa.
 	gpu_pump_frames_since = 0;
 	gpu_pump_cooldown_frames = 0;
+	gpu_loading_burst_streak = 0;
 	cpu_poll_cooldown_frames = 0;
 	cpu_pump_cooldown_frames = 0;
 	gpu_window_chunks = 1;
@@ -435,6 +438,8 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 		return false;
 	}
 	pressure_label_changed = false;
+	Time *time = Time::get_singleton();
+	const uint64_t tick_start_usec = (pacing.background_pacing && time != nullptr) ? time->get_ticks_usec() : 0;
 
 	// 1. Harvest finished slots and Stage 1 scene prep tasks before the GPU
 	//    pump, so textures queued by a prep task can pump on the next frame.
@@ -511,9 +516,16 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	// 4. GPU chunk pumping.
 	const bool has_gpu_unbuilt = cache->get_unbuilt_gpu_prewarm_count(0) > 0;
 	const String gpu_slice_label = effective_gpu_slice_label(next_label, frame_ms, gpu_mild_budget, gpu_heavy_budget);
-	Time *time = Time::get_singleton();
+	bool gpu_pumped_this_tick = false;
 	if (pacing.background_pacing) {
 		const bool gpu_in_flight = cache->has_gpu_requests_in_flight(0);
+		// Low-VRAM guardrail: cap the background GPU window at 2 chunks on <= 4 GiB
+		// discrete GPUs without mutating the GDScript PROFILE_BALANCED preset.
+		const int64_t dedicated_vram_mb = ctx->get_dedicated_vram_mb();
+		const int effective_max_window = (dedicated_vram_mb > 0 && dedicated_vram_mb <= 4096)
+				? std::min(pacing.gpu_bg_max_window_chunks, 2)
+				: pacing.gpu_bg_max_window_chunks;
+		gpu_window_chunks = std::min(gpu_window_chunks, effective_max_window);
 		if (has_gpu_unbuilt) {
 			if (gpu_slice_label == "heavy") {
 				gpu_window_chunks = 1;
@@ -524,29 +536,49 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 					gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
 				}
 			} else if (!gpu_in_flight && smooth_streak >= 2 && frame_ms <= gpu_mild_budget) {
-				gpu_window_chunks = std::min(pacing.gpu_bg_max_window_chunks, gpu_window_chunks + 1);
+				gpu_window_chunks = std::min(effective_max_window, gpu_window_chunks + 1);
 			}
 		}
 		if (gpu_pump_cooldown_frames > 0) {
 			gpu_pump_cooldown_frames--;
-		} else if (!gpu_in_flight) {
+		} else if (!gpu_in_flight && has_gpu_unbuilt) {
 			if (gpu_slice_label == "warm") {
-				const uint64_t start = time != nullptr ? time->get_ticks_usec() : 0;
+				const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));
 				for (int i = 0; i < gpu_window_chunks; i++) {
+					if (i > 0 && time != nullptr && (time->get_ticks_usec() - tick_start_usec) >= bg_budget) {
+						break;
+					}
 					cache->pump_gpu_prewarm();
-					if (time != nullptr && time->get_ticks_usec() - start >= static_cast<uint64_t>(pacing.gpu_bg_budget_usec)) {
+					gpu_pumped_this_tick = true;
+					if (time != nullptr && (time->get_ticks_usec() - tick_start_usec) >= bg_budget) {
 						break;
 					}
 				}
 			} else if (should_pump_gpu_now(frame_ms, gpu_mild_budget, gpu_heavy_budget)) {
 				cache->pump_gpu_prewarm();
+				gpu_pumped_this_tick = true;
 			}
 		}
 	} else {
 		// Loading-screen mode always attempted a pump; pump_gpu_prewarm() is a
 		// no-op when no chunk is queued, so do not gate it on the count snapshot.
+		// Ramp the burst over the first 2 frames (2 -> 4 -> max) and back off on
+		// heavy frames so uncapped 3D gameplay avoids a frame-0 8-chunk stall.
+		int chunk_cap = pacing.gpu_loading_max_chunks_per_frame;
+		if (has_gpu_unbuilt) {
+			if (frame_ms > gpu_heavy_budget) {
+				chunk_cap = std::min(chunk_cap, 2);
+				gpu_loading_burst_streak = 0;
+			} else {
+				const int ramp = (gpu_loading_burst_streak == 0) ? 2 : ((gpu_loading_burst_streak == 1) ? 4 : chunk_cap);
+				chunk_cap = std::min(chunk_cap, ramp);
+				gpu_loading_burst_streak = std::min(gpu_loading_burst_streak + 1, 2);
+			}
+		} else if (!cache->has_gpu_requests_in_flight(0)) {
+			gpu_loading_burst_streak = 0;
+		}
 		const uint64_t start = time != nullptr ? time->get_ticks_usec() : 0;
-		for (int i = 0; i < pacing.gpu_loading_max_chunks_per_frame; i++) {
+		for (int i = 0; i < chunk_cap; i++) {
 			cache->pump_gpu_prewarm();
 			if (time != nullptr && time->get_ticks_usec() - start >= static_cast<uint64_t>(pacing.gpu_loading_budget_usec)) {
 				break;
@@ -585,7 +617,18 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	}
 
 	// 6. Completion polling: GPU wrappers inline, CPU builds in a bounded slice.
-	cache->poll_completed(0, 32, 2000, true);
+	if (pacing.background_pacing && time != nullptr) {
+		const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));
+		const uint64_t elapsed = time->get_ticks_usec() - tick_start_usec;
+		if (!gpu_pumped_this_tick || elapsed < bg_budget) {
+			const int remaining_usec = elapsed < bg_budget
+					? static_cast<int>(std::min<uint64_t>(2000, bg_budget - elapsed))
+					: 1;
+			cache->poll_completed(0, 32, remaining_usec, true);
+		}
+	} else {
+		cache->poll_completed(0, 32, 2000, true);
+	}
 	const bool reaped_cpu_poll = reap(cpu_poll_task);
 	if (pacing.background_pacing && reaped_cpu_poll) {
 		cpu_poll_cooldown_frames = 1;
