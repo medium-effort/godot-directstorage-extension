@@ -478,6 +478,72 @@ GDEX_TEST_T(fallback_shutdown, submitted_request_result_survives_shutdown, TAG_U
     GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()), terminal);
 }
 
+// A request-declared size must be ceiling-checked before the first read
+// allocation, for every codec branch. The first case uses the smallest value
+// that crosses the 512 MiB container cap, so the unfixed binary only pays one
+// bounded allocation instead of an arbitrary multi-gigabyte one.
+GDEX_TEST_T(fallback_size_ceiling,
+        none_declared_read_size_above_cap_rejected_before_read, TAG_UNIT) {
+    const char *kPath = "user://gdextest_fallback_size_cap.bin";
+    const godot::PackedByteArray payload = godot::String("12345678").to_utf8_buffer();
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+    GDEX_ASSERT_TRUE(write_bytes(kPath, payload));
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req =
+            make_raw_request(kPath, 0, static_cast<int64_t>(kCapPlusOne));
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_TRUE(req->get_error_message().find("exceeds the 512 MiB limit") != -1);
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), static_cast<int64_t>(0));
+    GDEX_EXPECT_TRUE(backend.is_batch_complete());
+}
+
+// Cheap proof that the uncompressed path has no ceiling: only the declared
+// output is oversized, so the unfixed binary reads eight bytes and finishes.
+GDEX_TEST_T(fallback_size_ceiling,
+        none_declared_uncompressed_size_above_cap_rejected, TAG_UNIT) {
+    const char *kPath = "user://gdextest_fallback_size_cap_output.bin";
+    const godot::PackedByteArray payload = godot::String("12345678").to_utf8_buffer();
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+    GDEX_ASSERT_TRUE(write_bytes(kPath, payload));
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req = make_raw_request(kPath, 0, payload.size());
+    req->set_uncompressed_size(static_cast<int64_t>(kCapPlusOne));
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_TRUE(req->get_error_message().find("exceeds the 512 MiB limit") != -1);
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), static_cast<int64_t>(0));
+}
+
+// Control of the same shape: a legal declared size on the same backend,
+// codec and entry points still delivers the payload unchanged.
+GDEX_TEST_T(fallback_size_ceiling,
+        none_declared_size_within_cap_completes, TAG_UNIT) {
+    const char *kPath = "user://gdextest_fallback_size_cap_control.bin";
+    const godot::PackedByteArray payload = godot::String("12345678").to_utf8_buffer();
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+    GDEX_ASSERT_TRUE(write_bytes(kPath, payload));
+
+    godot::FallbackBackend backend;
+    godot::Ref<godot::DSRequest> req = make_raw_request(kPath, 0, payload.size());
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_EQ(req->get_destination_buffer_ref().size(), payload.size());
+    GDEX_EXPECT_TRUE(req->get_destination_buffer_ref() == payload);
+    GDEX_EXPECT_TRUE(req->get_error_message().is_empty());
+}
+
 // Lifecycle smoke for FallbackBackend::initialize()/shutdown(). The stop flag
 // is now owned by StopSignal, whose only writer takes the batch_mutex held by
 // the worker wait predicate, so the lost-wakeup window is structurally closed.

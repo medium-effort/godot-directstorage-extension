@@ -393,6 +393,16 @@ bool FallbackBackend::process_request(Ref<DSRequest> p_request, WorkerScratch *p
 		return false;
 	}
 
+	// Reject request-declared sizes before the first read allocation; every
+	// codec branch reads this same ceiling.
+	const uint64_t request_size = std::max<uint64_t>(read_size, uncompressed_size);
+	if (request_size > DSTEX_MAX_TOTAL_BYTES) {
+		p_request->set_status(DSRequest::STATUS_FAILED);
+		p_request->set_error_message("FallbackBackend: uncompressed size " +
+				String::num_uint64(request_size) + " exceeds the 512 MiB limit.");
+		return false;
+	}
+
 	// Always seek when reusing per-worker FileAccess handles (offset 0 included).
 	file->seek(offset);
 
