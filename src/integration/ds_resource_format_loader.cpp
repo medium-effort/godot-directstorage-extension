@@ -1325,14 +1325,20 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
 		} else if (!source_gate.is_physical_source) {
 			reason = DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK;
-		} else if (source_gate.use_sub_threads) {
-			reason = DSContext::LOADER_FALLBACK_SUB_THREADS;
-		} else if (!gpu_codec_ok) {
-			reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
 		} else if (!gpu_active) {
 			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
+		} else if (!p_is_v2) {
+			reason = DSContext::LOADER_FALLBACK_LEGACY_V1;
+		} else if (source_gate.use_sub_threads) {
+			reason = DSContext::LOADER_FALLBACK_SUB_THREADS;
+		} else if (rs == nullptr || !rs->is_on_render_thread()) {
+			reason = Thread::is_main_thread() ? DSContext::LOADER_FALLBACK_SEPARATE_THREAD : DSContext::LOADER_FALLBACK_WORKER_THREAD;
+		} else if (rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+			reason = DSContext::LOADER_FALLBACK_NO_D3D12;
 		} else if (rd == nullptr) {
 			reason = DSContext::LOADER_FALLBACK_NO_RENDERING_DEVICE;
+		} else if (!gpu_codec_ok) {
+			reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
 		}
 		String display_path = p_cache_key;
 		if (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key) {
