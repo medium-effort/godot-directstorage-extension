@@ -47,7 +47,9 @@ public:
 	// Returns true only on frames where the pressure label changed, so the
 	// GDScript shell can emit its signal without allocating a Dictionary.
 	bool tick(double p_delta, bool p_streaming_active);
-	void shutdown();
+	// Returns false when a payload had to be deliberately leaked because its
+	// worker was still inside it at the join deadline.
+	bool shutdown();
 	void reset_stats();
 
 	const DSStreamPacingConfig &get_pacing() const { return pacing; }
@@ -88,6 +90,15 @@ public:
 		cpu_window_items = p_items;
 		cpu_window_bytes = p_bytes;
 	}
+
+	// Probe-only seams: arm a bounded worker gate, dispatch a direct CPU_POLL
+	// payload into this driver, and read the shared probe counters. Never bound.
+	void _debug_arm_task_gate_for_testing(int p_hold_ms);
+	static void _debug_release_task_gate_for_testing();
+	void _debug_dispatch_cpu_poll_for_testing(int p_items, int p_usec);
+	static int _debug_active_execute_tasks_for_testing();
+	static bool _debug_last_shutdown_leaked_for_testing();
+	static void _debug_reset_shutdown_probe_for_testing();
 #endif
 
 private:

@@ -9,6 +9,11 @@
 
 #include "integration/ds_stream_driver.h"
 
+#include <godot_cpp/classes/time.hpp>
+
+#include <chrono>
+#include <thread>
+
 GDEX_TEST_T(stream_driver, effective_label_escalates_on_frame_overshoot, TAG_UNIT) {
 	using godot::DSStreamDriver;
 
@@ -87,4 +92,39 @@ GDEX_TEST_T(stream_driver, initial_state_matches_gdscript_balanced, TAG_UNIT) {
 	GDEX_EXPECT_EQ(driver.get_pacing().cpu_bg_max_bytes, static_cast<int64_t>(32 * 1024 * 1024));
 	driver.reset_stats();
 	GDEX_EXPECT_EQ(driver.get_smooth_streak(), 2);
+}
+
+static bool probe_wait_for_active_task(int64_t p_timeout_ms) {
+	godot::Time *time = godot::Time::get_singleton();
+	const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + static_cast<uint64_t>(p_timeout_ms) * 1000ULL : 0;
+	while (deadline != 0 && time->get_ticks_usec() < deadline) {
+		if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() > 0) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	return false;
+}
+
+// Pre-fix probe: same-shape legal and wedged shutdown legs. The legal leg
+// dispatches a normal bounded CPU_POLL and must reap; the wedged leg holds the
+// same task kind inside execute_task past the 2 s join deadline and must leak.
+GDEX_TEST_T(stream_driver, probe_deadline_leaks_only_wedged_task, TAG_UNIT) {
+	(void)ctx;
+	using godot::DSStreamDriver;
+
+	DSStreamDriver legal;
+	DSStreamDriver::_debug_reset_shutdown_probe_for_testing();
+	legal._debug_dispatch_cpu_poll_for_testing(2, 8000);
+	legal.shutdown();
+	GDEX_EXPECT_FALSE(DSStreamDriver::_debug_last_shutdown_leaked_for_testing());
+
+	DSStreamDriver wedged;
+	DSStreamDriver::_debug_reset_shutdown_probe_for_testing();
+	wedged._debug_arm_task_gate_for_testing(5000);
+	wedged._debug_dispatch_cpu_poll_for_testing(2, 8000);
+	GDEX_EXPECT_TRUE(probe_wait_for_active_task(2000));
+	wedged.shutdown();
+	GDEX_EXPECT_TRUE(DSStreamDriver::_debug_last_shutdown_leaked_for_testing());
+	DSStreamDriver::_debug_release_task_gate_for_testing();
 }

@@ -1365,6 +1365,23 @@ void DSContext::shutdown_ds() {
 	shutdown_ds_locked();
 }
 
+bool DSContext::join_stream_tasks() {
+	std::lock_guard<std::mutex> lock(init_mutex);
+	return join_stream_tasks_locked();
+}
+
+bool DSContext::join_stream_tasks_locked() {
+	if (stream_driver == nullptr) {
+		return true;
+	}
+	// Each payload carries a done flag; shutdown() waits only on completed tasks
+	// and deliberately leaks a payload whose worker is still inside it.
+	const bool all_reaped = stream_driver->shutdown();
+	delete stream_driver;
+	stream_driver = nullptr;
+	return all_reaped;
+}
+
 void DSContext::shutdown_ds_locked() {
 	shut_down.store(true, std::memory_order_release);
 	init_status.store(INIT_STATUS_UNINITIALIZED, std::memory_order_release);
@@ -1373,13 +1390,8 @@ void DSContext::shutdown_ds_locked() {
 	}
 
 	// Reap the stream coordinator's native tasks before the backend goes away.
-	// Each payload carries a done flag; shutdown() waits only on completed tasks
-	// and deliberately leaks a payload whose worker is still inside it.
-	if (stream_driver != nullptr) {
-		stream_driver->shutdown();
-		delete stream_driver;
-		stream_driver = nullptr;
-	}
+	// Idempotent: module teardown may already have joined them.
+	join_stream_tasks_locked();
 
 	PlatformBackend *backend_to_delete = nullptr;
 	{

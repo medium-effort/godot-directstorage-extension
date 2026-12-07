@@ -33,6 +33,9 @@
 #include <godot_cpp/godot.hpp>
 
 #include "core/ds_settings.h"
+#include "integration/ds_stream_driver.h"
+
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #ifdef _WIN32
 #include "platform/win32/ds_win32_backend.h"
@@ -174,6 +177,50 @@ void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_lev
 	ds_check_binary_provenance();
 }
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+static bool s_probe_join_before_cache = false;
+#endif
+
+// One teardown slice, shared by the real module terminator and the DEBUG replay
+// used by native tests. Joins stream tasks before any singleton they use dies,
+// and frees the cache only when the join proved every payload was reaped.
+static bool ds_teardown_stream_and_cache(bool p_destroy, bool &r_cache_freed) {
+	bool fully_joined = true;
+	if (ds_context_singleton) {
+		fully_joined = ds_context_singleton->join_stream_tasks();
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_probe_join_before_cache = true;
+	UtilityFunctions::print("[DSGD-PROBE] join_before_cache_delete fully_joined=",
+			fully_joined ? 1 : 0,
+			" active_tasks=", DSStreamDriver::_debug_active_execute_tasks_for_testing());
+#endif
+	const bool delete_cache = fully_joined && ds_texture_cache_singleton != nullptr;
+	r_cache_freed = delete_cache;
+	if (p_destroy && ds_texture_cache_singleton) {
+		if (delete_cache) {
+			memdelete(ds_texture_cache_singleton);
+		} else {
+			// A deliberately leaked WorkerThreadPool payload may still be inside
+			// poll_completed(); freeing the cache under it is the use-after-free
+			// this teardown order exists to prevent.
+			UtilityFunctions::push_warning("[DirectStorage] DSTextureCache left unreleased at teardown: a stream worker was still active.");
+		}
+		ds_texture_cache_singleton = nullptr;
+	}
+	return fully_joined;
+}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+void ds_debug_replay_teardown_order(bool &r_cache_freed, bool &r_join_before_cache) {
+	s_probe_join_before_cache = false;
+	ds_teardown_stream_and_cache(false, r_cache_freed);
+	r_join_before_cache = s_probe_join_before_cache;
+	UtilityFunctions::print("[DSGD-PROBE] replay_cache_delete_decision would_delete=",
+			r_cache_freed ? 1 : 0, " join_before_cache=", r_join_before_cache ? 1 : 0);
+}
+#endif
+
 void uninitialize_directstorage_accelerator_module(ModuleInitializationLevel p_level) {
 	if (p_level != MODULE_INITIALIZATION_LEVEL_SCENE) {
 		return;
@@ -204,10 +251,23 @@ void uninitialize_directstorage_accelerator_module(ModuleInitializationLevel p_l
 		}
 	}
 
-	if (ds_texture_cache_singleton) {
-		memdelete(ds_texture_cache_singleton);
-		ds_texture_cache_singleton = nullptr;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	{
+		DSStreamDriver *probe_driver = ds_context_singleton ? ds_context_singleton->get_stream_driver() : nullptr;
+		UtilityFunctions::print("[DSGD-PROBE] teardown_start initialized=",
+				ds_context_singleton ? (ds_context_singleton->is_initialized() ? 1 : 0) : -1,
+				" driver=", probe_driver ? 1 : 0,
+				" active_tasks=", DSStreamDriver::_debug_active_execute_tasks_for_testing(),
+				" last_shutdown_leaked=", DSStreamDriver::_debug_last_shutdown_leaked_for_testing() ? 1 : 0);
 	}
+#endif
+
+	// Join the stream coordinator's workers before freeing the cache they may
+	// be polling. The full shutdown_ds() still runs below, after the cache
+	// destructor, so the preloader RID-deferral contract is unchanged.
+	bool cache_released_probe = false;
+	ds_teardown_stream_and_cache(true, cache_released_probe);
+	(void)cache_released_probe;
 	if (ds_profiler_singleton) {
 		memdelete(ds_profiler_singleton);
 		ds_profiler_singleton = nullptr;
@@ -227,6 +287,11 @@ void uninitialize_directstorage_accelerator_module(ModuleInitializationLevel p_l
 	if (ds_context_singleton) {
 		ds_context_singleton->shutdown_ds();
 		ds_drain_clean = ds_context_singleton->was_last_shutdown_clean();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		UtilityFunctions::print("[DSGD-PROBE] after_shutdown_ds leaked=",
+				DSStreamDriver::_debug_last_shutdown_leaked_for_testing() ? 1 : 0,
+				" active_tasks=", DSStreamDriver::_debug_active_execute_tasks_for_testing());
+#endif
 		memdelete(ds_context_singleton);
 		ds_context_singleton = nullptr;
 	}

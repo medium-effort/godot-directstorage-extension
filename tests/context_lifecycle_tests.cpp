@@ -21,6 +21,8 @@
 #include "gdextest/registry.h"
 
 #include "core/ds_context.h"
+#include "integration/ds_stream_driver.h"
+#include "register_types.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -28,6 +30,7 @@
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/ref_counted.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
@@ -36,6 +39,7 @@
 #include <godot_cpp/variant/variant.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <thread>
@@ -753,5 +757,49 @@ GDEX_TEST_T(context_lifecycle, repeated_initialize_shutdown_has_no_lost_wakeup,
 
     // Leave the singleton initialized; the rest of the suite expects that.
     GDEX_EXPECT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+}
+
+// Arms a bounded gate on a real DSContext CPU_POLL payload, then replays the
+// order-sensitive teardown slice while that worker is still inside execute_task.
+// The cache must not be freed until the stream tasks have been joined.
+GDEX_TEST_T(context_lifecycle, teardown_joins_stream_tasks_before_cache_delete,
+        TAG_INTEGRATION) {
+    (void)ctx;
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        GDEX_SKIP("DSContext singleton absent.");
+    }
+    if (!ds->is_initialized()) {
+        GDEX_ASSERT_TRUE(ds->initialize_ds());
+    }
+    ds->tick_stream(0.016, false);
+    godot::DSStreamDriver *driver = ds->get_stream_driver();
+    GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+
+    godot::DSStreamDriver::_debug_reset_shutdown_probe_for_testing();
+    driver->_debug_arm_task_gate_for_testing(5000);
+    driver->_debug_dispatch_cpu_poll_for_testing(2, 8000);
+
+    godot::Time *time = godot::Time::get_singleton();
+    const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + 2000000ULL : 0;
+    bool seen = false;
+    while (deadline != 0 && time->get_ticks_usec() < deadline) {
+        if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() > 0) {
+            seen = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    GDEX_EXPECT_TRUE(seen);
+
+    bool cache_freed = true;
+    bool join_before_cache = false;
+    ds_debug_replay_teardown_order(cache_freed, join_before_cache);
+    // Assert the invariant, not a crash symptom: with a live worker the
+    // teardown slice must join first and must not free the cache.
+    GDEX_EXPECT_FALSE(cache_freed);
+    GDEX_EXPECT_TRUE(join_before_cache);
+
+    godot::DSStreamDriver::_debug_release_task_gate_for_testing();
 }
 

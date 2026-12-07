@@ -261,6 +261,9 @@ private:
 
 	bool initialize_ds_locked();
 	void shutdown_ds_locked();
+	// Caller must hold init_mutex. Joins and deletes the stream driver; returns
+	// false when a payload was deliberately leaked at the join deadline.
+	bool join_stream_tasks_locked();
 	// p_priority < 0 selects the all-lane watermark form; >= 0 selects one lane.
 	bool _wait_for_completion_sliced(int p_priority, int p_timeout_msec);
 
@@ -373,6 +376,9 @@ public:
 	bool initialize_ds();
 	Error initialize_ds_for_path(const String &p_path);
 	void shutdown_ds();
+	// Join the stream coordinator's native tasks without touching the backend.
+	// Module teardown calls this before freeing any singleton those tasks use.
+	bool join_stream_tasks();
 
 	// False when the last shutdown_ds() could not drain in-flight GPU work.
 	// Teardown code uses this to decide whether device RIDs are safe to free.

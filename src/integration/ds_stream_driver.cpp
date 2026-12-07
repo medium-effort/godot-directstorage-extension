@@ -28,7 +28,54 @@ namespace {
 constexpr double GPU_FRAME_BUDGET_MILD_MS = 16.6;
 constexpr double GPU_FRAME_BUDGET_HEAVY_MS = 33.3;
 constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+std::atomic<int> s_probe_active_tasks{ 0 };
+std::atomic<int64_t> s_probe_gate_until_usec{ 0 };
+std::atomic<bool> s_probe_last_shutdown_leaked{ false };
+
+void ds_debug_wait_in_task_gate() {
+	Time *time = Time::get_singleton();
+	OS *os = OS::get_singleton();
+	const int64_t until = s_probe_gate_until_usec.load(std::memory_order_relaxed);
+	if (until == 0 || time == nullptr) {
+		return;
+	}
+	while (time->get_ticks_usec() < until) {
+		if (os != nullptr) {
+			os->delay_msec(1);
+		}
+	}
+}
 } // namespace
+
+int DSStreamDriver::_debug_active_execute_tasks_for_testing() {
+	return s_probe_active_tasks.load(std::memory_order_relaxed);
+}
+
+bool DSStreamDriver::_debug_last_shutdown_leaked_for_testing() {
+	return s_probe_last_shutdown_leaked.load(std::memory_order_relaxed);
+}
+
+void DSStreamDriver::_debug_reset_shutdown_probe_for_testing() {
+	s_probe_last_shutdown_leaked.store(false, std::memory_order_relaxed);
+}
+
+void DSStreamDriver::_debug_arm_task_gate_for_testing(int p_hold_ms) {
+	Time *time = Time::get_singleton();
+	const int64_t hold_usec = static_cast<int64_t>(std::max(0, p_hold_ms)) * 1000LL;
+	s_probe_gate_until_usec.store(time ? (time->get_ticks_usec() + hold_usec) : 0, std::memory_order_relaxed);
+}
+
+void DSStreamDriver::_debug_release_task_gate_for_testing() {
+	s_probe_gate_until_usec.store(0, std::memory_order_relaxed);
+}
+
+void DSStreamDriver::_debug_dispatch_cpu_poll_for_testing(int p_items, int p_usec) {
+	dispatch(cpu_poll_task, TaskKind::CPU_POLL, p_items, 0, p_usec);
+}
+#else
+} // namespace
+#endif
 
 DSStreamDriver::DSStreamDriver() {}
 
@@ -291,7 +338,14 @@ void DSStreamDriver::execute_task(TaskPayload *p_task) {
 
 void DSStreamDriver::task_entry(void *p_userdata) {
 	TaskPayload *task = static_cast<TaskPayload *>(p_userdata);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_probe_active_tasks.fetch_add(1, std::memory_order_relaxed);
+	ds_debug_wait_in_task_gate();
+#endif
 	execute_task(task);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_probe_active_tasks.fetch_sub(1, std::memory_order_relaxed);
+#endif
 	if (task != nullptr) {
 		task->done.store(true);
 	}
@@ -334,15 +388,16 @@ bool DSStreamDriver::reap(TaskPayload *&r_slot) {
 	return true;
 }
 
-void DSStreamDriver::shutdown() {
+bool DSStreamDriver::shutdown() {
 	if (shutting_down->exchange(true)) {
-		return;
+		return true;
 	}
 	Time *time = Time::get_singleton();
 	OS *os = OS::get_singleton();
 	const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + SHUTDOWN_JOIN_TIMEOUT_USEC : 0;
 	TaskPayload *slots[3] = { stream_flush_task, cpu_pump_task, cpu_poll_task };
 	TaskPayload **owned[3] = { &stream_flush_task, &cpu_pump_task, &cpu_poll_task };
+	bool all_reaped = true;
 	for (int i = 0; i < 3; i++) {
 		TaskPayload *slot = slots[i];
 		if (slot == nullptr) {
@@ -358,9 +413,16 @@ void DSStreamDriver::shutdown() {
 		} else {
 			// The worker may still be inside the payload. Leak it rather than
 			// free memory under a live native task; matches DSPreloader shutdown.
+			all_reaped = false;
 			*owned[i] = nullptr;
 		}
 	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (!all_reaped) {
+		s_probe_last_shutdown_leaked.store(true, std::memory_order_relaxed);
+	}
+#endif
+	return all_reaped;
 }
 
 bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
