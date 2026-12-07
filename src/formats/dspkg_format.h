@@ -349,6 +349,14 @@ public:
 	void _set_archive_salt_for_testing(const PackedByteArray &p_salt);
 	void _set_write_truncate_for_testing(int64_t p_bytes);
 	uint64_t _get_finalize_committed_bytes_for_testing() const;
+	// Test-only, non-binding: observes the nonce and AAD bytes passed to each
+	// crypto_aead_lock in finalize(). The callback must only copy bytes, never
+	// call into DSPkg. Debug/editor builds only, never bound.
+	using SealProbe = void (*)(const uint8_t *p_nonce, size_t p_nonce_size,
+			const uint8_t *p_aad, size_t p_aad_size);
+	static void _set_seal_probe_for_testing(SealProbe p_probe);
+	static void _reset_seal_probe_for_testing();
+	static uint64_t _get_seal_probe_call_count_for_testing();
 	// Test-only, non-binding: high-water mark of the bytes the encrypted TOC path
 	// holds before the MAC verifies. Debug/editor builds only, never bound.
 	static void _reset_preauth_toc_probe_for_testing();

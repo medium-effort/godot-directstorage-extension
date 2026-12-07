@@ -10,6 +10,7 @@
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/hashing_context.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
@@ -17,6 +18,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
+#include <godot_cpp/variant/utility_functions.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -3498,4 +3500,278 @@ GDEX_TEST_T(dspkg, archive_without_scene_dependencies_returns_false_and_empty, T
 	GDEX_EXPECT_FALSE(reader->has_scene_dependencies());
 	GDEX_EXPECT_EQ(static_cast<int64_t>(reader->get_scene_dependencies(godot::String("res://plain/level.tscn")).size()),
 			static_cast<int64_t>(0));
+}
+
+static godot::String seal_probe_sha256_hex(const godot::PackedByteArray &p_bytes) {
+	godot::Ref<godot::HashingContext> ctx;
+	ctx.instantiate();
+	if (ctx.is_null() || ctx->start(godot::HashingContext::HASH_SHA256) != godot::OK) {
+		return godot::String("<hash-error>");
+	}
+	ctx->update(p_bytes);
+	const godot::PackedByteArray digest = ctx->finish();
+	static const char hex_chars[] = "0123456789abcdef";
+	godot::String out;
+	for (int i = 0; i < digest.size(); ++i) {
+		out += hex_chars[(digest[i] >> 4) & 0xF];
+		out += hex_chars[digest[i] & 0xF];
+	}
+	return out;
+}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+// Only copies bytes and hashes the AAD locally; never calls back into DSPkg.
+static uint8_t g_seal_probe_nonces[4][DSPKG_ENCRYPTION_NONCE_SIZE] = {};
+static uint64_t g_seal_probe_aad_hashes[4] = {};
+static int g_seal_probe_captures = 0;
+
+static void capture_seal_probe(const uint8_t *p_nonce, size_t p_nonce_size,
+		const uint8_t *p_aad, size_t p_aad_size) {
+	if (g_seal_probe_captures >= 4 || p_nonce_size != DSPKG_ENCRYPTION_NONCE_SIZE) {
+		return;
+	}
+	memcpy(g_seal_probe_nonces[g_seal_probe_captures], p_nonce, DSPKG_ENCRYPTION_NONCE_SIZE);
+	uint64_t h = 1469598103934665603ULL;
+	for (size_t i = 0; i < p_aad_size; ++i) {
+		h ^= p_aad[i];
+		h *= 1099511628211ULL;
+	}
+	g_seal_probe_aad_hashes[g_seal_probe_captures] = h;
+	++g_seal_probe_captures;
+}
+#endif
+
+GDEX_TEST(dspkg, seal_probe_records_nonce_aad_and_final_bytes) {
+	const char *dstex_path = "user://gdextest_seal_probe.dstex";
+	const char *valid_pkg_path = "user://gdextest_seal_probe_ok.dspkg";
+	const char *bad_pkg_path = "user://gdextest_seal_probe_bad.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(valid_pkg_path);
+	remove_temp_file(bad_pkg_path);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+	g_seal_probe_captures = 0;
+#endif
+	ctx.add_teardown([dstex_path, valid_pkg_path, bad_pkg_path]() {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+		g_seal_probe_captures = 0;
+#endif
+		remove_temp_file(dstex_path);
+		remove_temp_file(valid_pkg_path);
+		remove_temp_file(bad_pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+	godot::Ref<godot::DSTex> tex_reader;
+	tex_reader.instantiate();
+	const godot::Dictionary hdr = tex_reader->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_FALSE(hdr.is_empty());
+
+	const godot::String key_hex = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+	GlobalKeyResetGuard key_guard("");
+	GDEX_ASSERT_EQ(static_cast<int64_t>(godot::DSPkg::set_global_encryption_key(key_hex)),
+			static_cast<int64_t>(godot::OK));
+	godot::PackedByteArray fixed_salt;
+	fixed_salt.resize(16);
+	for (int i = 0; i < 16; ++i) {
+		fixed_salt[i] = static_cast<uint8_t>(i + 1);
+	}
+
+	godot::PackedInt32Array override_unc;
+	override_unc.resize(2);
+	override_unc[0] = 512;
+	override_unc[1] = 1024;
+	godot::Dictionary override_md;
+	override_md["version"] = hdr["version"];
+	override_md["mip_sizes"] = hdr.get("mip_sizes", godot::PackedInt32Array());
+	override_md["mip_uncompressed_sizes"] = override_unc;
+	override_md["mip_row_pitches"] = hdr.get("mip_row_pitches", godot::PackedInt32Array());
+
+	// Failing leg: mismatched mip sizes clear the validated flag and take the reseal.
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(bad_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_encryption_key(key_hex)),
+				static_cast<int64_t>(godot::OK));
+		builder->_set_archive_salt_for_testing(fixed_salt);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+				godot::String("res://gdeflate_seal_probe_bad.png"), godot::String(dstex_path), override_md)),
+				static_cast<int64_t>(godot::OK));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		g_seal_probe_captures = 0;
+		godot::DSPkg::_reset_seal_probe_for_testing();
+		godot::DSPkg::_set_seal_probe_for_testing(&capture_seal_probe);
+#endif
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(bad_pkg_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		const uint64_t calls = godot::DSPkg::_get_seal_probe_call_count_for_testing();
+		GDEX_EXPECT_EQ(calls, static_cast<uint64_t>(1));
+		GDEX_EXPECT_EQ(static_cast<int64_t>(g_seal_probe_captures), 1);
+		if (g_seal_probe_captures == 1) {
+			godot::String msg = "[seal-probe] failing calls=";
+			msg += godot::String::num_uint64(calls);
+			msg += " aad=";
+			msg += godot::String::num_uint64(g_seal_probe_aad_hashes[0]);
+			godot::UtilityFunctions::print(msg);
+		}
+#endif
+		const godot::PackedByteArray bad_bytes = godot::FileAccess::get_file_as_bytes(godot::String(bad_pkg_path));
+		godot::UtilityFunctions::print(godot::String("[seal-probe] failing_final_sha256=") +
+				seal_probe_sha256_hex(bad_bytes));
+	}
+
+	// Control leg: the same key, salt and fixture, with valid mip sizes, seals once.
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(valid_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_encryption_key(key_hex)),
+				static_cast<int64_t>(godot::OK));
+		builder->_set_archive_salt_for_testing(fixed_salt);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+				godot::String("res://gdeflate_seal_probe_ok.png"), godot::String(dstex_path))),
+				static_cast<int64_t>(godot::OK));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		g_seal_probe_captures = 0;
+		godot::DSPkg::_reset_seal_probe_for_testing();
+		godot::DSPkg::_set_seal_probe_for_testing(&capture_seal_probe);
+#endif
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		const uint64_t calls = godot::DSPkg::_get_seal_probe_call_count_for_testing();
+		GDEX_EXPECT_EQ(calls, static_cast<uint64_t>(1));
+		GDEX_EXPECT_EQ(static_cast<int64_t>(g_seal_probe_captures), 1);
+		godot::String msg = "[seal-probe] control calls=";
+		msg += godot::String::num_uint64(calls);
+		msg += " aad=";
+		msg += godot::String::num_uint64(g_seal_probe_captures > 0 ? g_seal_probe_aad_hashes[0] : 0);
+		godot::UtilityFunctions::print(msg);
+#endif
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
+		const godot::PackedByteArray ok_bytes = godot::FileAccess::get_file_as_bytes(godot::String(valid_pkg_path));
+		godot::UtilityFunctions::print(godot::String("[seal-probe] control_final_sha256=") +
+				seal_probe_sha256_hex(ok_bytes));
+	}
+}
+
+GDEX_TEST(dspkg, encrypted_toc_sealed_once_when_gdeflate_flag_cleared) {
+	const char *dstex_path = "user://gdextest_toc_seal_once.dstex";
+	const char *valid_pkg_path = "user://gdextest_toc_seal_once_ok.dspkg";
+	const char *bad_pkg_path = "user://gdextest_toc_seal_once_bad.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(valid_pkg_path);
+	remove_temp_file(bad_pkg_path);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+#endif
+	ctx.add_teardown([dstex_path, valid_pkg_path, bad_pkg_path]() {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+#endif
+		remove_temp_file(dstex_path);
+		remove_temp_file(valid_pkg_path);
+		remove_temp_file(bad_pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+	godot::Ref<godot::DSTex> tex_reader;
+	tex_reader.instantiate();
+	const godot::Dictionary hdr = tex_reader->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_FALSE(hdr.is_empty());
+
+	const godot::String key_hex = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+	GlobalKeyResetGuard key_guard("");
+	GDEX_ASSERT_EQ(static_cast<int64_t>(godot::DSPkg::set_global_encryption_key(key_hex)),
+			static_cast<int64_t>(godot::OK));
+	godot::PackedByteArray fixed_salt;
+	fixed_salt.resize(16);
+	for (int i = 0; i < 16; ++i) {
+		fixed_salt[i] = static_cast<uint8_t>(i + 1);
+	}
+
+	godot::PackedInt32Array override_unc;
+	override_unc.resize(2);
+	override_unc[0] = 512;
+	override_unc[1] = 1024;
+	godot::Dictionary override_md;
+	override_md["version"] = hdr["version"];
+	override_md["mip_sizes"] = hdr.get("mip_sizes", godot::PackedInt32Array());
+	override_md["mip_uncompressed_sizes"] = override_unc;
+	override_md["mip_row_pitches"] = hdr.get("mip_row_pitches", godot::PackedInt32Array());
+
+	// Failing leg: the flag is cleared, so finalize must still seal the TOC exactly once.
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(bad_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_encryption_key(key_hex)),
+				static_cast<int64_t>(godot::OK));
+		builder->_set_archive_salt_for_testing(fixed_salt);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+				godot::String("res://gdeflate_seal_probe_bad.png"), godot::String(dstex_path), override_md)),
+				static_cast<int64_t>(godot::OK));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		godot::DSPkg::_reset_seal_probe_for_testing();
+		godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+#endif
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(bad_pkg_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		GDEX_EXPECT_EQ(godot::DSPkg::_get_seal_probe_call_count_for_testing(), static_cast<uint64_t>(1));
+#endif
+		const godot::PackedByteArray bad_bytes = godot::FileAccess::get_file_as_bytes(godot::String(bad_pkg_path));
+		GDEX_EXPECT_STR_EQ(seal_probe_sha256_hex(bad_bytes),
+				godot::String("fca41d82dcbc0b48c0958523c9fa22bc42c422b158a2ce5a4ed87a71c49d49d5"));
+	}
+
+	// Control leg: valid GDeflate data also seals exactly once and keeps the flag set.
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(valid_pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_encryption_key(key_hex)),
+				static_cast<int64_t>(godot::OK));
+		builder->_set_archive_salt_for_testing(fixed_salt);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+				godot::String("res://gdeflate_seal_probe_ok.png"), godot::String(dstex_path))),
+				static_cast<int64_t>(godot::OK));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		godot::DSPkg::_reset_seal_probe_for_testing();
+		godot::DSPkg::_set_seal_probe_for_testing(nullptr);
+#endif
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		GDEX_EXPECT_EQ(godot::DSPkg::_get_seal_probe_call_count_for_testing(), static_cast<uint64_t>(1));
+#endif
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
+		const godot::PackedByteArray ok_bytes = godot::FileAccess::get_file_as_bytes(godot::String(valid_pkg_path));
+		GDEX_EXPECT_STR_EQ(seal_probe_sha256_hex(ok_bytes),
+				godot::String("1909aa6179e099917609373acf6a22062d47495c7f8c44d11268ce2c30f961db"));
+	}
 }

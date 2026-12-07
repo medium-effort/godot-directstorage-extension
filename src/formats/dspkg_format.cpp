@@ -105,6 +105,8 @@ static std::unordered_map<int, KeyScopeRecord> s_key_scopes;
 static int s_next_key_scope_token = 1;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static DSPkg::KeyScopeNodeProbe s_key_scope_node_probe = nullptr;
+static DSPkg::SealProbe s_seal_probe = nullptr;
+static uint64_t s_seal_probe_call_count = 0;
 #endif
 
 static void wipe_key_bytes(std::array<uint8_t, 32> &r_key_bytes);
@@ -1122,6 +1124,18 @@ uint64_t DSPkg::_get_finalize_committed_bytes_for_testing() const {
 
 void DSPkg::_set_key_scope_node_probe_for_testing(KeyScopeNodeProbe p_probe) {
 	s_key_scope_node_probe = p_probe;
+}
+
+void DSPkg::_set_seal_probe_for_testing(SealProbe p_probe) {
+	s_seal_probe = p_probe;
+}
+
+void DSPkg::_reset_seal_probe_for_testing() {
+	s_seal_probe_call_count = 0;
+}
+
+uint64_t DSPkg::_get_seal_probe_call_count_for_testing() {
+	return s_seal_probe_call_count;
 }
 
 int DSPkg::_wipe_key_scope_for_testing(int p_token) {
@@ -2346,34 +2360,10 @@ Error DSPkg::finalize() {
 		memcpy(header_key_id, id_buf, 8);
 	}
 
-	// Step 7: write header, MAC, TOC
-	if (m_encryption_enabled) {
-		const uint64_t ciphertext_len = total_data_offset - header_envelope_size;
-		if (ciphertext_len < entry_table_size) {
-			file->close();
-			DirAccess::remove_absolute(build_output_path);
-			return ERR_FILE_CORRUPT;
-		}
-		uint8_t nonce[DSPKG_ENCRYPTION_NONCE_SIZE] = {0};
-		const uint8_t *nonce_salt = write_v5 ? header_v5.archive_salt : header.archive_salt;
-		memcpy(nonce, nonce_salt, 16);
-		memcpy(nonce + 16, write_v5 ? DOMAIN_SEPARATOR_V5 : DOMAIN_SEPARATOR, 8);
-
-		std::array<uint8_t, 32> local_key = m_encryption_key;
-		PackedByteArray ciphertext;
-		ciphertext.resize(ciphertext_len);
-		uint8_t mac[DSPKG_ENCRYPTION_MAC_SIZE] = {0};
-		crypto_aead_lock(ciphertext.ptrw(), mac, local_key.data(), nonce,
-			header_bytes, header_len,
-			entries_buf.ptr(), ciphertext_len);
-		crypto_wipe(local_key.data(), 32);
-
-		if (!write_bytes(header_bytes, header_len) ||
-				!write_bytes(mac, DSPKG_ENCRYPTION_MAC_SIZE) ||
-				!write_bytes(ciphertext.ptr(), ciphertext_len)) {
-			return fail_write("header");
-		}
-	} else {
+	// Step 7: write header and TOC. An encrypted archive seals the TOC once at
+	// the end, after the GDeflate flag is final, so one (key, nonce) pair never
+	// authenticates two different AADs.
+	if (!m_encryption_enabled) {
 		if (!write_bytes(header_bytes, header_len) ||
 				!write_bytes(entries_buf.ptr(), toc_total_size)) {
 			return fail_write("header");
@@ -2804,29 +2794,40 @@ Error DSPkg::finalize() {
 
 	if (!all_gdeflate_validated) {
 		*header_flags &= static_cast<uint16_t>(~DSPKG_FLAG_GDEFLATE_VALIDATED);
-		if (m_encryption_enabled) {
-			const uint64_t ciphertext_len = total_data_offset - header_envelope_size;
-			uint8_t nonce[DSPKG_ENCRYPTION_NONCE_SIZE] = { 0 };
-			memcpy(nonce, header_salt, 16);
-			memcpy(nonce + 16, write_v5 ? DOMAIN_SEPARATOR_V5 : DOMAIN_SEPARATOR, 8);
-			std::array<uint8_t, 32> local_key = m_encryption_key;
-			PackedByteArray ciphertext;
-			ciphertext.resize(ciphertext_len);
-			uint8_t mac[DSPKG_ENCRYPTION_MAC_SIZE] = { 0 };
-			crypto_aead_lock(ciphertext.ptrw(), mac, local_key.data(), nonce,
-					header_bytes, header_len, entries_buf.ptr(), ciphertext_len);
-			crypto_wipe(local_key.data(), 32);
-			file->seek(0);
-			if (!write_bytes(header_bytes, header_len) ||
-					!write_bytes(mac, DSPKG_ENCRYPTION_MAC_SIZE) ||
-					!write_bytes(ciphertext.ptr(), ciphertext_len)) {
-				return fail_write("header");
-			}
-		} else {
-			file->seek(static_cast<int64_t>(offsetof(DSPkgHeader, flags)));
-			if (!write_bytes(reinterpret_cast<const uint8_t *>(header_flags), sizeof(uint16_t))) {
-				return fail_write("header");
-			}
+	}
+	if (m_encryption_enabled) {
+		const uint64_t ciphertext_len = total_data_offset - header_envelope_size;
+		if (ciphertext_len < entry_table_size) {
+			file->close();
+			DirAccess::remove_absolute(build_output_path);
+			return ERR_FILE_CORRUPT;
+		}
+		uint8_t nonce[DSPKG_ENCRYPTION_NONCE_SIZE] = { 0 };
+		memcpy(nonce, header_salt, 16);
+		memcpy(nonce + 16, write_v5 ? DOMAIN_SEPARATOR_V5 : DOMAIN_SEPARATOR, 8);
+		std::array<uint8_t, 32> local_key = m_encryption_key;
+		PackedByteArray ciphertext;
+		ciphertext.resize(ciphertext_len);
+		uint8_t mac[DSPKG_ENCRYPTION_MAC_SIZE] = { 0 };
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		++s_seal_probe_call_count;
+		if (s_seal_probe != nullptr) {
+			s_seal_probe(nonce, DSPKG_ENCRYPTION_NONCE_SIZE, header_bytes, header_len);
+		}
+#endif
+		crypto_aead_lock(ciphertext.ptrw(), mac, local_key.data(), nonce,
+				header_bytes, header_len, entries_buf.ptr(), ciphertext_len);
+		crypto_wipe(local_key.data(), 32);
+		file->seek(0);
+		if (!write_bytes(header_bytes, header_len) ||
+				!write_bytes(mac, DSPKG_ENCRYPTION_MAC_SIZE) ||
+				!write_bytes(ciphertext.ptr(), ciphertext_len)) {
+			return fail_write("header");
+		}
+	} else if (!all_gdeflate_validated) {
+		file->seek(static_cast<int64_t>(offsetof(DSPkgHeader, flags)));
+		if (!write_bytes(reinterpret_cast<const uint8_t *>(header_flags), sizeof(uint16_t))) {
+			return fail_write("header");
 		}
 	}
 
