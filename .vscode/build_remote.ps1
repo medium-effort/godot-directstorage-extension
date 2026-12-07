@@ -1025,7 +1025,7 @@ if (-not $AuditOnly -and -not $SkipVerify) {
         }
     }
     if ($SyntaxExit -eq 2) {
-        Show-BuildFailure -Step "Release Syntax" -Message "The release-syntax gate could not run (see [release-syntax] ERROR above: SCons failed without a compiler diagnostic). This is an environment failure, not a compile regression." -Code 1
+        Show-BuildFailure -Step "Release Syntax" -Message "The release-syntax gate could not run; see the [release-syntax] ERROR above (for example a transient generated-header failure from the shared godot-cpp/gen cache). This is an environment failure, not a compile regression; retry after other builds settle." -Code 1
     }
     if ($SyntaxExit -eq 1) {
         Show-BuildFailure -Step "Release Syntax" -Message "One or more changed translation units fail to compile under template_release. Aborting before sync." -Code 1

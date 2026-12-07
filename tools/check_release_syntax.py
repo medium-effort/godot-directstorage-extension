@@ -11,7 +11,9 @@ It does not link and does not deploy. Building the objects is enough to catch
 config-conditional compile errors in seconds instead of a full release build.
 
 Exit codes: 0 on success, 1 on a release-only compile error, 2 when the check
-could not run.
+could not run. C1083/C1087 are compiler file-I/O failures (a missing or
+unreadable generated header in the shared godot-cpp/gen cache), not source
+regressions, so they are environment failures (exit 2) as well.
 """
 
 import argparse
@@ -61,6 +63,31 @@ def git_paths(root, args):
 
 def normalize(path: str) -> str:
     return path.replace("\\", "/").lstrip("./").lower()
+
+
+def classify_failure(interesting):
+    """Map filtered SCons lines to (exit code, summary line).
+
+    C1083/C1087 are compiler file-I/O failures, not source regressions. Worktrees
+    preflight concurrently through a shared godot-cpp generated-header cache, so
+    a transient gap there produces one of these even when the changed TU is clean.
+    Any other numbered error still fails closed as a code regression.
+    """
+    compile_pattern = re.compile(r"error C[0-9]+|error LNK[0-9]+")
+    env_pattern = re.compile(r"error C(?:1083|1087)\b")
+    compile_errors = [
+        line for line in interesting
+        if compile_pattern.search(line) and not env_pattern.search(line)
+    ]
+    if compile_errors:
+        return 1, f"FAILED: {len(compile_errors)} release-only compile error(s)."
+    if any(env_pattern.search(line) for line in interesting):
+        return 2, (
+            "ERROR: SCons hit a generated-header/file-I/O failure (C1083/C1087) "
+            "through the shared godot-cpp/gen cache. This is an environment "
+            "failure, not a compile regression; retry after other builds settle."
+        )
+    return 2, "ERROR: SCons failed without a compiler diagnostic; the check could not run."
 
 
 def resolve_base_ref(root, supplied):
@@ -171,13 +198,9 @@ def main() -> int:
     for line in interesting:
         log("    " + line.rstrip())
 
-    compile_errors = [line for line in interesting if re.search(r"error C[0-9]+|error LNK[0-9]+", line)]
-    if compile_errors:
-        log(f"FAILED: {len(compile_errors)} release-only compile error(s).")
-        return 1
-
-    log("ERROR: SCons failed without a compiler diagnostic; the check could not run.")
-    return 2
+    exit_code, summary = classify_failure(interesting)
+    log(summary)
+    return exit_code
 
 
 if __name__ == "__main__":
