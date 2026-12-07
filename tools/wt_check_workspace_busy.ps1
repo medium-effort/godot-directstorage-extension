@@ -17,6 +17,11 @@
     holds a guard itself and never kills a process. If the guard cannot be probed,
     it exits 2 with a warning rather than claiming the workspace is free.
 
+    A held guard is reported with the owner process from the receipt that
+    Enter-RunGuard writes at acquisition. The receipt is advisory: the kernel
+    mutex is authoritative, so a receipt whose PID exited or was reused is
+    labelled stale and never makes a free workspace look busy.
+
     The machine-wide guard is a conservative addition: a landing into workspace A
     is artifact-safe while a guarded test runs in workspace B, but this check
     reports BUSY for any machine-wide guard so a landing waits until no guarded
@@ -114,6 +119,54 @@ function Test-GuardHeld {
     return $false
 }
 
+# Resolve the receipt written by Enter-RunGuard for a held guard. Advisory only:
+# the mutex decides BUSY, while the receipt only names the holder.
+function Get-GuardReceiptInfo {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $path = Get-GuardReceiptPath -Name $Name
+    if (-not (Test-Path -LiteralPath $path)) {
+        return $null
+    }
+    try {
+        $receipt = [System.IO.File]::ReadAllText($path, [System.Text.UTF8Encoding]::new($false)) | ConvertFrom-Json
+    }
+    catch {
+        return [pscustomobject]@{ Stale = $true; Reason = 'unreadable receipt' }
+    }
+    $pidValue = 0
+    if (-not [int]::TryParse([string]$receipt.pid, [ref]$pidValue)) {
+        return [pscustomobject]@{ Stale = $true; Reason = 'invalid pid in receipt' }
+    }
+    $proc = Get-Process -Id $pidValue -ErrorAction SilentlyContinue
+    if ($null -eq $proc) {
+        return [pscustomobject]@{ Stale = $true; Reason = ('pid {0} is gone' -f $pidValue) }
+    }
+    $recordedStart = [string]$receipt.process_start
+    if (-not [string]::IsNullOrWhiteSpace($recordedStart)) {
+        try {
+            $currentStart = $proc.StartTime.ToUniversalTime().ToString('o')
+            if ($currentStart -ne $recordedStart) {
+                return [pscustomobject]@{ Stale = $true; Reason = ('pid {0} was reused' -f $pidValue) }
+            }
+        }
+        catch { Write-Verbose -Message ("guard receipt: start time unavailable: " + $_.Exception.Message) }
+    }
+    $command = ''
+    try {
+        $ci = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f $pidValue)
+        if ($null -ne $ci) { $command = [string]$ci.CommandLine }
+    }
+    catch { Write-Verbose -Message ("guard receipt: command line unavailable: " + $_.Exception.Message) }
+    return [pscustomobject]@{
+        Stale = $false
+        Pid = $pidValue
+        Runner = [string]$receipt.runner
+        Acquired = [string]$receipt.acquired
+        Command = $command
+    }
+}
+
 # The machine-wide guard has no workspace hash. Read its name from the same
 # helper the runners dot-source so this check cannot drift from the producer.
 . (Join-Path $PSScriptRoot "run_guard.ps1")
@@ -127,6 +180,7 @@ $guards = @(
 
 $busy = @()
 $unknown = @()
+$holders = @()
 foreach ($guard in $guards) {
     $held = Test-GuardHeld -Name $guard.Name
     if ($null -eq $held) {
@@ -134,11 +188,26 @@ foreach ($guard in $guards) {
     }
     elseif ($held) {
         $busy += $guard.Label
+        $info = Get-GuardReceiptInfo -Name $guard.Name
+        if ($null -eq $info) {
+            $holders += ("{0}: no receipt (older runner or external holder)" -f $guard.Label)
+        }
+        elseif ($info.Stale) {
+            $holders += ("{0}: stale receipt ({1})" -f $guard.Label, $info.Reason)
+        }
+        else {
+            $command = $info.Command
+            if ($command.Length -gt 240) { $command = $command.Substring(0, 240) + '...' }
+            $holders += ("{0}: pid {1}, runner '{2}', acquired {3}; command: {4}" -f $guard.Label, $info.Pid, $info.Runner, $info.Acquired, $command)
+        }
     }
 }
 
 if ($busy.Count -gt 0) {
     Write-Host "[wt] BUSY: $($busy -join ', ') active in $workspaceRoot" -ForegroundColor Red
+    foreach ($holder in $holders) {
+        Write-Host ("[wt]   holder: " + $holder) -ForegroundColor Yellow
+    }
     Write-Host 'Wait for the running process to finish, then re-run this check. Do not kill it to land.' -ForegroundColor Yellow
     exit 1
 }

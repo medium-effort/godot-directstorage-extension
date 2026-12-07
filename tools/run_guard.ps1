@@ -81,6 +81,76 @@ function Get-GlobalRunGuardName {
     return "dsgd_run_global"
 }
 
+# A named mutex never tells a reader which process owns it. When a guard is
+# acquired the owner writes a receipt so the pre-landing busy check can name
+# the process instead of reporting a bare BUSY. The kernel mutex stays
+# authoritative: a stale receipt is ignored when its PID is gone or its start
+# time no longer matches.
+function Get-GuardReceiptPath {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Name))
+    }
+    finally {
+        $sha.Dispose()
+    }
+    $key = ([System.BitConverter]::ToString($digest[0..7])).Replace('-', '').ToLowerInvariant()
+    return (Join-Path $env:TEMP ("dsgd_guard_{0}.json" -f $key))
+}
+
+function Write-GuardReceipt {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $path = Get-GuardReceiptPath -Name $Name
+    $proc = Get-Process -Id $PID -ErrorAction SilentlyContinue
+    $runner = ''
+    foreach ($frame in @(Get-PSCallStack)) {
+        $framePath = [string]$frame.InvocationInfo.MyCommand.Path
+        if (-not [string]::IsNullOrWhiteSpace($framePath) -and $framePath -notlike '*run_guard.ps1') {
+            $runner = $framePath
+            break
+        }
+    }
+    $receipt = [ordered]@{
+        guard         = $Name
+        pid           = $PID
+        process_start = if ($null -ne $proc) { $proc.StartTime.ToUniversalTime().ToString('o') } else { '' }
+        acquired      = [DateTime]::UtcNow.ToString('o')
+        runner        = $runner
+    }
+    $json = $receipt | ConvertTo-Json -Compress
+    if ($PSCmdlet.ShouldProcess($path, 'Write guard receipt')) {
+        [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+    }
+}
+
+function Remove-GuardReceipt {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([Parameter(Mandatory = $true)][string]$Name)
+    $path = Get-GuardReceiptPath -Name $Name
+    if (Test-Path -LiteralPath $path) {
+        if ($PSCmdlet.ShouldProcess($path, 'Remove guard receipt')) {
+            Remove-Item -LiteralPath $path -Force
+        }
+    }
+}
+
+function Exit-RunGuard {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)]$Guard)
+    if ($null -eq $Guard) {
+        return
+    }
+    Remove-GuardReceipt -Name $Guard.Name
+    if ($null -ne $Guard.Mutex) {
+        try { $Guard.Mutex.ReleaseMutex() }
+        catch { Write-Verbose -Message ("guard cleanup: ReleaseMutex failed: " + $_.Exception.Message) }
+        $Guard.Mutex.Dispose()
+    }
+}
+
 # Suites whose assertions depend on wall-clock time, worker-pool sizing or the
 # GPU. A full run (empty filter) or a filter that could select one of these
 # suites takes the machine-wide guard; other headless runs stay parallel.
@@ -150,10 +220,11 @@ function Enter-RunGuard {
             $owned = $true
         }
         if ($owned) {
-            return [pscustomobject]@{ Owned = $true; Mutex = $mutex; FullName = ($prefix + $Name) }
+            Write-GuardReceipt -Name $Name
+            return [pscustomobject]@{ Owned = $true; Mutex = $mutex; Name = $Name; FullName = ($prefix + $Name) }
         }
         $mutex.Dispose()
-        return [pscustomobject]@{ Owned = $false; Mutex = $null; FullName = ($prefix + $Name) }
+        return [pscustomobject]@{ Owned = $false; Mutex = $null; Name = $Name; FullName = ($prefix + $Name) }
     }
-    return [pscustomobject]@{ Owned = $null; Mutex = $null; FullName = $Name }
+    return [pscustomobject]@{ Owned = $null; Mutex = $null; Name = $Name; FullName = $Name }
 }
