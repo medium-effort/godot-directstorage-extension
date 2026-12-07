@@ -80,7 +80,7 @@ GDEX_TEST_T(stream_driver, cpu_aimd_additive_increase_needs_warm_streak_and_pump
 GDEX_TEST_T(stream_driver, slice_stats_and_shutdown_have_no_tasks, TAG_UNIT) {
 	godot::DSStreamDriver driver;
 	GDEX_EXPECT_EQ(driver.get_active_task_count(), 0);
-	GDEX_EXPECT_TRUE(driver.get_slice_stats()["label"] == "warm");
+	GDEX_EXPECT_TRUE(godot::String(driver.get_slice_stats()["label"]) == "warm");
 	driver.shutdown();
 	GDEX_EXPECT_EQ(driver.get_active_task_count(), 0);
 }
