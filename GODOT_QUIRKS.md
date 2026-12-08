@@ -1,6 +1,6 @@
 # Godot Architectural Quirks, Edge Cases & Real-World Lessons
 
-Last updated: 02 December 2026
+Last updated: 08 December 2026
 
 Sourced from Godot 4.7 docs and source code.
 
@@ -2157,4 +2157,19 @@ Set the project setting to `2`, call `load("res://texture.dstex")` from `_ready(
 Never assume a main-thread `load()` reaches the GPU DirectStorage path under `rendering/driver/threads/thread_model = 2` (Separate); `is_on_render_thread()` is false on main there and `_load_texture_payload()` takes `LOADER_FALLBACK_SEPARATE_THREAD`. Safe (1, default) is unaffected.
 
 Fail closed with a clear diagnostic or route GPU loads through the prewarm path / `DSGD.load_async()` under Separate; never post one blocking `call_on_render_thread` per load (Q02). Related: Q02, Q25, Q09.
+
+## 90. `ArrayMesh::get("_surfaces")` Triggers D3D12 `RenderingServer` Readback Stalls
+
+### The Engine Reality
+`ArrayMesh` exposes `"_surfaces"` as a `PROPERTY_USAGE_STORAGE` `Variant::ARRAY` property in `get_property_list()`. Reading `"_surfaces"` via `Object::get()` invokes `ArrayMesh::_get("_surfaces")`, which calls `RenderingServer::mesh_get_surface()` to pull vertex and index buffers back from the renderer for every surface. Under `--headless` (`RendererDummy`), this readback is a fast no-op, masking the cost in headless unit tests; under D3D12, it synchronizes with the `RenderingServer` / GPU buffer storage on every unique mesh.
+
+### The Trap / Symptom
+When `DSSceneSlicer::_remap_local_resource_impl()` scanned `res->get_property_list()` on non-local `MeshInstance3D` properties to detect nested `resource_local_to_scene` sub-resources, each unique external `ArrayMesh` (`.res`) triggered `res->get("_surfaces")`. On the 1,417-node `bistro_v2` `zone_b` scene (1,415 unique external `ArrayMesh`es):
+- **Headless (`RendererDummy`):** 4-8 frames total on a 1,417-node scene.
+- **D3D12 (`GTX 1050 Ti`):** `~12.4-12.7 ms` per mesh inside `_remap_local_resource`, forcing `DSSceneSlicer::tick()` to exhaust its 2-4 ms budget after 1 node per frame (`1,391-1,418` frames, `17.26-17.45 s` CPU, `19.64-24.65 s` benchmark wall time).
+
+### The Rule
+Never read `ArrayMesh`'s `"_surfaces"` storage property during runtime `Resource` traversal; use `ArrayMesh::get_surface_count()` and `surface_get_material()` for materials, and skip external standalone resources (`!res->get_path().is_empty() && !res->get_path().contains("::")`) when scanning for `local_to_scene` sub-resources.
+
+Exclude `"_surfaces"` in property-scanning filters, skip non-local external standalone resources and leaf GPU/media resources (`Texture`, `Shader`, `Shape3D`, `Shape2D`, `AudioStream`, `Font`), and inspect/remap `ArrayMesh` surface materials directly via `surface_get_material()` / `surface_set_material()`. In `src/integration/ds_scene_slicer.cpp` (`DSSceneSlicer::_remap_local_resource_impl`), this reduced `zone_b` mounting from `1,391` frames (`17.26 s`) to `15` frames (`66.63 ms`) at `budget=4000` and from `1,418` frames (`17.45 s`) to `45` frames (`112.27 ms`) at `budget=2000`. Related: Q80, Q85.
 
