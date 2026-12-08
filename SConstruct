@@ -275,6 +275,16 @@ if _godot_cpp_prebuilt:
         print("[SCons] ERROR: GODOT_CPP_PREBUILT=1 but godot-cpp/gen/include is missing.")
         print("[SCons] Re-run tools/wt_share_godot_cpp.ps1 <primary> <worktree> to junction the shared generated tree.")
         Exit(1)
+    _required_gen_headers = (
+        os.path.join("godot-cpp", "gen", "include", "gdextension_interface.h"),
+        os.path.join("godot-cpp", "gen", "include", "godot_cpp", "core", "gdextension_interface_loader.hpp"),
+        os.path.join("godot-cpp", "gen", "include", "godot_cpp", "variant", "string.hpp"),
+    )
+    _missing_gen_headers = [p for p in _required_gen_headers if not os.path.isfile(p)]
+    if _missing_gen_headers:
+        print("[SCons] ERROR: GODOT_CPP_PREBUILT=1 but godot-cpp/gen/include is incomplete (missing: " + ", ".join(_missing_gen_headers) + ").")
+        print("[SCons] Re-run tools/wt_share_godot_cpp.ps1 <primary> <worktree> to repair the shared generated tree.")
+        Exit(1)
     if _non_build:
         print("[SCons] prebuilt godot-cpp: library presence not checked for an introspection/non-build invocation.")
     else:

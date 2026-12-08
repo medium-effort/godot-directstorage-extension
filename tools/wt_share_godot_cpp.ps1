@@ -90,17 +90,72 @@ $commitTag = if ($commit -match '^[0-9a-f]{7,}$') { $commit.Substring(0, 12) } e
 $storeGen = Join-Path $store "gen-$commitTag"
 $stampFile = Join-Path $storeGen ".stamp"
 
-if (-not (Test-Path -LiteralPath (Join-Path $storeGen "include") -PathType Container)) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $storeGen "include") | Out-Null
-    New-Item -ItemType Directory -Force -Path (Join-Path $storeGen "src") | Out-Null
+function Invoke-RobocopySync {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$DestDir,
+        [switch]$AdditiveOnly
+    )
+    New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
     # /XF *.obj: never share object files, they are per-target and per-tree.
-    & robocopy (Join-Path $primaryGen "include") (Join-Path $storeGen "include") /E /XF *.obj /NFL /NDL /NJH /NJS /NP | Out-Null
-    & robocopy (Join-Path $primaryGen "src") (Join-Path $storeGen "src") /E /XF *.obj /NFL /NDL /NJH /NJS /NP | Out-Null
-    Set-Content -LiteralPath $stampFile -Value $commit -Encoding utf8
-    Write-Host "[wt] created shared generated sources for godot-cpp commit $commitTag"
+    $rcArgs = @($SourceDir, $DestDir, "/E", "/XF", "*.obj", "/NFL", "/NDL", "/NJH", "/NJS", "/NP")
+    if ($AdditiveOnly) {
+        # Only copy missing files; never overwrite or delete files that another
+        # worktree's compiler may be reading concurrently.
+        $rcArgs += @("/XC", "/XN", "/XO")
+    }
+    & robocopy @rcArgs | Out-Null
+    $rc = $LASTEXITCODE
+    if ($rc -ge 8) {
+        Write-Host "[wt] ERROR: robocopy failed ($rc) syncing '$SourceDir' -> '$DestDir'." -ForegroundColor Red
+        exit 1
+    }
+    return $rc
 }
-elseif ($Force) {
-    Write-Host "[wt] -Force ignored: recreating a shared tree can break worktrees building against it. Remove $storeGen manually while nothing is building, then re-run."
+
+if (-not (Test-Path -LiteralPath $storeGen -PathType Container)) {
+    New-Item -ItemType Directory -Force -Path $store | Out-Null
+    $stagingGen = Join-Path $store "gen-$commitTag.staging-$PID"
+    if (Test-Path -LiteralPath $stagingGen) {
+        Remove-Item -LiteralPath $stagingGen -Recurse -Force
+    }
+    try {
+        Invoke-RobocopySync -SourceDir (Join-Path $primaryGen "include") -DestDir (Join-Path $stagingGen "include") | Out-Null
+        $primaryGenSrc = Join-Path $primaryGen "src"
+        if (Test-Path -LiteralPath $primaryGenSrc -PathType Container) {
+            Invoke-RobocopySync -SourceDir $primaryGenSrc -DestDir (Join-Path $stagingGen "src") | Out-Null
+        }
+        [System.IO.File]::WriteAllText((Join-Path $stagingGen ".stamp"), "$commit`n", [System.Text.UTF8Encoding]::new($false))
+        if (-not (Test-Path -LiteralPath $storeGen -PathType Container)) {
+            Rename-Item -LiteralPath $stagingGen -NewName (Split-Path -Leaf $storeGen) -ErrorAction Stop
+            Write-Host "[wt] created shared generated sources for godot-cpp commit $commitTag"
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $stagingGen) {
+            Remove-Item -LiteralPath $stagingGen -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# Additive repair: if the shared store already exists (including from a race or
+# an older partial copy), copy any missing files without touching existing ones.
+if (Test-Path -LiteralPath $storeGen -PathType Container) {
+    $rcInclude = Invoke-RobocopySync -SourceDir (Join-Path $primaryGen "include") -DestDir (Join-Path $storeGen "include") -AdditiveOnly
+    $rcSrc = 0
+    $primaryGenSrc = Join-Path $primaryGen "src"
+    if (Test-Path -LiteralPath $primaryGenSrc -PathType Container) {
+        $rcSrc = Invoke-RobocopySync -SourceDir $primaryGenSrc -DestDir (Join-Path $storeGen "src") -AdditiveOnly
+    }
+    if (-not (Test-Path -LiteralPath $stampFile -PathType Leaf)) {
+        [System.IO.File]::WriteAllText($stampFile, "$commit`n", [System.Text.UTF8Encoding]::new($false))
+    }
+    if ((($rcInclude -band 1) -ne 0) -or (($rcSrc -band 1) -ne 0)) {
+        Write-Host "[wt] repaired missing shared generated sources in $commitTag from primary"
+    }
+    elseif ($Force) {
+        Write-Host "[wt] -Force ignored: recreating a shared tree can break worktrees building against it. Missing files are synced additively; remove $storeGen manually while nothing is building if you need a full rebuild."
+    }
 }
 
 # Worktree: gen as a junction (skip only when the worktree already has its own
