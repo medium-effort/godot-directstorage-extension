@@ -1045,7 +1045,7 @@ if (-not $AuditOnly -and -not $SkipVerify) {
 if (-not $AuditOnly) {
     $DirectStorageLib = Join-Path $WorkspaceRoot "thirdparty\directstorage\lib\$DsSdkArch\dstorage.lib"
     if (-not (Test-Path -LiteralPath $DirectStorageLib -PathType Leaf)) {
-        $DirectStorageHint = "It is EULA-bound and is not committed to this repository. Fetch the pinned SDK first:`n  powershell -NoProfile -ExecutionPolicy Bypass -File tools\fetch_directstorage.ps1`n(or run the VS Code task 'Fetch DirectStorage Runtime'). This build script never downloads or accepts the license for you."
+        $DirectStorageHint = "It is EULA-bound and is not committed to this repository. Fetch the pinned SDK first:`n  python tools/fetch_directstorage.py`n(or run the VS Code task 'Fetch DirectStorage Runtime'). This build script never downloads or accepts the license for you."
         # A linked worktree's .git is a file ("gitdir: <primary>/.git/worktrees/<name>"), and the SDK is
         # gitignored, so the checkout can never inherit it from git: name the copy bootstrap instead.
         $GitEntry = Join-Path $WorkspaceRoot ".git"

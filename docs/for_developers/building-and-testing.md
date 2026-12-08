@@ -36,10 +36,10 @@ The extension is built with SCons against the vendored SDKs, so there is no pack
 Run the fetch before the first Windows build:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1
+python tools/fetch_directstorage.py
 ```
 
-It verifies Microsoft's published SHA-512, shows the exact package `LICENSE.txt` in a separate PowerShell window, and records accept/decline per version in `.cache/directstorage/licenses.json`. In VS Code, run the **Fetch DirectStorage Runtime** task and pick `1.3.0` (build baseline) or `1.4.0`. A declined license installs nothing; `-ResetLicense` asks again, and `-Decision Accept` is the explicit CI seam.
+It verifies Microsoft's published SHA-512, shows the exact package `LICENSE.txt` in a separate console window, and records accept/decline per version in `.cache/directstorage/licenses.json`. In VS Code, run the **Fetch DirectStorage Runtime** task and pick `1.3.0` (build baseline) or `1.4.0`. A declined license installs nothing; `--reset-license` asks again, and `--decision accept` is the explicit CI seam.
 
 `SCons` and `.vscode/build_remote.ps1` only check that the import library exists and fail closed with that fetch command. They never download the package or accept the license on your behalf. The runtime DLLs are optional for linking: without them the build succeeds and the DirectStorage test suites skip. A new worktree seeds `thirdparty/directstorage/{lib,bin}` from the primary through its pre-start hook, so it does not fetch again.
 
@@ -50,7 +50,7 @@ It verifies Microsoft's published SHA-512, shows the exact package `LICENSE.txt`
 ```powershell
 git submodule update --init --recursive
 python -m pip install --upgrade "scons>=4.11"
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1
+python tools/fetch_directstorage.py
 
 scons platform=windows target=template_debug
 scons platform=windows target=template_release

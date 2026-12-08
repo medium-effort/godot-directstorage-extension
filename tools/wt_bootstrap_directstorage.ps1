@@ -53,7 +53,7 @@ if (-not (Test-Path -LiteralPath $sourceLib -PathType Leaf)) {
     Write-Host "ERROR: The primary worktree has no DirectStorage import library:" -ForegroundColor Red
     Write-Host "  $sourceLib" -ForegroundColor Red
     Write-Host "Fetch it in the primary first, then create the worktree:" -ForegroundColor Yellow
-    Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1" -ForegroundColor Yellow
+    Write-Host "  python tools/fetch_directstorage.py" -ForegroundColor Yellow
     Write-Host "  (or run the VS Code task 'Fetch DirectStorage Runtime')" -ForegroundColor Yellow
     exit 1
 }

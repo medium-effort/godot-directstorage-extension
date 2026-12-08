@@ -383,14 +383,10 @@
         {
             "label": "Fetch DirectStorage Runtime",
             "type": "shell",
-            "command": "powershell",
+            "command": "python",
             "args": [
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "${workspaceFolder}/tools/fetch_directstorage.ps1",
-                "-Version",
+                "${workspaceFolder}/tools/fetch_directstorage.py",
+                "--version",
                 "${input:directstorageVersion}"
             ],
             "group": "build",

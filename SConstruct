@@ -547,7 +547,7 @@ if env["platform"] == "windows":
     # The DirectStorage import library is EULA-bound: the package's
     # distributable_files.txt lists only dstorage.dll and dstoragecore.dll, and
     # native/lib/ is not covered by the MIT header license. It is therefore
-    # fetched (tools/fetch_directstorage.ps1) and never committed. Check it before
+    # fetched (tools/fetch_directstorage.py) and never committed. Check it before
     # the library is registered so a clean checkout fails with the fetch command
     # instead of a later LNK1104. Introspection invocations (compiledb, -n,
     # --clean, --help, --question) never link and are exempt, which also keeps the
@@ -558,7 +558,7 @@ if env["platform"] == "windows":
         print("[SCons] ERROR: DirectStorage import library is missing:")
         print(f"[SCons]   {_directstorage_lib}")
         print("[SCons] It is EULA-bound and is not committed to the repository. Fetch the pinned SDK:")
-        print("[SCons]   powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1")
+        print("[SCons]   python tools/fetch_directstorage.py")
         print("[SCons] or run the VS Code task 'Fetch DirectStorage Runtime'.")
         Exit(1)
     env.Append(LIBPATH=[f"thirdparty/directstorage/lib/{_ds_arch}"])
@@ -989,7 +989,7 @@ if env["platform"] == "windows":
         targets.append(installed_dlls)
     else:
         print("[SCons] NOTE: DirectStorage runtime DLLs are not fetched; skipping the bin/ copy.")
-        print("[SCons]       Run tools/fetch_directstorage.ps1 (or the 'Fetch DirectStorage Runtime' task) to enable the DirectStorage suites.")
+        print("[SCons]       Run tools/fetch_directstorage.py (or the 'Fetch DirectStorage Runtime' task) to enable the DirectStorage suites.")
 
 # The addon folder is the distributable unit and must carry the project license
 # and the third-party notice. Keep both byte-identical to the repository-root

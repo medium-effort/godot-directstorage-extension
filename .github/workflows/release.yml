@@ -85,9 +85,9 @@ jobs:
 
       - name: Fetch DirectStorage SDK (Windows)
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: bash
         run: |
-          ./tools/fetch_directstorage.ps1 -Version 1.3.0 -Decision Accept
+          python tools/fetch_directstorage.py --version 1.3.0 --decision accept
 
       - name: Restore SCons cache
         uses: actions/cache/restore@v4

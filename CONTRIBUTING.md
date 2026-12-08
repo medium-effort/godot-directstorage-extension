@@ -57,7 +57,7 @@ Our [CLA](CLA.md) is a **license-grant CLA**:
 
 ## Important Rules for Contributors
 
-- **Never commit Microsoft DirectStorage binaries:** Do not commit `dstorage.dll`, `dstoragecore.dll`, `dstorage.lib`, or preview runtime DLLs. They are EULA-bound and fetched locally per checkout via `tools/fetch_directstorage.ps1` (see [README.md](README.md), Section 8.1).
+- **Never commit Microsoft DirectStorage binaries:** Do not commit `dstorage.dll`, `dstoragecore.dll`, `dstorage.lib`, or preview runtime DLLs. They are EULA-bound and fetched locally per checkout via `tools/fetch_directstorage.py` (see [README.md](README.md), Section 8.1).
 - **Commit & PR conventions:** Target `main` and use Conventional Commits prefixes for commit messages (e.g., `feat(...)`, `fix(...)`, `test(...)`, `docs(...)`).
 
 ## Verification Before Opening a PR

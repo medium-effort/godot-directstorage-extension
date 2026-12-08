@@ -87,7 +87,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 ```powershell
 git submodule update --init --recursive
 python -m pip install --upgrade "scons>=4.11"
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1
+python tools/fetch_directstorage.py
 
 scons platform=windows target=template_debug
 scons platform=windows target=template_release
