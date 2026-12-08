@@ -519,11 +519,11 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	bool gpu_pumped_this_tick = false;
 	if (pacing.background_pacing) {
 		const bool gpu_in_flight = cache->has_gpu_requests_in_flight(0);
-		// Low-VRAM guardrail: cap the background GPU window at 2 chunks on <= 4 GiB
+		// Low-VRAM guardrail: cap the background GPU window at 1 chunk on <= 4 GiB
 		// discrete GPUs without mutating the GDScript PROFILE_BALANCED preset.
 		const int64_t dedicated_vram_mb = ctx->get_dedicated_vram_mb();
 		const int effective_max_window = (dedicated_vram_mb > 0 && dedicated_vram_mb <= 4096)
-				? std::min(pacing.gpu_bg_max_window_chunks, 2)
+				? std::min(pacing.gpu_bg_max_window_chunks, 1)
 				: pacing.gpu_bg_max_window_chunks;
 		gpu_window_chunks = std::min(gpu_window_chunks, effective_max_window);
 		if (has_gpu_unbuilt) {
@@ -562,17 +562,19 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	} else {
 		// Loading-screen mode always attempted a pump; pump_gpu_prewarm() is a
 		// no-op when no chunk is queued, so do not gate it on the count snapshot.
-		// Ramp the burst over the first 2 frames (2 -> 4 -> max) and back off on
-		// heavy frames so uncapped 3D gameplay avoids a frame-0 8-chunk stall.
+		// Ramp the burst over the first 3 frames (1 -> 2 -> 4 -> max) and back off
+		// on heavy frames so uncapped 3D gameplay avoids a frame-0 8-chunk stall.
 		int chunk_cap = pacing.gpu_loading_max_chunks_per_frame;
 		if (has_gpu_unbuilt) {
 			if (frame_ms > gpu_heavy_budget) {
-				chunk_cap = std::min(chunk_cap, 2);
+				chunk_cap = std::min(chunk_cap, 1);
 				gpu_loading_burst_streak = 0;
 			} else {
-				const int ramp = (gpu_loading_burst_streak == 0) ? 2 : ((gpu_loading_burst_streak == 1) ? 4 : chunk_cap);
+				const int ramp = (gpu_loading_burst_streak == 0) ? 1
+						: ((gpu_loading_burst_streak == 1) ? 2
+						: ((gpu_loading_burst_streak == 2) ? 4 : chunk_cap));
 				chunk_cap = std::min(chunk_cap, ramp);
-				gpu_loading_burst_streak = std::min(gpu_loading_burst_streak + 1, 2);
+				gpu_loading_burst_streak = std::min(gpu_loading_burst_streak + 1, 3);
 			}
 		} else if (!cache->has_gpu_requests_in_flight(0)) {
 			gpu_loading_burst_streak = 0;
