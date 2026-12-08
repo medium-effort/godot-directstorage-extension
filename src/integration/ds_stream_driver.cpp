@@ -125,6 +125,39 @@ void DSStreamDriver::step_cpu_aimd(const String &p_label, double p_frame_ms, dou
 	}
 }
 
+void DSStreamDriver::step_cpu_loading_burst(int p_queued_cpu, int p_in_flight_items,
+		double p_frame_ms, double p_heavy_budget_ms, int &r_item_cap, int64_t &r_byte_cap) {
+	if (p_queued_cpu <= 0) {
+		if (p_in_flight_items <= 0) {
+			cpu_loading_burst_streak = 0;
+		}
+		r_item_cap = 0;
+		r_byte_cap = 0;
+		return;
+	}
+	if (p_frame_ms > p_heavy_budget_ms) {
+		cpu_loading_burst_streak = 0;
+		r_item_cap = std::min(p_queued_cpu, 16);
+		r_byte_cap = 16LL * 1024 * 1024;
+		return;
+	}
+	int ramp_items = p_queued_cpu;
+	int64_t ramp_bytes = 0;
+	if (cpu_loading_burst_streak == 0) {
+		ramp_items = 16;
+		ramp_bytes = 16LL * 1024 * 1024;
+	} else if (cpu_loading_burst_streak == 1) {
+		ramp_items = 32;
+		ramp_bytes = 32LL * 1024 * 1024;
+	} else if (cpu_loading_burst_streak == 2) {
+		ramp_items = 64;
+		ramp_bytes = 64LL * 1024 * 1024;
+	}
+	r_item_cap = std::min(p_queued_cpu, ramp_items);
+	r_byte_cap = ramp_bytes;
+	cpu_loading_burst_streak = std::min(cpu_loading_burst_streak + 1, 3);
+}
+
 void DSStreamDriver::record_slice_stat(const String &p_label) {
 	if (p_label == "heavy") {
 		heavy_slices++;
@@ -224,6 +257,7 @@ void DSStreamDriver::reset_stats() {
 	cpu_window_init = false;
 	cpu_pump_cooldown_frames = 0;
 	cpu_poll_cooldown_frames = 0;
+	cpu_loading_burst_streak = 0;
 	gpu_loading_burst_streak = 0;
 	pressure_label_changed = false;
 	// EMA and baseline deliberately survive, matching DSRuntime.reset_slice_stats().
@@ -238,6 +272,7 @@ void DSStreamDriver::set_background_pacing(bool p_enabled) {
 	gpu_loading_burst_streak = 0;
 	cpu_poll_cooldown_frames = 0;
 	cpu_pump_cooldown_frames = 0;
+	cpu_loading_burst_streak = 0;
 	gpu_window_chunks = 1;
 	cpu_window_init = false;
 }
@@ -614,8 +649,16 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 				}
 			}
 		} else if (cpu_pump_task == nullptr) {
-			dispatch(cpu_pump_task, TaskKind::CPU_PUMP, queued_cpu, 0, 0);
+			int item_cap = 0;
+			int64_t byte_cap = 0;
+			step_cpu_loading_burst(queued_cpu, cache->get_in_flight_cpu_prewarm_count(0),
+					frame_ms, gpu_heavy_budget, item_cap, byte_cap);
+			if (item_cap > 0) {
+				dispatch(cpu_pump_task, TaskKind::CPU_PUMP, item_cap, byte_cap, 0);
+			}
 		}
+	} else if (!pacing.background_pacing && cache->get_in_flight_cpu_prewarm_count(0) == 0) {
+		cpu_loading_burst_streak = 0;
 	}
 
 	// 6. Completion polling: GPU wrappers inline, CPU builds in a bounded slice.

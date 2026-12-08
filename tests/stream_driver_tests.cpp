@@ -153,3 +153,62 @@ GDEX_TEST_T(stream_driver, set_stream_background_pacing_updates_live_driver, TAG
 
 	ds->set_stream_background_pacing(prev_bg);
 }
+
+GDEX_TEST_T(stream_driver, cpu_loading_burst_ramps_backs_off_and_resets, TAG_UNIT) {
+	(void)ctx;
+	godot::DSStreamDriver driver;
+	int item_cap = 0;
+	int64_t byte_cap = 0;
+
+	// Warm frames ramp 16 -> 32 -> 64 -> queued_cpu (unthrottled).
+	driver.step_cpu_loading_burst(200, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 16);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(16LL * 1024 * 1024));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
+
+	driver.step_cpu_loading_burst(200, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 32);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(32LL * 1024 * 1024));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 2);
+
+	driver.step_cpu_loading_burst(200, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 64);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(64LL * 1024 * 1024));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 3);
+
+	driver.step_cpu_loading_burst(200, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 200);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 3);
+
+	// Heavy frame resets streak and clamps back to 16 items / 16 MiB.
+	driver.step_cpu_loading_burst(200, 0, 40.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 16);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(16LL * 1024 * 1024));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 0);
+
+	// Advance streak, then verify queue drain with in-flight work preserves streak,
+	// and full drain resets it.
+	driver.step_cpu_loading_burst(10, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 10);
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
+
+	driver.step_cpu_loading_burst(0, 4, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(item_cap, 0);
+	GDEX_EXPECT_EQ(byte_cap, static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
+
+	driver.step_cpu_loading_burst(0, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 0);
+
+	// reset_stats() and set_background_pacing() clear the streak as well.
+	driver.step_cpu_loading_burst(50, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
+	driver.reset_stats();
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 0);
+
+	driver.step_cpu_loading_burst(50, 0, 8.0, 33.3, item_cap, byte_cap);
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
+	driver.set_background_pacing(true);
+	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 0);
+}

@@ -67,6 +67,9 @@ public:
 	bool should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms);
 	void step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
 			double p_heavy_at, int p_cores, bool p_did_pump);
+	/// Ramp CPU loading-mode bursts across the first 3 warm frames and back off on heavy frames.
+	void step_cpu_loading_burst(int p_queued_cpu, int p_in_flight_items,
+			double p_frame_ms, double p_heavy_budget_ms, int &r_item_cap, int64_t &r_byte_cap);
 
 	Dictionary get_slice_stats() const;
 	int get_warm_slices() const { return warm_slices; }
@@ -79,6 +82,7 @@ public:
 	double get_baseline_ema_ms() const { return baseline_ema_ms; }
 	int get_cpu_window_items() const { return cpu_window_items; }
 	int64_t get_cpu_window_bytes() const { return cpu_window_bytes; }
+	int get_cpu_loading_burst_streak() const { return cpu_loading_burst_streak; }
 	int get_gpu_window_chunks() const { return gpu_window_chunks; }
 	int get_active_task_count() const;
 
@@ -154,6 +158,7 @@ private:
 	int64_t cpu_window_bytes = 4 * 1024 * 1024;
 	int cpu_pump_cooldown_frames = 0;
 	int cpu_poll_cooldown_frames = 0;
+	int cpu_loading_burst_streak = 0;
 
 	TaskPayload *stream_flush_task = nullptr;
 	TaskPayload *cpu_pump_task = nullptr;
