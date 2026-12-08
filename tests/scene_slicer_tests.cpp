@@ -4,6 +4,7 @@
 #include "gdextest/registry.h"
 #include "integration/ds_scene_slicer.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/box_mesh.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
@@ -838,6 +839,80 @@ GDEX_TEST_T(scene_slicer, multi_level_editable_children_overrides, gdextest::TAG
 	GDEX_EXPECT_TRUE(sliced_leaf_child->is_visible());
 	sliced_mid_inst->emit_signal("renamed");
 	GDEX_EXPECT_FALSE(sliced_leaf_child->is_visible());
+}
+
+GDEX_TEST_T(scene_slicer, remaps_array_mesh_surface_local_to_scene_material, gdextest::TAG_UNIT) {
+	Ref<StandardMaterial3D> local_mat;
+	local_mat.instantiate();
+	local_mat->set_local_to_scene(true);
+	local_mat->set_albedo(Color(0.3f, 0.6f, 0.9f, 1.0f));
+
+	Ref<BoxMesh> box;
+	box.instantiate();
+	Ref<ArrayMesh> am;
+	am.instantiate();
+	am->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, box->get_mesh_arrays());
+	am->surface_set_material(0, local_mat);
+
+	Node3D *src = memnew(Node3D);
+	src->set_name("ArrayMeshLocalRoot");
+	MeshInstance3D *mi = memnew(MeshInstance3D);
+	mi->set_name("Mesh");
+	mi->set_mesh(am);
+	src->add_child(mi);
+	mi->set_owner(src);
+
+	Ref<PackedScene> packed;
+	packed.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(packed->pack(src)), static_cast<int64_t>(OK));
+	memdelete(src);
+
+	auto instantiate_sliced = [&ctx, &packed]() -> Node * {
+		Ref<DSSceneSlicer> slicer;
+		slicer.instantiate();
+		if (!slicer->start_instantiate_only(packed)) {
+			return nullptr;
+		}
+		int ticks = 0;
+		while (!slicer->tick(1) && ticks < 100) {
+			ticks++;
+		}
+		if (!slicer->is_done()) {
+			return nullptr;
+		}
+		Node *root = slicer->take_root();
+		if (root != nullptr) {
+			uint64_t root_id = root->get_instance_id();
+			ctx.add_teardown([root_id]() {
+				Node *n = Object::cast_to<Node>(ObjectDB::get_instance(root_id));
+				if (n != nullptr) {
+					memdelete(n);
+				}
+			});
+		}
+		return root;
+	};
+
+	Node *inst1 = instantiate_sliced();
+	Node *inst2 = instantiate_sliced();
+	GDEX_ASSERT_TRUE(inst1 != nullptr);
+	GDEX_ASSERT_TRUE(inst2 != nullptr);
+
+	MeshInstance3D *m1 = Object::cast_to<MeshInstance3D>(inst1->get_node_or_null(NodePath("Mesh")));
+	MeshInstance3D *m2 = Object::cast_to<MeshInstance3D>(inst2->get_node_or_null(NodePath("Mesh")));
+	GDEX_ASSERT_TRUE(m1 != nullptr);
+	GDEX_ASSERT_TRUE(m2 != nullptr);
+	Ref<ArrayMesh> am1 = m1->get_mesh();
+	Ref<ArrayMesh> am2 = m2->get_mesh();
+	GDEX_ASSERT_TRUE(am1.is_valid());
+	GDEX_ASSERT_TRUE(am2.is_valid());
+	GDEX_EXPECT_TRUE(am1.ptr() != am2.ptr());
+	Ref<Material> mat1 = am1->surface_get_material(0);
+	Ref<Material> mat2 = am2->surface_get_material(0);
+	GDEX_ASSERT_TRUE(mat1.is_valid());
+	GDEX_ASSERT_TRUE(mat2.is_valid());
+	GDEX_EXPECT_TRUE(mat1.ptr() != mat2.ptr());
+	GDEX_EXPECT_TRUE(mat1.ptr() != local_mat.ptr());
 }
 
 } // namespace

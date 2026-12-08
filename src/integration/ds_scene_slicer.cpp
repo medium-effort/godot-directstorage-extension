@@ -7,8 +7,10 @@
 
 #include "ds_scene_slicer.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/canvas_item.hpp>
 #include <godot_cpp/classes/instance_placeholder.hpp>
+#include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/classes/thread.hpp>
@@ -242,6 +244,22 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			p_frame.non_local_resources.insert(id);
 			return p_value;
 		}
+		if (!res->is_local_to_scene()) {
+			const String res_path = res->get_path();
+			// External standalone resources (without "::" sub-resource marker) and leaf
+			// GPU/media resources cannot carry scene-local sub-resources; skipping them
+			// avoids expensive property inspection and RenderingServer buffer readbacks.
+			if ((!res_path.is_empty() && !res_path.contains("::")) ||
+					res->is_class("Texture") ||
+					res->is_class("Shader") ||
+					res->is_class("Shape3D") ||
+					res->is_class("Shape2D") ||
+					res->is_class("AudioStream") ||
+					res->is_class("Font")) {
+				p_frame.non_local_resources.insert(id);
+				return p_value;
+			}
+		}
 
 		struct VisitingGuard {
 			std::unordered_set<uint64_t> &set;
@@ -263,7 +281,8 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			if (r_name == StringName("script") ||
 					r_name == StringName("resource_local_to_scene") ||
 					r_name == StringName("resource_path") ||
-					r_name == StringName("resource_name")) {
+					r_name == StringName("resource_name") ||
+					r_name == StringName("_surfaces")) {
 				return false;
 			}
 			const int prop_type = p_prop.get("type", Variant::NIL);
@@ -280,6 +299,20 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			}
 			p_frame.local_resources.emplace(id, dup);
 			p_frame.pending_local_setup.push_back(dup);
+
+			if (ArrayMesh *dup_am = Object::cast_to<ArrayMesh>(dup.ptr())) {
+				const int32_t sc = dup_am->get_surface_count();
+				for (int32_t s = 0; s < sc; ++s) {
+					Ref<Material> mat = dup_am->surface_get_material(s);
+					if (mat.is_valid()) {
+						bool mat_changed = false;
+						Variant remapped = _remap_local_resource_impl(mat, p_frame, p_depth + 1, mat_changed);
+						if (mat_changed) {
+							dup_am->surface_set_material(s, remapped);
+						}
+					}
+				}
+			}
 
 			TypedArray<Dictionary> props = dup->get_property_list();
 			for (int64_t i = 0; i < props.size(); ++i) {
@@ -303,6 +336,21 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			return dup;
 		}
 
+		std::vector<std::pair<int32_t, Ref<Material>>> changed_surfaces;
+		if (ArrayMesh *am = Object::cast_to<ArrayMesh>(res.ptr())) {
+			const int32_t sc = am->get_surface_count();
+			for (int32_t s = 0; s < sc; ++s) {
+				Ref<Material> mat = am->surface_get_material(s);
+				if (mat.is_valid()) {
+					bool mat_changed = false;
+					Variant remapped = _remap_local_resource_impl(mat, p_frame, p_depth + 1, mat_changed);
+					if (mat_changed) {
+						changed_surfaces.emplace_back(s, Ref<Material>(remapped));
+					}
+				}
+			}
+		}
+
 		std::vector<std::pair<StringName, Variant>> changed_props;
 		TypedArray<Dictionary> props = res->get_property_list();
 		for (int64_t i = 0; i < props.size(); ++i) {
@@ -322,7 +370,7 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			}
 		}
 
-		if (changed_props.empty()) {
+		if (changed_props.empty() && changed_surfaces.empty()) {
 			p_frame.non_local_resources.insert(id);
 			return p_value;
 		}
@@ -330,6 +378,11 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 		Ref<Resource> dup = res->duplicate();
 		if (dup.is_null()) {
 			return p_value;
+		}
+		if (ArrayMesh *dup_am = Object::cast_to<ArrayMesh>(dup.ptr())) {
+			for (const auto &kv : changed_surfaces) {
+				dup_am->surface_set_material(kv.first, kv.second);
+			}
 		}
 		for (const auto &kv : changed_props) {
 			dup->set(kv.first, kv.second);
