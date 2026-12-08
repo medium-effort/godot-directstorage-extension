@@ -2387,6 +2387,35 @@ if (-not $SkipVerify) {
     }
 }
 
+# CET compatibility gate. The x64 linker flag must reach the PE header of every
+# DLL this build produces. This runs after the build even under -SkipVerify;
+# arm64 is exempt because CET shadow stacks are an x64-only linker feature.
+if ($Arch -eq 'x86_64') {
+    $CetGate = Join-Path $PSScriptRoot "check_build_flags.ps1"
+    $CetTargets = @()
+    if ($Target -in @("template_debug", "editor", "template_debug_and_release", "all")) {
+        $CetTargets += "dsgd_64.debug.dll"
+    }
+    if ($Target -in @("template_release", "template_debug_and_release", "all")) {
+        $CetTargets += "dsgd_64.dll"
+    }
+    foreach ($cetDllName in $CetTargets) {
+        $cetDllPath = Join-Path $WorkspaceRoot ("project\addons\directstorage_accelerator\bin\" + $cetDllName)
+        if (-not (Test-Path -LiteralPath $cetDllPath -PathType Leaf)) {
+            Show-BuildFailure -Step "CET Compat" -Message ("Expected built DLL is missing: " + $cetDllName) -Code 1
+        }
+        $cetOutput = @(& $CetGate -Root $WorkspaceRoot -DllPath $cetDllPath 2>&1)
+        $cetExit = $LASTEXITCODE
+        foreach ($cetLine in $cetOutput) {
+            $cetText = [string]$cetLine
+            if ($cetText.Trim()) { Write-Status ("  " + $cetText) }
+        }
+        if ($cetExit -ne 0) {
+            Show-BuildFailure -Step "CET Compat" -Message ("CET compatible bit check failed for " + $cetDllName + " (exit " + $cetExit + ").") -Code 1
+        }
+    }
+}
+
 # 6. Post-build synchronization (deployment stage).
 # The mechanism lives once in tools/sync_artifacts.py: SCons only produces
 # artifacts and records build provenance, while this pipeline decides where

@@ -40,6 +40,10 @@
 .PARAMETER KeepDb
     Leave compile_commands.json in place instead of deleting it afterwards.
 
+.PARAMETER DllPath
+    When set, verify the CET compatible bit in this built PE file instead of
+    running the compilation-database check. Needs no compiler and no database.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .vscode/check_build_flags.ps1
 #>
@@ -56,6 +60,9 @@ param(
 
     [Parameter(Mandatory = $false)]
     [string]$SconsExe = "scons",
+
+    [Parameter(Mandatory = $false)]
+    [string]$DllPath = "",
 
     [Parameter(Mandatory = $false)]
     [switch]$KeepDb
@@ -83,6 +90,86 @@ function Get-FlagCount {
         [System.Text.RegularExpressions.Regex]::Escape($Flag),
         [System.Text.RegularExpressions.RegexOptions]::IgnoreCase
     ).Count
+}
+
+function Get-PeHardeningInfo {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -lt 0x40) { throw "file is too small to contain a PE header" }
+    $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+    if ($peOffset -lt 0 -or $peOffset -ge ($bytes.Length - 24)) { throw "invalid e_lfanew" }
+    if ([BitConverter]::ToUInt32($bytes, $peOffset) -ne 0x00004550) { throw "missing PE signature" }
+    $opt = $peOffset + 24
+    if ([BitConverter]::ToUInt16($bytes, $opt) -ne 0x20b) { throw "image is not x64 PE32+" }
+    $optSize = [BitConverter]::ToUInt16($bytes, $peOffset + 20)
+    $dllChars = [BitConverter]::ToUInt16($bytes, $opt + 70)
+    $numSections = [BitConverter]::ToUInt16($bytes, $peOffset + 6)
+    $sectionTable = $opt + $optSize
+    $debugDir = $opt + 112 + 6 * 8
+    if ($optSize -lt (($debugDir - $opt) + 8)) { throw "optional header has no debug directory entry" }
+    $debugRva = [BitConverter]::ToInt32($bytes, $debugDir)
+    $debugSize = [BitConverter]::ToInt32($bytes, $debugDir + 4)
+    $debugOffset = -1
+    if ($debugRva -gt 0 -and $debugSize -ge 28) {
+        for ($i = 0; $i -lt $numSections; $i++) {
+            $section = $sectionTable + $i * 40
+            $va = [BitConverter]::ToInt32($bytes, $section + 12)
+            $virtualSize = [BitConverter]::ToInt32($bytes, $section + 8)
+            $rawSize = [BitConverter]::ToInt32($bytes, $section + 16)
+            $rawPtr = [BitConverter]::ToInt32($bytes, $section + 20)
+            if ($debugRva -ge $va -and $debugRva -lt ($va + [Math]::Max($virtualSize, $rawSize))) {
+                $debugOffset = $rawPtr + ($debugRva - $va)
+                break
+            }
+        }
+    }
+    $extEntries = 0
+    $cetCompat = $false
+    if ($debugOffset -ge 0 -and ($debugOffset + $debugSize) -le $bytes.Length) {
+        for ($i = 0; $i -lt [Math]::Floor($debugSize / 28); $i++) {
+            $entry = $debugOffset + $i * 28
+            if ([BitConverter]::ToInt32($bytes, $entry + 12) -ne 20) { continue }
+            $extEntries++
+            $raw = [BitConverter]::ToInt32($bytes, $entry + 24)
+            if ($raw -lt 0 -or ($raw + 2) -gt $bytes.Length) { continue }
+            $extBits = [BitConverter]::ToUInt16($bytes, $raw)
+            if (($extBits -band 0x0001) -ne 0) { $cetCompat = $true }
+        }
+    }
+    return [pscustomobject]@{
+        GuardCf = (($dllChars -band 0x4000) -ne 0)
+        ExtendedEntries = $extEntries
+        CetCompat = $cetCompat
+        DllCharacteristics = $dllChars
+    }
+}
+
+# A -DllPath invocation verifies the built artifact itself. It needs no compiler
+# database and runs on a fresh DLL, so a stale or flag-less binary cannot pass.
+if (-not [string]::IsNullOrWhiteSpace($DllPath)) {
+    $dllFullPath = (Resolve-Path -LiteralPath $DllPath -ErrorAction SilentlyContinue).Path
+    if ([string]::IsNullOrWhiteSpace($dllFullPath) -or -not (Test-Path -LiteralPath $dllFullPath -PathType Leaf)) {
+        Write-HardeningError ("DLL not found: " + $DllPath)
+        exit 2
+    }
+    $peName = Split-Path -Leaf $dllFullPath
+    try {
+        $pe = Get-PeHardeningInfo -Path $dllFullPath
+    }
+    catch {
+        Write-HardeningError ("cannot read PE headers of " + $peName + ": " + $_.Exception.Message)
+        exit 2
+    }
+    if (-not $pe.GuardCf) {
+        Write-HardeningError ("GUARD_CF control bit missing in " + $peName + "; PE parser or build is wrong")
+        exit 1
+    }
+    if (-not $pe.CetCompat) {
+        Write-HardeningError ("CET compatible bit not set in " + $peName + " (extended characteristic entries: " + $pe.ExtendedEntries + ")")
+        exit 1
+    }
+    Write-Output ("[hardening] CET compatible bit set in " + $peName)
+    exit 0
 }
 
 if ([string]::IsNullOrWhiteSpace($Root)) {

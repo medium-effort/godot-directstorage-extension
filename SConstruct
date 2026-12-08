@@ -565,6 +565,11 @@ if env["platform"] == "windows":
     env.Append(LIBS=["dstorage.lib", "d3d12.lib", "dxgi.lib", "version.lib", "bcrypt.lib"])
     if "msvc" in env["TOOLS"]:
         env.Append(LINKFLAGS=["/DELAYLOAD:dstorage.dll", "delayimp.lib", "/ignore:4099"])
+        # CET shadow stacks are an x64-only linker feature. Mark x64 DLLs so a host
+        # enforcing hardware stack protection can include this module; arm64 is
+        # left at the default because the option does not apply to that target.
+        if env["arch"] == "x86_64":
+            env.Append(LINKFLAGS=["/CETCOMPAT"])
         # Replace /std:c++17 with /std:c++20 to eliminate MSVC warning D9025
         env["CXXFLAGS"] = [flag if flag != "/std:c++17" else "/std:c++20" for flag in env.get("CXXFLAGS", [])]
         if "/std:c++20" not in env["CXXFLAGS"]:
