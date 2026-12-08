@@ -165,6 +165,39 @@ func test_archive_discovery_uses_toc_as_image_texture_flag() -> void:
 	assert_false(compat_png in collected)
 
 
+func test_scene_index_keeps_extra_scan_dirs_coverage() -> void:
+	var payload := PackedByteArray()
+	payload.resize(TEX_W * TEX_H * 4)
+	payload.fill(180)
+	var indexed_png := PROBE_DIR + "indexed.png"
+	var extra_png := PROBE_DIR + "extra_dir.png"
+	var indexed_dstex := PROBE_DIR + "indexed.dstex"
+	var extra_dstex := PROBE_DIR + "extra_dir.dstex"
+	_write_dstex(indexed_dstex, payload, false)
+	_write_dstex(extra_dstex, payload, false)
+
+	var scene_path := PROBE_DIR + "indexed_scene.tscn"
+	var pkg := DSPkg.new()
+	assert_eq(pkg.create(ProjectSettings.globalize_path(DSPKG_PATH)), OK)
+	assert_eq(pkg.add_texture(indexed_png, indexed_dstex), OK)
+	assert_eq(pkg.add_texture(extra_png, extra_dstex), OK)
+	assert_eq(pkg.set_scene_dependencies(scene_path, PackedStringArray([indexed_png])), OK)
+	assert_eq(pkg.finalize(), OK)
+
+	# The index hit alone must still return only its own dependency.
+	var indexed_only: PackedStringArray = PreloaderScript.collect_scene_textures(scene_path)
+	assert_eq(indexed_only, PackedStringArray([indexed_png]))
+
+	# With a caller directory requested, the indexed dependency and the
+	# directory scan must both be present, sorted and de-duplicated.
+	var merged: PackedStringArray = PreloaderScript.collect_scene_textures(scene_path, PackedStringArray([PROBE_DIR]))
+	assert_true(extra_png in merged)
+	assert_eq(merged, PackedStringArray([extra_png, indexed_png]))
+
+	var control: PackedStringArray = PreloaderScript.collect_scene_textures("", PackedStringArray([PROBE_DIR]))
+	assert_true(extra_png in control)
+
+
 func test_prewarm_scene_async_and_stage_cancels() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame

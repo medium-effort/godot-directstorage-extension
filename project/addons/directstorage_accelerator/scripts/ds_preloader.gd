@@ -210,8 +210,9 @@ static func _resolve_dspkg_path() -> String:
 
 ## Collects sorted, deduplicated prewarmable texture paths referenced by
 ## [param scene_path] and any directories in [param extra_scan_dirs].
-## Uses the open [code]textures.dspkg[/code] fast path when available and
-## [param extra_scan_dirs] is non-empty; otherwise walks
+## When a scene-dependency index is available, its results are merged with the
+## [code]extra_scan_dirs[/code] prefix scan; the O(1) early return applies only
+## when [param extra_scan_dirs] is empty. Otherwise walks
 ## [code]ResourceLoader.get_dependencies()[/code], packaged archive entries, and
 ## directory sweeps.
 static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedStringArray = PackedStringArray()) -> PackedStringArray:
@@ -243,7 +244,7 @@ static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedSt
 							continue
 						if not _is_archive_entry_excluded(dspkg, dep_str, skip_import_check):
 							found[dep_str] = true
-					if not found.is_empty():
+					if not found.is_empty() and extra_scan_dirs.is_empty():
 						var indexed_out := PackedStringArray(found.keys())
 						indexed_out.sort()
 						return indexed_out
