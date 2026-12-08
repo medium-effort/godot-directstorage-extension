@@ -230,6 +230,35 @@ func test_prewarm_scene_async_and_stage_cancels() -> void:
 	assert_true(bool(runtime.is_scene_prewarm_complete(tag_c)))
 
 
+func test_start_scene_prewarm_with_deps_completes_when_context_uninitialized() -> void:
+	var runtime := get_tree().root.get_node_or_null("DSRuntime")
+	assert_not_null(runtime)
+	var ctx := Engine.get_singleton("DSContext")
+	assert_not_null(ctx)
+	if ctx.is_initialized():
+		ctx.shutdown_ds()
+	assert_false(bool(ctx.is_initialized()))
+
+	var scene_d := PROBE_DIR + "scene_d_uninit.tscn"
+	_write_scene(scene_d, "")
+	var tag_d := int(runtime.start_scene_prewarm(scene_d, PackedStringArray(["res://nonexistent_probe.png"])))
+	assert_gt(tag_d, 0)
+	var fin_d := {"done": false, "packed": null}
+	var cb_d := func(t: int, _p: String, packed: PackedScene) -> void:
+		if t == tag_d:
+			fin_d["done"] = true
+			fin_d["packed"] = packed
+	runtime.scene_prewarm_finished.connect(cb_d)
+	var guard := 0
+	while not bool(fin_d["done"]) and guard < 240:
+		await get_tree().process_frame
+		guard += 1
+	if runtime.scene_prewarm_finished.is_connected(cb_d):
+		runtime.scene_prewarm_finished.disconnect(cb_d)
+	assert_true(bool(fin_d["done"]), "scene prewarm must not hang when DSContext is uninitialized")
+	assert_not_null(fin_d["packed"])
+
+
 func _pump_until(ctx: Object, cache: Object, tag: int) -> bool:
 	var frames := 0
 	while not PreloaderScript.is_prewarm_complete(tag):

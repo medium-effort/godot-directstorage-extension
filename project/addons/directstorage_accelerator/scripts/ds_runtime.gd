@@ -283,7 +283,7 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 	var prep_task_id: int = -1
 	if not deps.is_empty() and PRELOADER_SCRIPT.is_stream_prewarm_available():
 		var ctx: Object = _native_context_for_frame()
-		if ctx != null and _has_native_driver:
+		if ctx != null and ctx.is_initialized() and _has_native_driver:
 			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
 			var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 			var resolved_chunk_bytes: int = max_chunk_bytes

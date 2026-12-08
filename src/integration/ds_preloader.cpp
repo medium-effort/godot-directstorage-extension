@@ -1431,6 +1431,9 @@ void DSPreloader::reap_scene_prep_tasks() {
 }
 
 Array DSPreloader::take_completed_scene_preps() {
+	// Reap finished prep jobs here as well as in DSStreamDriver::tick() so
+	// callers still drain if DSContext is shut down mid-prep.
+	reap_scene_prep_tasks();
 	Array out;
 	std::lock_guard<std::mutex> lock(scene_prep_mutex);
 	for (size_t i = 0; i < completed_scene_preps.size(); i++) {
