@@ -59,7 +59,19 @@ std::vector<DSPreloader::CompletedScenePrep> DSPreloader::completed_scene_preps;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
 static std::atomic<int> s_last_poll_offloads{ 0 };
+static std::mutex s_reaped_build_task_ids_mutex;
+static std::vector<int64_t> s_reaped_build_task_ids;
 #endif
+
+// Every offloaded build id must reach wait_for_task_completion exactly once.
+// Call this outside State::mutex: the task may still be running at shutdown,
+// and the id is retired afterwards (never call is_task_completed() on it).
+static void ds_wait_offloaded_build_task(int64_t p_task_id) {
+	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
+	if (pool != nullptr) {
+		pool->wait_for_task_completion(p_task_id);
+	}
+}
 
 // Unauthorized-archive log dedup state. Native, trivially destructible types only:
 // a godot::String here would destruct at DLL unload, after Godot's allocator is
@@ -2979,6 +2991,27 @@ int DSPreloader::_get_last_poll_inline_builds_for_testing() {
 int DSPreloader::_get_last_poll_offloads_for_testing() {
 	return s_last_poll_offloads.load();
 }
+
+PackedInt64Array DSPreloader::_debug_take_reaped_build_task_ids_for_testing() {
+	std::lock_guard<std::mutex> lock(s_reaped_build_task_ids_mutex);
+	PackedInt64Array out;
+	out.resize(static_cast<int64_t>(s_reaped_build_task_ids.size()));
+	for (size_t i = 0; i < s_reaped_build_task_ids.size(); ++i) {
+		out[i] = s_reaped_build_task_ids[i];
+	}
+	s_reaped_build_task_ids.clear();
+	return out;
+}
+
+void DSPreloader::_debug_clear_reaped_build_task_ids_for_testing() {
+	std::lock_guard<std::mutex> lock(s_reaped_build_task_ids_mutex);
+	s_reaped_build_task_ids.clear();
+}
+
+void DSPreloader::_debug_record_reaped_build_task_for_testing(int64_t p_task_id) {
+	std::lock_guard<std::mutex> lock(s_reaped_build_task_ids_mutex);
+	s_reaped_build_task_ids.push_back(p_task_id);
+}
 #endif
 
 int DSPreloader::poll_completed(uint64_t p_tag, int p_max_items, uint32_t p_max_usec, const String &p_essential_path, bool p_gpu_only) {
@@ -2993,17 +3026,24 @@ int DSPreloader::poll_completed(uint64_t p_tag, int p_max_items, uint32_t p_max_
 	}
 
 	// Reap offloaded builds that finished since the last poll. Their store
-	// already happened on the worker; this only frees the job so build_jobs
-	// stays bounded. Deleting outside the lock keeps the job's Tracked
-	// destructor (request Refs) off the pending lock.
+	// already happened on the worker; this waits each retired engine task once
+	// and frees the job so build_jobs stays bounded. Both the wait and the
+	// delete run outside the lock: the wait keeps the engine call off the
+	// pending lock, and the delete keeps the job's Tracked destructor (request
+	// Refs) off it too.
 	{
-		std::vector<BuildJob *> finished;
+		std::vector<std::pair<int64_t, BuildJob *>> finished;
 		{
 			std::lock_guard<std::mutex> lock(state().mutex);
 			State &s = state();
 			for (std::unordered_map<int64_t, BuildJob *>::iterator it = s.build_jobs.begin(); it != s.build_jobs.end();) {
 				if (it->second->done.load()) {
-					finished.push_back(it->second);
+					// Claim the wait under the lock so shutdown cannot take it.
+					it->second->task_waited = true;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+					_debug_record_reaped_build_task_for_testing(it->first);
+#endif
+					finished.push_back({ it->first, it->second });
 					it = s.build_jobs.erase(it);
 				} else {
 					++it;
@@ -3011,7 +3051,10 @@ int DSPreloader::poll_completed(uint64_t p_tag, int p_max_items, uint32_t p_max_
 			}
 		}
 		for (size_t i = 0; i < finished.size(); ++i) {
-			delete finished[i];
+			// Already complete, so this does not block. The id is retired
+			// afterwards; is_task_completed() on it would error.
+			ds_wait_offloaded_build_task(finished[i].first);
+			delete finished[i].second;
 		}
 	}
 
@@ -3434,9 +3477,24 @@ void DSPreloader::shutdown() {
 				break;
 			}
 			for (size_t i = 0; i < ids.size(); ++i) {
+				bool claimed = false;
+				{
+					std::lock_guard<std::mutex> lock(state().mutex);
+					std::unordered_map<int64_t, BuildJob *>::iterator job = state().build_jobs.find(ids[i]);
+					if (job != state().build_jobs.end() && !job->second->task_waited) {
+						job->second->task_waited = true;
+						claimed = true;
+					}
+				}
+				if (!claimed) {
+					continue; // already claimed by a reaper, or reaped concurrently
+				}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+				_debug_record_reaped_build_task_for_testing(ids[i]);
+#endif
 				// Never is_task_completed() after this: the id is retired and the
 				// call errors with "Invalid Task ID" (measured at 368f5cb).
-				pool->wait_for_task_completion(ids[i]);
+				ds_wait_offloaded_build_task(ids[i]);
 			}
 			if (deadline != 0 && Time::get_singleton() && Time::get_singleton()->get_ticks_usec() >= deadline) {
 				UtilityFunctions::push_warning("DSPreloader: shutdown timed out waiting for offloaded CPU builds; leaking the remaining job(s).");
@@ -3445,15 +3503,29 @@ void DSPreloader::shutdown() {
 		}
 	}
 	{
-		std::lock_guard<std::mutex> lock(state().mutex);
-		State &s = state();
-		for (std::unordered_map<int64_t, BuildJob *>::iterator it = s.build_jobs.begin(); it != s.build_jobs.end(); ++it) {
-			if (it->second->done.load()) {
-				delete it->second;
+		std::vector<std::pair<int64_t, BuildJob *>> to_wait;
+		{
+			std::lock_guard<std::mutex> lock(state().mutex);
+			State &s = state();
+			for (std::unordered_map<int64_t, BuildJob *>::iterator it = s.build_jobs.begin(); it != s.build_jobs.end(); ++it) {
+				BuildJob *job = it->second;
+				if (job->done.load()) {
+					if (!job->task_waited) {
+						job->task_waited = true;
+						to_wait.push_back({ it->first, job });
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+						_debug_record_reaped_build_task_for_testing(it->first);
+#endif
+					}
+					delete job;
+				}
+				// else: deliberately leaked (the task may still be inside store()).
 			}
-			// else: deliberately leaked (the task may still be inside store()).
+			s.build_jobs.clear();
 		}
-		s.build_jobs.clear();
+		for (size_t i = 0; i < to_wait.size(); ++i) {
+			ds_wait_offloaded_build_task(to_wait[i].first);
+		}
 	}
 
 	// Destination RIDs this preloader still owns must leave through

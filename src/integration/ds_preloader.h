@@ -315,10 +315,16 @@ public:
 	static void _reset_poll_dispatch_counters_for_testing();
 	static int _get_last_poll_inline_builds_for_testing();
 	static int _get_last_poll_offloads_for_testing();
+	// Test-only: task ids removed from build_jobs by the reap loop or the
+	// shutdown sweep, so a suite can check each id was waited. Never bound.
+	static PackedInt64Array _debug_take_reaped_build_task_ids_for_testing();
+	static void _debug_clear_reaped_build_task_ids_for_testing();
+	static void _debug_record_reaped_build_task_for_testing(int64_t p_task_id);
 #endif
 
 	friend struct PreloaderUnpackTest;
 	friend struct PrewarmBudgetTest;
+	friend struct PreloaderBuildReapTest;
 
 private:
 	struct Tracked {
@@ -352,6 +358,9 @@ private:
 		uint64_t generation = 0;
 		uint64_t job_bytes = 0;
 		std::atomic<bool> done{false};
+		// Claimed under State::mutex before the engine wait is issued, so the
+		// reap loop and the shutdown sweep cannot wait the same id twice.
+		bool task_waited = false;
 	};
 
 	struct ScenePrepJob {
