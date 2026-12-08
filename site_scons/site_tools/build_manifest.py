@@ -48,6 +48,9 @@ _BINARY_SOURCE_PATHS = (
     "SConstruct",
     "site_scons",
     "thirdparty/gdeflate",
+    "thirdparty/libdeflate",
+    "thirdparty/zstd",
+    "thirdparty/monocypher",
     "project/addons/directstorage_accelerator/directstorage_accelerator.gdextension",
 )
 

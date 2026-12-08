@@ -45,7 +45,7 @@ class VersionSpec:
     mode: str  # "primary", "existing_worktree", or "git_ref"
     source_dir: Path | None
     git_ref: str | None
-    include_debug: bool = False
+    build_target: str = "both"  # "both", "release", or "debug"
 
 
 @dataclasses.dataclass
@@ -140,6 +140,41 @@ def _compute_source_fingerprint(repo_dir: Path, commit: str, is_clean: bool) -> 
     return f"dirty:{commit}:{h.hexdigest()[:16]}"
 
 
+REPOSRC_BINARY_PATHS = (
+    "src",
+    "SConstruct",
+    "site_scons",
+    "thirdparty/gdeflate",
+    "thirdparty/libdeflate",
+    "thirdparty/zstd",
+    "thirdparty/monocypher",
+    "project/addons/directstorage_accelerator/directstorage_accelerator.gdextension",
+)
+
+
+def _compute_binary_source_state(repo_dir: Path) -> tuple[str, bool, bool] | None:
+    """Mirror site_scons/site_tools/build_manifest.py::_binary_source_state."""
+    try:
+        head = _run_cmd(["git", "rev-parse", "HEAD"], cwd=repo_dir, capture=True).stdout.strip()
+        diff_out = _run_cmd(
+            ["git", "diff", "HEAD", "--binary", "--", *REPOSRC_BINARY_PATHS],
+            cwd=repo_dir,
+            capture=True,
+        ).stdout
+        status_out = _run_cmd(
+            ["git", "status", "--porcelain", "--untracked-files=all", "--", *REPOSRC_BINARY_PATHS],
+            cwd=repo_dir,
+            capture=True,
+        ).stdout
+        payload = head + "\n" + diff_out + status_out
+        source_id = hashlib.sha256(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+        clean = not diff_out.strip() and not status_out.strip()
+        has_untracked = any(line.startswith("?? ") for line in status_out.splitlines())
+        return source_id, clean, has_untracked
+    except (subprocess.CalledProcessError, OSError):
+        return None
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -148,7 +183,24 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _classify_target(label: str, target: str, include_debug: bool) -> VersionSpec:
+def _normalize_build_target(raw: str) -> str:
+    val = raw.strip().lower()
+    aliases = {
+        "both": "both",
+        "template_debug_and_release": "both",
+        "release": "release",
+        "only_release": "release",
+        "template_release": "release",
+        "debug": "debug",
+        "only_debug": "debug",
+        "template_debug": "debug",
+    }
+    if val not in aliases:
+        raise ValueError(f"Invalid build target {raw!r}; expected 'both', 'release', or 'debug'")
+    return aliases[val]
+
+
+def _classify_target(label: str, target: str, build_target: str) -> VersionSpec:
     candidate = Path(target).expanduser()
     if not candidate.is_absolute():
         candidate = REPO_ROOT / candidate
@@ -161,7 +213,7 @@ def _classify_target(label: str, target: str, include_debug: bool) -> VersionSpe
             mode=mode,
             source_dir=resolved,
             git_ref=None,
-            include_debug=include_debug,
+            build_target=build_target,
         )
     return VersionSpec(
         label=label,
@@ -169,7 +221,7 @@ def _classify_target(label: str, target: str, include_debug: bool) -> VersionSpe
         mode="git_ref",
         source_dir=None,
         git_ref=target,
-        include_debug=include_debug,
+        build_target=build_target,
     )
 
 
@@ -182,6 +234,12 @@ def _parse_specs(args: argparse.Namespace) -> list[VersionSpec]:
             raise ValueError(f"Duplicate version label: {spec.label!r}")
         seen_labels.add(spec.label)
         specs.append(spec)
+
+    default_target = "both"
+    if args.only_release:
+        default_target = "release"
+    elif args.only_debug:
+        default_target = "debug"
 
     if args.queue:
         queue_path = Path(args.queue).expanduser()
@@ -200,9 +258,14 @@ def _parse_specs(args: argparse.Namespace) -> list[VersionSpec]:
             if not raw_label or (not raw_path and not raw_ref):
                 raise ValueError(f"Queue entry #{idx} must define 'label' and 'worktree'/'path' or 'ref'")
             label = _sanitize_label(raw_label)
-            inc_dbg = bool(item.get("include_debug", args.include_debug))
+            if "target" in item and item["target"] is not None:
+                entry_target = _normalize_build_target(str(item["target"]))
+            elif "include_debug" in item:
+                entry_target = "both" if bool(item["include_debug"]) else "release"
+            else:
+                entry_target = default_target
             if raw_path:
-                spec = _classify_target(label, raw_path, inc_dbg)
+                spec = _classify_target(label, raw_path, entry_target)
                 if spec.mode == "git_ref":
                     raise FileNotFoundError(f"Worktree path for {label!r} does not exist: {raw_path}")
             else:
@@ -212,7 +275,7 @@ def _parse_specs(args: argparse.Namespace) -> list[VersionSpec]:
                     mode="git_ref",
                     source_dir=None,
                     git_ref=raw_ref,
-                    include_debug=inc_dbg,
+                    build_target=entry_target,
                 )
             _add(spec)
 
@@ -226,7 +289,7 @@ def _parse_specs(args: argparse.Namespace) -> list[VersionSpec]:
             label = _sanitize_label(target)
         if not target:
             raise ValueError(f"Empty target in --version {raw!r}")
-        _add(_classify_target(label, target, args.include_debug))
+        _add(_classify_target(label, target, default_target))
 
     if not specs:
         raise ValueError("Provide at least one --version or --queue")
@@ -238,17 +301,31 @@ def _is_snapshot_cached(
     expected_commit: str,
     expected_fingerprint: str,
     is_clean: bool,
-    include_debug: bool,
+    build_target: str,
 ) -> tuple[bool, str]:
+    need_release = build_target in ("both", "release")
+    need_debug = build_target in ("both", "debug")
     manifest_path = snapshot_dir / "bin" / "build_manifest.json"
     rel_dll = snapshot_dir / "bin" / "dsgd_64.dll"
-    if not manifest_path.is_file() or not rel_dll.is_file():
+    dbg_dll = snapshot_dir / "bin" / "dsgd_64.debug.dll"
+    if not manifest_path.is_file():
+        return False, ""
+    if need_release and not rel_dll.is_file():
+        return False, ""
+    if need_debug and not dbg_dll.is_file():
+        return False, ""
+    if not need_release and rel_dll.is_file():
+        return False, ""
+    if not need_debug and dbg_dll.is_file():
         return False, ""
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         targets = manifest.get("targets") or {}
         rel = targets.get("dsgd_64.dll") or {}
-        if rel.get("is_dev_build"):
+        dbg = targets.get("dsgd_64.debug.dll") or {}
+        primary_entry = rel if need_release else dbg
+
+        if need_release and rel.get("is_dev_build"):
             return False, ""
         recorded_fp = str(manifest.get("snapshot_source_fingerprint") or "")
         if recorded_fp:
@@ -256,26 +333,75 @@ def _is_snapshot_cached(
                 return False, ""
         else:
             git_commit = str((manifest.get("git") or {}).get("commit") or "")
-            rel_commit = str(rel.get("last_commit") or "")
+            entry_commit = str(primary_entry.get("last_commit") or "")
             commit_matches = (
                 (git_commit == expected_commit)
-                or (len(rel_commit) >= 7 and expected_commit.startswith(rel_commit))
+                or (len(entry_commit) >= 7 and expected_commit.startswith(entry_commit))
             )
-            if not is_clean or not commit_matches or not rel.get("binary_sources_clean"):
+            if not is_clean or not commit_matches or not primary_entry.get("binary_sources_clean"):
                 return False, ""
-        disk_sha = _sha256_file(rel_dll)
-        if str(rel.get("sha256") or "").lower() != disk_sha.lower():
-            return False, ""
-        if include_debug:
-            dbg_dll = snapshot_dir / "bin" / "dsgd_64.debug.dll"
-            dbg = targets.get("dsgd_64.debug.dll") or {}
-            if not dbg_dll.is_file() or not dbg.get("exists"):
+
+        primary_sha = ""
+        if need_release:
+            rel_disk_sha = _sha256_file(rel_dll)
+            if str(rel.get("sha256") or "").lower() != rel_disk_sha.lower():
                 return False, ""
-            if str(dbg.get("sha256") or "").lower() != _sha256_file(dbg_dll).lower():
+            primary_sha = rel_disk_sha
+        if need_debug:
+            if not dbg.get("exists"):
                 return False, ""
-        return True, disk_sha
+            dbg_disk_sha = _sha256_file(dbg_dll)
+            if str(dbg.get("sha256") or "").lower() != dbg_disk_sha.lower():
+                return False, ""
+            if not primary_sha:
+                primary_sha = dbg_disk_sha
+        return True, primary_sha
     except (OSError, json.JSONDecodeError):
         return False, ""
+
+
+def _is_workdir_build_fresh(work_dir: Path, build_target: str) -> tuple[bool, str]:
+    """Return (is_fresh, detail) if work_dir/bin already has up-to-date DLLs for build_target."""
+    bin_dir = work_dir / ADDON_REL / "bin"
+    manifest_path = bin_dir / "build_manifest.json"
+    if not manifest_path.is_file():
+        return False, "manifest missing"
+
+    src_state = _compute_binary_source_state(work_dir)
+    if src_state is None:
+        return False, "git source state unavailable"
+    expected_source_id, _binary_clean, has_untracked = src_state
+    if has_untracked:
+        return False, "untracked binary-source files present"
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False, "manifest unreadable"
+
+    targets = manifest.get("targets") or {}
+    checks: list[tuple[str, bool]] = []
+    if build_target in ("both", "release"):
+        checks.append(("dsgd_64.dll", True))
+    if build_target in ("both", "debug"):
+        checks.append(("dsgd_64.debug.dll", False))
+
+    for dll_name, disallow_dev_build in checks:
+        dll_path = bin_dir / dll_name
+        entry = targets.get(dll_name) or {}
+        if not dll_path.is_file() or not entry.get("exists"):
+            return False, f"{dll_name} missing"
+        status = entry.get("last_build_status")
+        if status is not None and status != "SUCCESS":
+            return False, f"{dll_name} last_build_status={status}"
+        if disallow_dev_build and entry.get("is_dev_build"):
+            return False, f"{dll_name} is dev_build"
+        if str(entry.get("source_id") or "") != expected_source_id:
+            return False, f"{dll_name} source_id mismatch"
+        if str(entry.get("sha256") or "").lower() != _sha256_file(dll_path).lower():
+            return False, f"{dll_name} sha256 mismatch"
+
+    return True, expected_source_id
 
 
 def _bootstrap_temp_worktree(ps_exe: str, worktree_dir: Path) -> None:
@@ -292,12 +418,17 @@ def _bootstrap_temp_worktree(ps_exe: str, worktree_dir: Path) -> None:
 def _build_in_dir(
     ps_exe: str,
     build_dir: Path,
-    include_debug: bool,
+    build_target: str,
     use_remote: bool,
     run_tests: bool,
     skip_verify: bool = False,
 ) -> None:
-    target_arg = "template_debug_and_release" if include_debug else "template_release"
+    target_map = {
+        "both": "template_debug_and_release",
+        "release": "template_release",
+        "debug": "template_debug",
+    }
+    target_arg = target_map[build_target]
     build_ps1 = build_dir / ".vscode" / "build_remote.ps1"
     if build_ps1.is_file():
         cmd = [
@@ -314,14 +445,15 @@ def _build_in_dir(
         if run_tests:
             cmd.append("-IncludeTests")
         debug_dll_exists = (build_dir / ADDON_REL / "bin" / "dsgd_64.debug.dll").is_file()
-        if skip_verify or (not include_debug and not debug_dll_exists):
+        if skip_verify or (build_target == "release" and not debug_dll_exists):
             if not skip_verify:
-                print("[versions] Note: passing -SkipVerify because dsgd_64.debug.dll is absent (pass --include-debug to run GDScript verify).")
+                print("[versions] Note: passing -SkipVerify because dsgd_64.debug.dll is absent in --only-release mode.")
             cmd.append("-SkipVerify")
         _run_cmd(cmd, cwd=build_dir)
     else:
-        _run_cmd(["scons", "target=template_release", "dev_build=no"], cwd=build_dir)
-        if include_debug:
+        if build_target in ("both", "release"):
+            _run_cmd(["scons", "target=template_release", "dev_build=no"], cwd=build_dir)
+        if build_target in ("both", "debug"):
             _run_cmd(["scons", "target=template_debug"], cwd=build_dir)
 
     if run_tests:
@@ -331,13 +463,18 @@ def _build_in_dir(
         _run_cmd([ps_exe, "-ExecutionPolicy", "Bypass", "-File", str(test_ps1), "-RunTimeoutSec", "240"], cwd=build_dir)
 
 
-def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_clean: bool, include_debug: bool) -> str:
+def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_clean: bool, build_target: str) -> str:
+    need_release = build_target in ("both", "release")
+    need_debug = build_target in ("both", "debug")
     bin_dir = staging_dir / "bin"
     rel_dll = bin_dir / "dsgd_64.dll"
-    if not rel_dll.is_file():
-        raise FileNotFoundError(f"Release DLL missing after build: {rel_dll}")
+    dbg_dll = bin_dir / "dsgd_64.debug.dll"
 
-    rel_sha = _sha256_file(rel_dll)
+    if need_release and not rel_dll.is_file():
+        raise FileNotFoundError(f"Release DLL missing after build: {rel_dll}")
+    if need_debug and not dbg_dll.is_file():
+        raise FileNotFoundError(f"Debug DLL missing after build: {dbg_dll}")
+
     now = datetime.datetime.now(datetime.timezone.utc)
     manifest_path = bin_dir / "build_manifest.json"
     manifest: dict[str, Any] = {}
@@ -348,32 +485,44 @@ def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_cle
             manifest = {}
 
     targets = manifest.setdefault("targets", {})
-    rel_entry = targets.setdefault("dsgd_64.dll", {})
-    rel_entry["exists"] = True
-    rel_entry["sha256"] = rel_sha
-    rel_entry["is_dev_build"] = False
-    rel_entry.setdefault("last_commit", commit)
-    rel_entry.setdefault("source_id", commit[:12])
-    rel_entry.setdefault("last_built_at", now.isoformat())
-    rel_entry.setdefault("last_built_unix", int(now.timestamp()))
-    if "binary_sources_clean" not in rel_entry:
-        rel_entry["binary_sources_clean"] = is_clean
+    primary_sha = ""
 
-    dbg_dll = bin_dir / "dsgd_64.debug.dll"
-    if dbg_dll.is_file():
+    if need_release:
+        rel_sha = _sha256_file(rel_dll)
+        rel_entry = targets.setdefault("dsgd_64.dll", {})
+        rel_entry["exists"] = True
+        rel_entry["sha256"] = rel_sha
+        rel_entry["is_dev_build"] = False
+        rel_entry.setdefault("last_commit", commit)
+        rel_entry.setdefault("source_id", commit[:12])
+        rel_entry.setdefault("last_built_at", now.isoformat())
+        rel_entry.setdefault("last_built_unix", int(now.timestamp()))
+        if "binary_sources_clean" not in rel_entry:
+            rel_entry["binary_sources_clean"] = is_clean
+        primary_sha = rel_sha
+    else:
+        targets.pop("dsgd_64.dll", None)
+
+    if need_debug:
+        dbg_sha = _sha256_file(dbg_dll)
         dbg_entry = targets.setdefault("dsgd_64.debug.dll", {})
         dbg_entry["exists"] = True
-        dbg_entry.setdefault("sha256", _sha256_file(dbg_dll))
-        dbg_entry.setdefault("last_commit", rel_entry["last_commit"])
-        dbg_entry.setdefault("source_id", rel_entry["source_id"])
-        dbg_entry.setdefault("last_built_at", rel_entry["last_built_at"])
-        dbg_entry.setdefault("last_built_unix", rel_entry["last_built_unix"])
-    elif include_debug:
-        raise FileNotFoundError(f"Debug DLL requested (--include-debug) but missing: {dbg_dll}")
+        dbg_entry["sha256"] = dbg_sha
+        dbg_entry.setdefault("is_dev_build", False)
+        dbg_entry.setdefault("last_commit", commit)
+        dbg_entry.setdefault("source_id", commit[:12])
+        dbg_entry.setdefault("last_built_at", now.isoformat())
+        dbg_entry.setdefault("last_built_unix", int(now.timestamp()))
+        if "binary_sources_clean" not in dbg_entry:
+            dbg_entry["binary_sources_clean"] = is_clean
+        if not primary_sha:
+            primary_sha = dbg_sha
+    else:
+        targets.pop("dsgd_64.debug.dll", None)
 
     manifest["snapshot_source_fingerprint"] = fingerprint
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    return rel_sha
+    return primary_sha
 
 
 def _rmtree_force(path: Path) -> None:
@@ -408,7 +557,7 @@ def _replace_dir_with_retries(staging_dir: Path, final_dir: Path) -> None:
         raise last_err or exc
 
 
-def _export_snapshot(source_dir: Path, out_root: Path, label: str, commit: str, fingerprint: str, is_clean: bool, include_debug: bool) -> str:
+def _export_snapshot(source_dir: Path, out_root: Path, label: str, commit: str, fingerprint: str, is_clean: bool, build_target: str) -> str:
     addon_src = source_dir / ADDON_REL
     if not addon_src.is_dir():
         raise FileNotFoundError(f"Addon directory missing: {addon_src}")
@@ -418,11 +567,17 @@ def _export_snapshot(source_dir: Path, out_root: Path, label: str, commit: str, 
     final_dir = out_root / label
     _rmtree_force(staging_dir)
 
-    shutil.copytree(addon_src, staging_dir, ignore=shutil.ignore_patterns("__pycache__", "*.pdb", "*.ilk", "*.exp", "*.lib"))
-    rel_sha = _normalize_manifest(staging_dir, commit, fingerprint, is_clean, include_debug)
+    ignore_patterns = ["__pycache__", "*.pdb", "*.ilk", "*.exp", "*.lib"]
+    if build_target == "release":
+        ignore_patterns.append("dsgd_64.debug.dll")
+    elif build_target == "debug":
+        ignore_patterns.append("dsgd_64.dll")
+
+    shutil.copytree(addon_src, staging_dir, ignore=shutil.ignore_patterns(*ignore_patterns))
+    primary_sha = _normalize_manifest(staging_dir, commit, fingerprint, is_clean, build_target)
 
     _replace_dir_with_retries(staging_dir, final_dir)
-    return rel_sha
+    return primary_sha
 
 
 def _process_version(
@@ -447,14 +602,18 @@ def _process_version(
 
     final_dir = out_root / spec.label
     if not args.force:
-        cached, cached_sha = _is_snapshot_cached(final_dir, commit, fingerprint, is_clean, spec.include_debug)
+        cached, cached_sha = _is_snapshot_cached(final_dir, commit, fingerprint, is_clean, spec.build_target)
         if cached:
-            print(f"[versions] CACHED  {spec.label} ({spec.mode}, {commit[:10]}) -> {final_dir}")
+            print(f"[versions] CACHED  {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) -> {final_dir}")
             return BuildResult(spec.label, spec.mode, commit, cached_sha, "cached")
 
     if args.dry_run:
         src_desc = str(work_dir) if work_dir else f"temp worktree for {spec.git_ref}"
-        print(f"[versions] DRY-RUN {spec.label} ({spec.mode}, {commit[:10]}, clean={is_clean}) from {src_desc} -> {final_dir}")
+        fresh_note = ""
+        if work_dir is not None and not args.force and not args.run_tests:
+            build_fresh, fresh_detail = _is_workdir_build_fresh(work_dir, spec.build_target)
+            fresh_note = f", build_fresh={build_fresh} ({fresh_detail})"
+        print(f"[versions] DRY-RUN {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}, clean={is_clean}{fresh_note}) from {src_desc} -> {final_dir}")
         return BuildResult(spec.label, spec.mode, commit, "", "dry-run")
 
     try:
@@ -470,9 +629,19 @@ def _process_version(
             _bootstrap_temp_worktree(ps_exe, work_dir)
 
         assert work_dir is not None
-        print(f"[versions] Building {spec.label} ({spec.mode}, {commit[:10]}) in {work_dir}...")
-        _build_in_dir(ps_exe, work_dir, spec.include_debug, args.remote, args.run_tests, args.skip_verify)
-        sha = _export_snapshot(work_dir, out_root, spec.label, commit, fingerprint, is_clean, spec.include_debug)
+        build_fresh = False
+        if not args.force and not args.run_tests:
+            build_fresh, _ = _is_workdir_build_fresh(work_dir, spec.build_target)
+
+        if build_fresh:
+            print(f"[versions] FRESH   {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) - skipping build, exporting from {work_dir}")
+            sha = _export_snapshot(work_dir, out_root, spec.label, commit, fingerprint, is_clean, spec.build_target)
+            print(f"[versions] EXPORTED {spec.label} ({commit[:10]}, sha256={sha[:12]}...) -> {final_dir}")
+            return BuildResult(spec.label, spec.mode, commit, sha, "exported")
+
+        print(f"[versions] Building {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) in {work_dir}...")
+        _build_in_dir(ps_exe, work_dir, spec.build_target, args.remote, args.run_tests, args.skip_verify)
+        sha = _export_snapshot(work_dir, out_root, spec.label, commit, fingerprint, is_clean, spec.build_target)
         print(f"[versions] BUILT   {spec.label} ({commit[:10]}, sha256={sha[:12]}...) -> {final_dir}")
         return BuildResult(spec.label, spec.mode, commit, sha, "built")
     finally:
@@ -497,7 +666,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-v", "--version", action="append", default=[], help="Version spec: 'label=target' or 'target' (target is a directory like '.' / '.worktrees/foo' or a git ref).")
     ap.add_argument("--queue", default="", help="Path to JSON queue file listing version specs.")
     ap.add_argument("--out-dir", default="", help="Output directory for snapshots (or set DSGD_ADDON_VERSIONS_DIR; defaults to build/addon_versions).")
-    ap.add_argument("--include-debug", action="store_true", help="Also build/export dsgd_64.debug.dll.")
+    target_group = ap.add_mutually_exclusive_group()
+    target_group.add_argument("--only-release", action="store_true", help="Build/export only template_release (dsgd_64.dll) instead of both.")
+    target_group.add_argument("--only-debug", action="store_true", help="Build/export only template_debug (dsgd_64.debug.dll) instead of both.")
     ap.add_argument("--force", action="store_true", help="Rebuild even if a matching cached snapshot exists.")
     ap.add_argument("--remote", action="store_true", help="Pass -Remote instead of -Local to build_remote.ps1.")
     ap.add_argument("--run-tests", action="store_true", help="Run native gdextest suite per built version.")
