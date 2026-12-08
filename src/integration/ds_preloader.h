@@ -63,8 +63,10 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace godot {
@@ -320,11 +322,19 @@ public:
 	static PackedInt64Array _debug_take_reaped_build_task_ids_for_testing();
 	static void _debug_clear_reaped_build_task_ids_for_testing();
 	static void _debug_record_reaped_build_task_for_testing(int64_t p_task_id);
+	// Test-only reaper ownership seam. The hook runs after reap_scene_prep_tasks()
+	// snapshots finished jobs and before any wait or delete, outside
+	// scene_prep_mutex. The counters expose duplicate selection and the number of
+	// task waits. Never bound in _bind_methods(): no new GDScript API.
+	static void _debug_set_reap_snapshot_hook_for_testing(const std::function<void()> &p_hook);
+	static int _debug_get_reap_double_claim_count_for_testing();
+	static int _debug_get_reap_wait_count_for_testing();
 #endif
 
 	friend struct PreloaderUnpackTest;
 	friend struct PrewarmBudgetTest;
 	friend struct PreloaderBuildReapTest;
+	friend struct ScenePrepRaceTest;
 
 private:
 	struct Tracked {
@@ -385,6 +395,16 @@ private:
 	static std::vector<ScenePrepJob *> scene_prep_jobs;
 	static std::vector<CompletedScenePrep> completed_scene_preps;
 	static void scene_prep_entry(void *p_userdata);
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	// Guarded by s_reap_claim_mutex, never by scene_prep_mutex. The claim set
+	// lets a test detect two reapers selecting the same job pointer.
+	static std::mutex s_reap_claim_mutex;
+	static std::function<void()> s_reap_snapshot_hook;
+	static std::unordered_set<ScenePrepJob *> s_reap_claimed_jobs;
+	static std::atomic<int> s_reap_double_claim_count;
+	static std::atomic<int> s_reap_wait_count;
+#endif
 
 	// One GPU chunk: pending-table ids + payloads, allocated + enqueued +
 	// flush-attempted inside a single render-thread callback so backend

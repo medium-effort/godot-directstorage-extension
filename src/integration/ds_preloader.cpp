@@ -61,6 +61,11 @@ static std::atomic<int> s_last_poll_inline_builds{ 0 };
 static std::atomic<int> s_last_poll_offloads{ 0 };
 static std::mutex s_reaped_build_task_ids_mutex;
 static std::vector<int64_t> s_reaped_build_task_ids;
+std::mutex DSPreloader::s_reap_claim_mutex;
+std::function<void()> DSPreloader::s_reap_snapshot_hook;
+std::unordered_set<DSPreloader::ScenePrepJob *> DSPreloader::s_reap_claimed_jobs;
+std::atomic<int> DSPreloader::s_reap_double_claim_count{ 0 };
+std::atomic<int> DSPreloader::s_reap_wait_count{ 0 };
 #endif
 
 // Every offloaded build id must reach wait_for_task_completion exactly once.
@@ -1413,12 +1418,40 @@ void DSPreloader::reap_scene_prep_tasks() {
 	std::vector<ScenePrepJob *> finished;
 	{
 		std::lock_guard<std::mutex> lock(scene_prep_mutex);
-		for (size_t i = 0; i < scene_prep_jobs.size(); i++) {
+		// Claim at selection: once a pointer is copied here it is no longer in
+		// scene_prep_jobs, so a second reaper cannot select and delete it too.
+		for (size_t i = 0; i < scene_prep_jobs.size();) {
 			if (scene_prep_jobs[i]->done.load()) {
 				finished.push_back(scene_prep_jobs[i]);
+				scene_prep_jobs.erase(scene_prep_jobs.begin() + i);
+			} else {
+				++i;
 			}
 		}
 	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	{
+		std::function<void()> hook;
+		{
+			std::lock_guard<std::mutex> claim_lock(s_reap_claim_mutex);
+			hook = s_reap_snapshot_hook;
+		}
+		if (hook) {
+			hook();
+		}
+		std::lock_guard<std::mutex> claim_lock(s_reap_claim_mutex);
+		for (size_t i = 0; i < finished.size();) {
+			if (!s_reap_claimed_jobs.insert(finished[i]).second) {
+				s_reap_double_claim_count.fetch_add(1);
+				// Test-only suppression: keep the red leg crash-free so the
+				// ownership counter, not a double free, is the failing assert.
+				finished.erase(finished.begin() + i);
+			} else {
+				++i;
+			}
+		}
+	}
+#endif
 	if (finished.empty()) {
 		return;
 	}
@@ -1426,6 +1459,9 @@ void DSPreloader::reap_scene_prep_tasks() {
 	for (size_t i = 0; i < finished.size(); i++) {
 		ScenePrepJob *job = finished[i];
 		if (pool != nullptr && job->task_id != -1) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			s_reap_wait_count.fetch_add(1);
+#endif
 			// Never is_task_completed() after this: the id is retired.
 			pool->wait_for_task_completion(job->task_id);
 		}
@@ -1434,11 +1470,13 @@ void DSPreloader::reap_scene_prep_tasks() {
 		result.scene_tag = job->scene_tag;
 		result.tex_tag = job->tex_tag;
 		completed_scene_preps.push_back(result);
-		std::vector<ScenePrepJob *>::iterator it = std::find(scene_prep_jobs.begin(), scene_prep_jobs.end(), job);
-		if (it != scene_prep_jobs.end()) {
-			scene_prep_jobs.erase(it);
-		}
 		delete job;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		{
+			std::lock_guard<std::mutex> claim_lock(s_reap_claim_mutex);
+			s_reap_claimed_jobs.erase(job);
+		}
+#endif
 	}
 }
 
@@ -3011,6 +3049,26 @@ void DSPreloader::_debug_clear_reaped_build_task_ids_for_testing() {
 void DSPreloader::_debug_record_reaped_build_task_for_testing(int64_t p_task_id) {
 	std::lock_guard<std::mutex> lock(s_reaped_build_task_ids_mutex);
 	s_reaped_build_task_ids.push_back(p_task_id);
+}
+
+void DSPreloader::_debug_set_reap_snapshot_hook_for_testing(const std::function<void()> &p_hook) {
+	// Test-only seam. Installs the callback run after reap_scene_prep_tasks()
+	// snapshots finished jobs and before any wait or delete, always outside
+	// scene_prep_mutex. Clears with an empty callback; callers must clear it
+	// before the captured state dies. Never bound in _bind_methods().
+	std::lock_guard<std::mutex> lock(s_reap_claim_mutex);
+	s_reap_snapshot_hook = p_hook;
+}
+
+int DSPreloader::_debug_get_reap_double_claim_count_for_testing() {
+	// Test-only seam: number of times a second reaper selected a job pointer
+	// that another reaper had already claimed in the same reap generation.
+	return s_reap_double_claim_count.load();
+}
+
+int DSPreloader::_debug_get_reap_wait_count_for_testing() {
+	// Test-only seam: number of wait_for_task_completion() calls made by reapers.
+	return s_reap_wait_count.load();
 }
 #endif
 
