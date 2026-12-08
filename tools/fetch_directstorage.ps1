@@ -69,7 +69,7 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1
 
 .EXAMPLE
-    powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1 -Version 1.4.0-preview2-2606.904
+    powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1 -Version 1.4.0
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File tools/fetch_directstorage.ps1 -Version 1.3.0 -Decision Accept
