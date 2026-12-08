@@ -12,6 +12,7 @@
 
 #include <godot_cpp/classes/time.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <thread>
 
@@ -145,13 +146,17 @@ GDEX_TEST_T(stream_driver, set_stream_background_pacing_updates_live_driver, TAG
 	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
 	GDEX_EXPECT_FALSE(driver->get_pacing().background_pacing);
 
+	// The setter queues the request; the driver adopts it at the next tick.
 	ds->set_stream_background_pacing(true);
+	ds->tick_stream(0.016, false);
 	GDEX_EXPECT_TRUE(driver->get_pacing().background_pacing);
 
 	ds->set_stream_background_pacing(false);
+	ds->tick_stream(0.016, false);
 	GDEX_EXPECT_FALSE(driver->get_pacing().background_pacing);
 
 	ds->set_stream_background_pacing(prev_bg);
+	ds->tick_stream(0.016, false);
 }
 
 GDEX_TEST_T(stream_driver, cpu_loading_burst_ramps_backs_off_and_resets, TAG_UNIT) {
@@ -211,4 +216,54 @@ GDEX_TEST_T(stream_driver, cpu_loading_burst_ramps_backs_off_and_resets, TAG_UNI
 	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 1);
 	driver.set_background_pacing(true);
 	GDEX_EXPECT_EQ(driver.get_cpu_loading_burst_streak(), 0);
+}
+
+GDEX_TEST_T(stream_driver, background_pacing_toggle_never_tears_tick_state, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	const bool prev_bg = ds->is_stream_background_pacing();
+
+	ctx.add_teardown([ds, prev_bg]() {
+		ds->set_stream_background_pacing(prev_bg);
+		ds->tick_stream(0.016, false);
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+	});
+
+	ds->set_stream_background_pacing(false);
+	ds->tick_stream(0.016, false);
+	ds->set_stream_background_pacing(true);
+	ds->tick_stream(0.016, false);
+	godot::DSStreamDriver *driver = ds->get_stream_driver();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+	GDEX_ASSERT_TRUE(driver->get_pacing().background_pacing);
+	driver->_debug_set_aimd_state_for_testing(2, 8, 8 * 1024 * 1024);
+
+	bool setter_done = false;
+	bool observed_bg = false;
+	godot::DSStreamDriver::_debug_arm_tick_gate_for_testing();
+	std::thread worker([ds, driver, &setter_done, &observed_bg]() {
+		ds->set_stream_background_pacing(false);
+		observed_bg = driver->get_pacing().background_pacing;
+		setter_done = true;
+		godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+	});
+
+	// The main thread is the tick thread here; the worker toggles while this
+	// tick is parked at the gate and releases it after sampling the driver.
+	ds->tick_stream(0.016, true);
+	worker.join();
+
+	GDEX_EXPECT_TRUE(setter_done);
+	// Fails at HEAD: the setter writes the driver field inline, so the parked
+	// tick sees the new mode while its AIMD state is still from the old mode.
+	GDEX_EXPECT_TRUE(observed_bg);
+	ds->tick_stream(0.016, false);
+	GDEX_EXPECT_FALSE(driver->get_pacing().background_pacing);
+	GDEX_EXPECT_EQ(driver->get_gpu_window_chunks(), 1);
+	GDEX_EXPECT_EQ(driver->get_cpu_loading_burst_streak(), 0);
 }

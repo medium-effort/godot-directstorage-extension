@@ -2072,11 +2072,10 @@ bool DSContext::is_resource_in_flight(const RID &p_rid) const {
 }
 
 void DSContext::set_stream_background_pacing(bool p_enabled) {
-	std::lock_guard<std::mutex> lock(init_mutex);
+	// The atomic is the whole request. The tick thread is the only writer of
+	// DSStreamDriver's plain pacing fields; it consumes this value at the next
+	// tick start in tick_stream(), so callers on any thread cannot race tick().
 	stream_background_pacing.store(p_enabled, std::memory_order_relaxed);
-	if (stream_driver != nullptr) {
-		stream_driver->set_background_pacing(p_enabled);
-	}
 }
 
 bool DSContext::is_stream_background_pacing() const {
@@ -2092,9 +2091,15 @@ bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
 		}
 		if (stream_driver == nullptr) {
 			stream_driver = new DSStreamDriver();
-			stream_driver->set_background_pacing(is_stream_background_pacing());
 			stream_driver->set_slice_debug(stream_slice_debug);
 			stream_driver->apply_pacing_config(stream_pacing_config);
+		}
+		// Consume the pacing request on the tick thread, under init_mutex and
+		// before tick() begins. A fresh driver already starts in the default
+		// false mode, so this also seeds the mode set at driver creation.
+		const bool requested_bg = is_stream_background_pacing();
+		if (stream_driver->get_pacing().background_pacing != requested_bg) {
+			stream_driver->set_background_pacing(requested_bg);
 		}
 		driver = stream_driver;
 	}

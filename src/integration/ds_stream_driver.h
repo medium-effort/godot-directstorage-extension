@@ -103,6 +103,14 @@ public:
 	static int _debug_active_execute_tasks_for_testing();
 	static bool _debug_last_shutdown_leaked_for_testing();
 	static void _debug_reset_shutdown_probe_for_testing();
+
+	// C++-only tick gate: parks a tick just after it reads the pacing mode so a
+	// second thread can attempt a mode toggle while that tick is in flight.
+	// Never bound; compiled out of release with the rest of this block.
+	static void _debug_arm_tick_gate_for_testing();
+	static bool _debug_wait_tick_gate_entered_for_testing(int p_timeout_ms);
+	static void _debug_release_tick_gate_for_testing();
+	static void _debug_clear_tick_gate_for_testing();
 #endif
 
 private:

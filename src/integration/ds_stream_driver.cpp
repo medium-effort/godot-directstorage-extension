@@ -32,6 +32,9 @@ constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
 std::atomic<int> s_probe_active_tasks{ 0 };
 std::atomic<int64_t> s_probe_gate_until_usec{ 0 };
 std::atomic<bool> s_probe_last_shutdown_leaked{ false };
+std::atomic<bool> s_tick_gate_armed{ false };
+std::atomic<bool> s_tick_gate_entered{ false };
+std::atomic<bool> s_tick_gate_released{ false };
 
 void ds_debug_wait_in_task_gate() {
 	Time *time = Time::get_singleton();
@@ -68,6 +71,36 @@ void DSStreamDriver::_debug_arm_task_gate_for_testing(int p_hold_ms) {
 
 void DSStreamDriver::_debug_release_task_gate_for_testing() {
 	s_probe_gate_until_usec.store(0, std::memory_order_relaxed);
+}
+
+void DSStreamDriver::_debug_arm_tick_gate_for_testing() {
+	s_tick_gate_entered.store(false, std::memory_order_release);
+	s_tick_gate_released.store(false, std::memory_order_release);
+	s_tick_gate_armed.store(true, std::memory_order_release);
+}
+
+bool DSStreamDriver::_debug_wait_tick_gate_entered_for_testing(int p_timeout_ms) {
+	Time *time = Time::get_singleton();
+	OS *os = OS::get_singleton();
+	const int64_t deadline = time ? (time->get_ticks_usec() + static_cast<int64_t>(std::max(0, p_timeout_ms)) * 1000LL) : 0;
+	while (!s_tick_gate_entered.load(std::memory_order_acquire)) {
+		if (deadline != 0 && time->get_ticks_usec() >= deadline) {
+			return false;
+		}
+		if (os != nullptr) {
+			os->delay_msec(1);
+		}
+	}
+	return true;
+}
+
+void DSStreamDriver::_debug_release_tick_gate_for_testing() {
+	s_tick_gate_released.store(true, std::memory_order_release);
+}
+
+void DSStreamDriver::_debug_clear_tick_gate_for_testing() {
+	s_tick_gate_armed.store(false, std::memory_order_release);
+	s_tick_gate_released.store(true, std::memory_order_release);
 }
 
 void DSStreamDriver::_debug_dispatch_cpu_poll_for_testing(int p_items, int p_usec) {
@@ -475,6 +508,21 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	pressure_label_changed = false;
 	Time *time = Time::get_singleton();
 	const uint64_t tick_start_usec = (pacing.background_pacing && time != nullptr) ? time->get_ticks_usec() : 0;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (s_tick_gate_armed.load(std::memory_order_acquire)) {
+		s_tick_gate_entered.store(true, std::memory_order_release);
+		OS *gate_os = OS::get_singleton();
+		const int64_t gate_deadline = time ? (time->get_ticks_usec() + 5000000LL) : 0;
+		while (!s_tick_gate_released.load(std::memory_order_acquire)) {
+			if (gate_deadline != 0 && time->get_ticks_usec() >= gate_deadline) {
+				break;
+			}
+			if (gate_os != nullptr) {
+				gate_os->delay_msec(1);
+			}
+		}
+	}
+#endif
 
 	// 1. Harvest finished slots and Stage 1 scene prep tasks before the GPU
 	//    pump, so textures queued by a prep task can pump on the next frame.
