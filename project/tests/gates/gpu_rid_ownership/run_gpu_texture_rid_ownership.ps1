@@ -74,7 +74,14 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $ScriptRoot = $PSScriptRoot
-$RepoRoot = Split-Path -Parent (Split-Path -Parent $ScriptRoot)
+$RepoRoot = $ScriptRoot
+while (-not (Test-Path -LiteralPath (Join-Path $RepoRoot 'SConstruct'))) {
+    $Parent = Split-Path -Parent $RepoRoot
+    if ([string]::IsNullOrEmpty($Parent) -or $Parent -eq $RepoRoot) {
+        throw "Repository root not found from: $ScriptRoot"
+    }
+    $RepoRoot = $Parent
+}
 $ProjectPath = Join-Path $RepoRoot 'project'
 $GdScript = Join-Path $ScriptRoot 'test_gpu_texture_rid_ownership.gd'
 $LogDir = Join-Path $RepoRoot '.cache/gpu_texture_rid_ownership'

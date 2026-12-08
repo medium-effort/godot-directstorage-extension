@@ -157,13 +157,11 @@ GDEX_TEST_T(batch_pipelining, capacity_rejection_still_classified_transient, TAG
 	const godot::String fixture = "user://batch_pipeline_d.bin";
 	godot::Win32Backend *backend = make_initialized_backend(ctx, fixture);
 
-	for (int i = 0; i < 2; ++i) {
-		GDEX_ASSERT_TRUE(backend->enqueue_request(make_memory_request(fixture)));
-		GDEX_ASSERT_TRUE(backend->submit_async());
-	}
+	// Pin both slots of queue 1 (PRIORITY_NORMAL, the default request priority)
+	// deterministically rather than racing live submissions against the completion worker.
+	backend->_debug_mark_queue_slots_submitted_for_testing(1);
 	godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::STAGED;
 	const bool accepted = backend->enqueue_request(make_memory_request(fixture), &outcome);
-	// RED: at HEAD the third request lands in the still-staged alternate slot (STAGED).
 	GDEX_EXPECT_FALSE(accepted);
 	GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::TRANSIENT));
 }

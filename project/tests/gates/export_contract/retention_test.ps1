@@ -123,15 +123,15 @@ $PairCases = 'protected_success,unprotected_success'
 $run1Root = Join-Path $OutRoot 'run1'
 Write-Output ''
 Write-Output '[test] run 1: -Only protected_success,unprotected_success (default disposal, -KeepWorkRoot)'
-$run1 = Invoke-Gate (@('-Only', $PairCases, '-WorkRoot', $run1Root, '-KeepWorkRoot') + $CommonArguments)
+$run1 = Invoke-Gate (@('-Only', $PairCases, '-AllowPartial', '-WorkRoot', $run1Root, '-KeepWorkRoot') + $CommonArguments)
 $run1Out = $run1.Output
 [System.IO.File]::WriteAllText((Join-Path $OutRoot 'run1.log'), $run1Out, (New-Object System.Text.UTF8Encoding($false)))
 
 Add-TestCheck 'run1.exit_zero' ($run1.ExitCode -eq 0) ('exit=' + $run1.ExitCode)
-Add-TestCheck 'run1.result_pass' ($run1Out -match '(?m)^\[gate\] RESULT PASS ') 'RESULT PASS must be printed'
+Add-TestCheck 'run1.result_pass' ($run1Out -match '(?m)^\[gate\] RESULT PARTIAL ') 'RESULT PARTIAL must be printed'
 Add-TestCheck 'run1.both_cases_covered' (($run1Out -match '(?m)^covers=.*protected_success') -and ($run1Out -match '(?m)^covers=.*unprotected_success')) 'covers= must name both cases'
-Add-TestCheck 'run1.checks_recorded' ($run1Out -match '(?m)^\[gate\] checks=[1-9]\d* failed=0\r?$') 'checks= must be non-zero with no failures'
-$run1CheckCountMatch = [regex]::Match($run1Out, '(?m)^\[gate\] checks=(\d+) failed=(\d+)\r?$')
+Add-TestCheck 'run1.checks_recorded' ($run1Out -match '(?m)^\[gate\] cases=\d+/\d+ checks=[1-9]\d* failed=0\r?$') 'checks= must be non-zero with no failures'
+$run1CheckCountMatch = [regex]::Match($run1Out, '(?m)^\[gate\] cases=\d+/\d+ checks=(\d+) failed=(\d+)\r?$')
 $run1CheckCount = -1
 if ($run1CheckCountMatch.Success) { $run1CheckCount = [int]$run1CheckCountMatch.Groups[1].Value }
 
@@ -147,7 +147,7 @@ Add-TestCheck 'run1.case_projects_disposed' ((-not (Test-Path -LiteralPath $case
 $run4Root = Join-Path $OutRoot 'run4'
 Write-Output ''
 Write-Output '[test] run 4: same case set with -KeepArtifacts (control leg for the check set)'
-$run4 = Invoke-Gate (@('-Only', $PairCases, '-WorkRoot', $run4Root, '-KeepArtifacts') + $CommonArguments)
+$run4 = Invoke-Gate (@('-Only', $PairCases, '-AllowPartial', '-WorkRoot', $run4Root, '-KeepArtifacts') + $CommonArguments)
 $run4Out = $run4.Output
 [System.IO.File]::WriteAllText((Join-Path $OutRoot 'run4.log'), $run4Out, (New-Object System.Text.UTF8Encoding($false)))
 
@@ -182,8 +182,8 @@ Add-TestCheck 'run5.passing_case_disposed' (-not (Test-Path -LiteralPath (Join-P
 # ---- run 6: a passing run removes its work root by default.
 $run6Root = Join-Path $OutRoot 'run6'
 Write-Output ''
-Write-Output '[test] run 6: -Only protected_success with no keep switch (work root must be removed)'
-$run6 = Invoke-Gate (@('-Only', 'protected_success', '-WorkRoot', $run6Root) + $CommonArguments)
+Write-Output '[test] run 6: full passing run with no keep switch (work root must be removed)'
+$run6 = Invoke-Gate (@('-WorkRoot', $run6Root) + $CommonArguments)
 $run6Out = $run6.Output
 
 Add-TestCheck 'run6.exit_zero' ($run6.ExitCode -eq 0) ('exit=' + $run6.ExitCode)
@@ -193,8 +193,8 @@ Add-TestCheck 'run6.work_root_removed' (-not (Test-Path -LiteralPath $run6Root))
 # ---- run 7: -Cleanup is a compatibility no-op and must not prevent the removal.
 $run7Root = Join-Path $OutRoot 'run7'
 Write-Output ''
-Write-Output '[test] run 7: -Only protected_success -Cleanup (the switch must not keep the work root)'
-$run7 = Invoke-Gate (@('-Only', 'protected_success', '-WorkRoot', $run7Root, '-Cleanup') + $CommonArguments)
+Write-Output '[test] run 7: full passing run with -Cleanup (the switch must not keep the work root)'
+$run7 = Invoke-Gate (@('-WorkRoot', $run7Root, '-Cleanup') + $CommonArguments)
 $run7Out = $run7.Output
 
 Add-TestCheck 'run7.exit_zero' ($run7.ExitCode -eq 0) ('exit=' + $run7.ExitCode)

@@ -40,6 +40,7 @@
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/os.hpp>
+#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rd_texture_format.hpp>
 #include <godot_cpp/classes/rd_texture_view.hpp>
 #include <godot_cpp/classes/ref.hpp>
@@ -465,6 +466,49 @@ GDEX_TEST_T(subresource, gpu_oversized_per_mip_requests, TAG_INTEGRATION | TAG_S
     godot::RenderingDevice *rd = godot::RenderingServer::get_singleton()->get_rendering_device();
     if (rd == nullptr) {
         GDEX_SKIP("RenderingDevice unavailable");
+    }
+    // Mip 0 of a 5000x5000 RGBA8 texture is ~95.4 MiB, which exceeds the 32 MiB
+    // default staging buffer (and the 64 MiB low-VRAM auto-tune cap on 4 GiB GPUs);
+    // raise staging to 128 MiB with low-VRAM auto-tune disabled for this test.
+    const int64_t prev_staging_mb = (int64_t)ds_ctx->call("get_staging_buffer_size_mb");
+    const bool prev_low_vram_tune = (bool)ds_ctx->call("get_auto_tune_for_low_vram_gpu");
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    const bool had_staging = ps != nullptr && ps->has_setting("dsgd_extension/staging_buffer_size_mb");
+    const godot::Variant prev_staging_setting = had_staging
+            ? ps->get_setting("dsgd_extension/staging_buffer_size_mb")
+            : godot::Variant();
+    const bool had_low_vram = ps != nullptr && ps->has_setting("dsgd_extension/auto_tune_for_low_vram_gpu");
+    const godot::Variant prev_low_vram_setting = had_low_vram
+            ? ps->get_setting("dsgd_extension/auto_tune_for_low_vram_gpu")
+            : godot::Variant();
+    ctx.add_teardown([ps, ds_ctx, prev_staging_mb, prev_low_vram_tune, had_staging, prev_staging_setting, had_low_vram, prev_low_vram_setting]() {
+        if (ds_ctx != nullptr) {
+            ds_ctx->call("shutdown_ds");
+            ds_ctx->call("set_staging_buffer_size_mb", prev_staging_mb);
+            ds_ctx->call("set_auto_tune_for_low_vram_gpu", prev_low_vram_tune);
+        }
+        if (ps != nullptr) {
+            if (had_staging) {
+                ps->set_setting("dsgd_extension/staging_buffer_size_mb", prev_staging_setting);
+            } else {
+                ps->clear("dsgd_extension/staging_buffer_size_mb");
+            }
+            if (had_low_vram) {
+                ps->set_setting("dsgd_extension/auto_tune_for_low_vram_gpu", prev_low_vram_setting);
+            } else {
+                ps->clear("dsgd_extension/auto_tune_for_low_vram_gpu");
+            }
+        }
+    });
+    if (ps != nullptr) {
+        ps->set_setting("dsgd_extension/staging_buffer_size_mb", 128);
+        ps->set_setting("dsgd_extension/auto_tune_for_low_vram_gpu", false);
+    }
+    ds_ctx->call("set_staging_buffer_size_mb", 128);
+    ds_ctx->call("set_auto_tune_for_low_vram_gpu", false);
+    ds_ctx->call("shutdown_ds");
+    if (!(bool)ds_ctx->call("initialize_ds") || !(bool)ds_ctx->call("is_d3d12_backend")) {
+        GDEX_SKIP("D3D12 DirectStorage backend unavailable after staging re-init");
     }
     godot::Ref<godot::RDTextureFormat> fmt;
     fmt.instantiate();

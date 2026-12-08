@@ -128,14 +128,14 @@ function Get-BannerSource {
 # ---- 1: the environment variable is consulted and announced.
 Write-Output ''
 Write-Output '[test] run 1: $env:DSPKG_KEYED_TEMPLATE=<real>, no -KeyedTemplate'
-$run1 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-WorkRoot', (Join-Path $OutRoot 'run1')) -Environment @{ DSPKG_KEYED_TEMPLATE = $RealTemplate }
+$run1 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-AllowPartial', '-WorkRoot', (Join-Path $OutRoot 'run1')) -Environment @{ DSPKG_KEYED_TEMPLATE = $RealTemplate }
 $banner1 = Get-BannerSource $run1.Output
 Add-TestCheck 'run1.exit_zero' ($run1.ExitCode -eq 0) ('exit=' + $run1.ExitCode)
 Add-TestCheck 'run1.banner_names_environment_path' ((Get-NormalisedPath $banner1.Path) -eq (Get-NormalisedPath $RealTemplate)) ('banner=' + $banner1.Path + ' expected=' + $RealTemplate)
 Add-TestCheck 'run1.banner_source_environment' ($banner1.Source -eq 'environment') ('source=' + $banner1.Source)
-Add-TestCheck 'run1.result_pass' ($run1.Output -match '(?m)^\[gate\] RESULT PASS ') 'RESULT PASS must be printed'
+Add-TestCheck 'run1.result_pass' ($run1.Output -match '(?m)^\[gate\] RESULT PARTIAL ') 'RESULT PARTIAL must be printed'
 Add-TestCheck 'run1.no_not_covered' ($run1.Output -match '(?m)^not_covered=none\r?$') 'the protected case must be covered'
-Add-TestCheck 'run1.checks_recorded' ($run1.Output -match '(?m)^\[gate\] checks=[1-9]\d* failed=0\r?$') 'a covered protected case records checks'
+Add-TestCheck 'run1.checks_recorded' ($run1.Output -match '(?m)^\[gate\] cases=\d+/\d+ checks=[1-9]\d* failed=0\r?$') 'a covered protected case records checks'
 
 # ---- 2: a bad environment value is fatal, before any case runs.
 Write-Output ''
@@ -156,7 +156,7 @@ Add-TestCheck 'run3.no_result_pass' (-not ($run3.Output -match '(?m)^\[gate\] RE
 # ---- 4: an argument outranks the environment and keeps its degrade semantics.
 Write-Output ''
 Write-Output '[test] run 4: -KeyedTemplate <missing> with $env:DSPKG_KEYED_TEMPLATE=<real>'
-$run4 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-WorkRoot', (Join-Path $OutRoot 'run4'), '-KeyedTemplate', $MissingTemplate) -Environment @{ DSPKG_KEYED_TEMPLATE = $RealTemplate }
+$run4 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-AllowPartial', '-WorkRoot', (Join-Path $OutRoot 'run4'), '-KeyedTemplate', $MissingTemplate) -Environment @{ DSPKG_KEYED_TEMPLATE = $RealTemplate }
 Add-TestCheck 'run4.exit_zero' ($run4.ExitCode -eq 0) ('exit=' + $run4.ExitCode)
 Add-TestCheck 'run4.parameter_wins' ($run4.Output -match ('(?m)^\[gate\] keyed_template=unavailable \(keyed release template missing: ' + [regex]::Escape($MissingTemplate) + '\)')) 'the banner must name the argument, not the environment value'
 Add-TestCheck 'run4.parameter_still_degrades' ($run4.Output -match '(?m)^not_covered=protected_success \(keyed release template missing: ') 'an explicitly missing parameter must still become a coverage gap'
@@ -164,25 +164,25 @@ Add-TestCheck 'run4.parameter_still_degrades' ($run4.Output -match '(?m)^not_cov
 # ---- 5: the workspace .env participates.
 Write-Output ''
 Write-Output '[test] run 5: -EnvFilePath <fixture> naming the real template, process environment cleared'
-$run5 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-WorkRoot', (Join-Path $OutRoot 'run5'), '-EnvFilePath', $EnvReal) -Environment @{}
+$run5 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-AllowPartial', '-WorkRoot', (Join-Path $OutRoot 'run5'), '-EnvFilePath', $EnvReal) -Environment @{}
 $banner5 = Get-BannerSource $run5.Output
 Add-TestCheck 'run5.exit_zero' ($run5.ExitCode -eq 0) ('exit=' + $run5.ExitCode)
 Add-TestCheck 'run5.banner_names_env_file_path' ((Get-NormalisedPath $banner5.Path) -eq (Get-NormalisedPath $RealTemplate)) ('banner=' + $banner5.Path)
 Add-TestCheck 'run5.banner_source_env_file' ($banner5.Source -eq '.env') ('source=' + $banner5.Source)
-Add-TestCheck 'run5.result_pass' ($run5.Output -match '(?m)^\[gate\] RESULT PASS ') 'RESULT PASS must be printed'
+Add-TestCheck 'run5.result_pass' ($run5.Output -match '(?m)^\[gate\] RESULT PARTIAL ') 'RESULT PARTIAL must be printed'
 
 # ---- 6: an empty .env value counts as unset.
 Write-Output ''
 Write-Output '[test] run 6: -EnvFilePath <fixture with DSPKG_KEYED_TEMPLATE=> and no process environment'
-$run6 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-WorkRoot', (Join-Path $OutRoot 'run6'), '-EnvFilePath', $EnvEmpty) -Environment @{}
+$run6 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-AllowPartial', '-WorkRoot', (Join-Path $OutRoot 'run6'), '-EnvFilePath', $EnvEmpty) -Environment @{}
 Add-TestCheck 'run6.no_input_failure' (-not ($run6.Output -match '(?m)^\[gate\] RESULT FAIL input ')) 'an empty value is unset, not a bad input'
-Add-TestCheck 'run6.banner_names_built_in_default' ($run6.Output -match '(?m)^\[gate\] keyed_template=unavailable \(keyed release template missing: .*test_keyed_template_release') 'the built-in default must be used'
+Add-TestCheck 'run6.banner_names_built_in_default' ($run6.Output -match '(?m)^\[gate\] keyed_template=(?:unavailable \(keyed release template missing: .*test_keyed_template_release|.*test_keyed_template_release.* \(source=default\))') 'the built-in default must be used'
 Add-TestCheck 'run6.exit_zero' ($run6.ExitCode -eq 0) ('exit=' + $run6.ExitCode)
 
 # ---- 7: the existing validator still owns the hex rule.
 Write-Output ''
 Write-Output '[test] run 7: real template with a 63-hex key file'
-$run7 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-WorkRoot', (Join-Path $OutRoot 'run7'), '-KeyedTemplate', $RealTemplate, '-KeyFile', $ShortKey) -Environment @{}
+$run7 = Invoke-Gate -GateArguments @('-Only', 'protected_success', '-AllowPartial', '-WorkRoot', (Join-Path $OutRoot 'run7'), '-KeyedTemplate', $RealTemplate, '-KeyFile', $ShortKey) -Environment @{}
 Add-TestCheck 'run7.exit_zero' ($run7.ExitCode -eq 0) ('exit=' + $run7.ExitCode)
 Add-TestCheck 'run7.hex_rule_reported' ($run7.Output -match '(?m)^not_covered=protected_success \(template key is not 64 hex characters\)') 'the validator, not the resolver, must own the hex rule'
 
