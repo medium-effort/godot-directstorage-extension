@@ -158,8 +158,8 @@ copies nothing and the exported game has no runtime beside the executable.
   This is also why the plugin does not parse the manifest or keep a per-build flag: the installed
   manifest variant is not observable at export time, and a flag would drift from the file it describes.
 - **Source** is `addons/directstorage_accelerator/bin/<arch>/` (`x64`, or `arm64` when the export
-  features contain `arm64`); **destination** is the export directory, flat, which is where
-  `OS_Windows::open_dynamic_library()` resolves the bare file name.
+  features contain `arm64`), where Runtime Manager also stages versioned downloads under `bin/.versions/<version>/<arch>/`; **destination** is the export directory, flat, which is where
+  `OS_Windows::open_dynamic_library()` resolves the bare file name. For Asset Store distribution, `python3 tools/pack_addon.py --target asset-store` strips `bin/`, `[dependencies]`, and `.gitignore` from the zip, while standard builds ship `dsgd_64*.dll` (Windows x64), `dsgd_arm64*.dll` (Windows ARM64), `libdsgd_64*.so` (Linux x86_64), and `libdsgd_64*.dylib` (macOS) in `bin/`.
 - **An existing file is never rewritten.** The engine's copy may be code-signed (`sign_shared_object()`
   runs on every shared object), and replacing it with the unsigned source would drop the signature.
 - **A missing source is a warning**, because the extension loads without the runtime and falls back to
@@ -224,7 +224,9 @@ Custom build tools and benchmark generators instantiate `DSPkg` directly (`creat
 | `set_bin_packing_enabled(bool)` | `false` | Enables bin-packed payload layout. |
 | `set_payload_dedup_enabled(bool)` | `false` | Deduplicates identical payloads across staged entries (for example logical `.png` and `.dstex` alias entries pointing to the same source). |
 | `set_consume_sources_enabled(bool)` | `false` | Opt-in: unlinks each source `.dstex` after streaming it during `finalize()`, keeping peak disk usage around 1.0x instead of 2.0x. On a failed `finalize()`, the partial archive is removed, but already-consumed sources are **not** restored - enable only for regeneratable build/benchmark outputs. |
-| `set_repack_uncompressed(bool)` | `false` | Repacks GDeflate payloads uncompressed (`NONE`, forces a v5 archive). |
+| `set_repack_uncompressed(bool)` | `false` | Legacy boolean fallback; prefer `set_repack_compression_format(format, level)`. |
+| `set_repack_compression_format(format, level)` | `GDEFLATE`, `3` | Repacks payloads on export (`NONE=0`, `GDEFLATE=1`, `ZSTD=2`; levels `1-19`, clamped to `12` for GDeflate). Driven by `dsgd_extension/export_texture_compression` (defaults to `0` Keep Source on Windows, `2` Zstd on Linux/macOS) and `dsgd_extension/texture_recompress_level`. |
+| `set_scene_dependencies(deps)` | `{}` | Writes the v5 prebuilt O(1) scene-dependency index (`_populate_scene_dependencies()` in `ds_export_plugin.gd`, which also enables `set_payload_dedup_enabled(true)`). |
 
 ---
 

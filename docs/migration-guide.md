@@ -23,7 +23,9 @@ In the Godot editor menu, open:
 
 **Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**
 
-When the dialog opens, it automatically scans `res://` for supported source images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, `.dds`).
+When the dialog opens, it automatically scans `res://` for supported source images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, `.dds`, `.exr`).
+
+For `.exr` LightmapGI atlases (or existing `.ctexarray` sidecars), the scanner detects layered lightmap textures and migrates them to the **DirectStorage Texture2DArray** (`directstorage_texture_2d_array`) importer while preserving their slice grid and resource UID.
 
 For `.dds` files, the scanner checks the DDS header and pixel format up front:
 - **Compatible 2D `.dds` files** (uncompressed RGBA/RGB/RG/R or S3TC/BPTC block-compressed) are marked **Adopt** and migrate cleanly (using DDS passthrough when compressed).

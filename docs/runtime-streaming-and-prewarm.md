@@ -102,7 +102,7 @@ var tag: int = DSPreloader.prewarm_gpu_async(
 DSRuntime.set_background_pacing(false)
 ```
 
-- With `set_background_pacing(true)`, `DSRuntime` gates GPU chunk pumping on in-flight request completion, uses VSync/`Engine.max_fps`-aware frame-headroom thresholds, and runs an AIMD-paced CPU/RAM pump.
+- With `set_background_pacing(true)`, `DSRuntime` drives an adaptive sliding GPU window (`DSStreamDriver::step_gpu_window`), gates `pump_gpu_prewarm()` with a 4-chunk posted cap (and a `<= 4096 MiB` discrete GPU guardrail capped at 1 chunk, or 2 when warm), uses VSync/`Engine.max_fps`-aware frame-headroom thresholds, and runs an AIMD-paced CPU/RAM pump. Both 2D and multi-layer `2D_ARRAY` `.dstex` textures (including `BC6H` HDR textures and `LightmapGI` atlases) are eligible for GPU prewarm.
 - When GPU prewarm is unavailable and background pacing is active, `DSRuntime.start_scene_prewarm()` automatically selects `DSTextureCache.prewarm_cpu_paced_async(deps)`. Manual callers can also call `DSTextureCache.prewarm_cpu_paced_async(deps)` directly (remembering to call `DSRuntime.track_prewarm(tag)` if progress signals are needed).
 
 ### Per-Device Streaming Presets
@@ -154,12 +154,12 @@ var health: Dictionary = DSRuntime.get_streaming_health()
 
 `streaming_pressure_changed` fires only when the adaptive slice label changes between `"warm"`, `"mild"`, and `"heavy"`, never per frame. `get_streaming_health()` returns a fresh dictionary with `label`, `ema_ms`, `baseline_ms`, `warm`, `mild`, `heavy`, `background_pacing`, `profile`, `gpu_decompression_enabled`, and `frame_window`. Treat it as a pull snapshot for a HUD timer (roughly once per second), not a per-frame poll. `frame_window` is empty on extension builds without `DSProfiler.get_frame_window_stats()`. VRAM/UMA signals still govern cache and staging limits, and the extension never changes `disable_gpu_decompression` on the game's behalf. The per-frame slice, AIMD and task state lives in the native `DSContext` stream coordinator; `DSRuntime` forwards one `tick_stream()` call per frame and emits Godot signals only on real transitions. `get_slice_stats()` and `get_streaming_health()` keep their existing keys and read from that native state.
 
-### Off-Thread Discovery & Archive TOC Fast Path (`WorkerThreadPool` + `extra_scan_dirs`)
+### Off-Thread Discovery & Archive Fast Paths (`WorkerThreadPool`, v5 Scene Index, `extra_scan_dirs`)
 
 On large scenes, `DSPreloader.collect_scene_textures()` and native prewarm enqueuing can hitch Frame 1/2 if run synchronously on the main thread:
 
 - **Offload collection to `WorkerThreadPool`**: run `DSPreloader.collect_scene_textures(...)` inside `WorkerThreadPool.add_task(...)` and poll `is_task_completed()` per frame before starting the prewarm. `DSRuntime.start_scene_prewarm()` already offloads the native prewarm enqueue step onto `WorkerThreadPool` automatically; if you call `DSTextureCache.prewarm_gpu_async()` / `prewarm_async()` on a worker thread yourself, keep `DSRuntime.track_prewarm(tag)` on the main thread.
-- **Pass `extra_scan_dirs` for the `.dspkg` TOC fast path**: in exported builds (or when `dsgd_extension/force_archive_resolution` is enabled), passing non-empty `extra_scan_dirs` lets `collect_scene_textures()` scan the open `DSPkg` table of contents directly in under 0.5 ms instead of a 100+ ms recursive `ResourceLoader.get_dependencies()` walk. On v3+ archives, `as_image_texture` exclusion flags are read straight from the TOC with zero `.import` disk reads. (`dsgd_extension/skip_archive_import_check = true` bypasses the exclusion check for legacy v1/v2 archives when no excluded imports exist.)
+- **v5 prebuilt scene-dependency index & `extra_scan_dirs` TOC fast path**: in exported builds (or when `dsgd_extension/force_archive_resolution` is enabled), v5 archives ship a prebuilt O(1) scene-dependency index (`DSPkg.has_scene_dependencies()` / `get_scene_dependencies()`) that resolves a scene's `.dstex` dependencies without `extra_scan_dirs`. Passing non-empty `extra_scan_dirs` merges the Tier 1 index with a Tier 2 scan of the open `DSPkg` table of contents in under 0.5 ms instead of a 100+ ms recursive `ResourceLoader.get_dependencies()` walk. On v3+ archives, `as_image_texture` exclusion flags are read straight from the TOC with zero `.import` disk reads. (`dsgd_extension/skip_archive_import_check = true` bypasses the exclusion check for legacy v1/v2 archives when no excluded imports exist.)
 
 ### Speculative Preloading, Tag Adoption & Cancellation
 
@@ -175,7 +175,7 @@ For live menus or hub worlds that speculatively preload the next level:
 
 `DSPreloader` drives the streaming queue and reports its state; it deliberately does not make policy decisions for the game.
 
-- **Residency is intentional.** `DSTextureCache` keeps prewarmed textures resident after a scene swap, so memory staying high (roughly one level's worth of textures) is the cache working, not a leak. Resident entries load again with no disk read.
+- **Residency is intentional.** `DSTextureCache` keeps prewarmed textures resident after a scene swap, so memory staying high (roughly one level's worth of textures) is the cache working, not a leak. Resident entries load again with no disk read. Set `dsgd_extension/texture_cache_max_vram_mb` (`0` = disabled, never auto-tuned) if you want an explicit VRAM byte budget in addition to `texture_cache_max_entries`.
 - **Releasing a level's GPU resources is the game's job.** Drop the references the scene held (`PackedScene` and node references), `queue_free()` the old scene, wait for `process_frame` plus `RenderingServer.frame_post_draw`, and then call `DSTextureCache.clear_unused()`; entries that still have a live reference are kept. Judge the result by whether you are still hitting your session's own best throughput, not by a fixed millisecond budget - the same byte count is cheap with memory headroom and slow when the system is paging.
 - **The addon will not warn you about scene teardown.** A slow quit is the engine freeing the scene graph plus the driver releasing memory; `DSPreloader` does not watch for it and emits nothing. Do not wait for a warning that will never come.
 - **Eviction granularity is per call, not per microsecond.** There is no `clear_unused_budget()`, and none is planned: the call itself is not where the time goes. To spread the cost, release references in stages and call `clear_unused()` after each stage.
@@ -234,18 +234,18 @@ DirectStorage requires destination textures to be in the D3D12 `COMMON` state. G
 
 ### Export Packaging & Runtime Archive Discovery
 
-During export, [`ds_export_plugin.gd`](../project/addons/directstorage_accelerator/scripts/ds_export_plugin.gd) intercepts `.dstex`-backed textures, indexes each entry under both its logical `res://` path and its `.godot/imported/*.dstex` remap path, calls `skip()` to strip texture payloads from the `.pck` (while preserving `.import` files), aligns multi-mip payloads to 512-byte D3D12 boundaries, and writes `textures.dspkg` beside the exported executable.
+During export, [`ds_export_plugin.gd`](../project/addons/directstorage_accelerator/scripts/ds_export_plugin.gd) intercepts `.dstex`-backed textures, indexes each entry under both its logical `res://` path and its `.godot/imported/*.dstex` remap path, calls `skip()` to strip texture payloads from the `.pck` (while preserving `.import` files), aligns multi-mip payloads to 512-byte D3D12 boundaries, and writes the archive (`textures.dspkg` by default, configurable via `dsgd_extension/archive_name`) beside the exported executable.
 
-At runtime, `DSRuntime` discovers the archive (`textures.dspkg`, `res://`, or `OS.get_executable_path().get_base_dir()`) with a 64-bit archive id pairing check, and `DSResourceFormatLoader` intercepts standard `ResourceLoader.load()` and `load_threaded_request()` calls transparently. For the full export decision table, fail-closed rules, and archive layout contract, see [Export & Archive Behaviour](for_developers/export-and-archive-behaviour.md).
+At runtime, `DSRuntime` discovers the archive (`dsgd_extension/archive_name`, `res://`, or `OS.get_executable_path().get_base_dir()`) with a 64-bit archive id pairing check, and `DSResourceFormatLoader` intercepts standard `ResourceLoader.load()` and `load_threaded_request()` calls transparently. For the full export decision table, fail-closed rules, and archive layout contract, see [Export & Archive Behaviour](for_developers/export-and-archive-behaviour.md).
 
 ---
 
 ## Related Documents
 
 - [Diagnostics, Profiling & Benchmarking](diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` capability/loader diagnostics, `DSRuntime` slice telemetry, and mode-switching
-- [Benchmarks & Performance Analysis](benchmarks.md) - Measured cold-boot, background-streaming, and memory-reclaim results (`arena_v2` and `bistro`)
+- [Benchmarks & Performance Analysis](benchmarks.md) - Measured cold-boot, background-streaming, and memory-reclaim results (`arena_v2` and `bistro_v2`)
 - [Texture Import & Compression (.dstex)](import-and-compression.md) - `.dstex` workflow, GDeflate level guidance, and chunked payloads
-- [Addon Reference](../project/addons/directstorage_accelerator/README.md) - `texture_cache_enabled`, `texture_cache_max_entries`, and auto-tune settings
+- [Addon Reference](../project/addons/directstorage_accelerator/README.md) - `texture_cache_enabled`, `texture_cache_max_entries`, `texture_cache_max_vram_mb`, and auto-tune settings
 - [Custom Godot Builds](custom-godot-builds.md) - Building Godot from source with D3D12 enabled
 - [Export & Archive Behaviour](for_developers/export-and-archive-behaviour.md) - Developer internals for export packaging and archive layout
-- [Demo Project (`project/README.md`)](../project/README.md) - F5 A/B benchmark and 5-mode loading demo setup (EditorScript / headless CLI procedural asset generation)
+- [Demo Project (`project/README.md`)](../project/README.md) - F5 A/B benchmark and 7-mode loading demo setup (EditorScript / headless CLI procedural asset generation)

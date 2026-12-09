@@ -45,7 +45,7 @@ During export, the exporter automatically:
   game.exe
   game.pck
   textures.dspkg
-  dsgd_64.dll              (dsgd_64.debug.dll for debug exports)
+  dsgd_64.dll              (or dsgd_arm64.dll on ARM64; *.debug.dll for debug exports)
   dstorage.dll
   dstoragecore.dll
   dsgd_LICENSE.txt         (includes Microsoft DirectStorage notices when merge_license_files is on;
@@ -85,7 +85,7 @@ For the license reminder and the export preset's runtime validation, the runtime
 
 Defaults are tuned for typical desktop releases. Adjust the following in **Project > Export... > \<Preset\> > Options** only when your target requires it:
 
-- **Cross-platform compression (`dsgd_extension/export_texture_compression`):** Defaults to `0` (Keep Source) on Windows and `2` (Recompress to Zstd) on Linux/macOS. Values are `0` Keep Source, `1` Recompress to GDeflate, `2` Recompress to Zstd, and `3` Uncompressed. Zstd is the fastest CPU-decoding option and is fully supported by the software fallback and CPU resource loader, but Windows DirectStorage 1.3 rejects Zstd, so Windows exports should use Keep Source or GDeflate until a 1.4 runtime path exists. Explicitly uncompressed imports are never recompressed. The old `store_uncompressed_textures` boolean is hidden and only used to migrate old presets.
+- **Cross-platform compression (`dsgd_extension/export_texture_compression`, `dsgd_extension/texture_recompress_level`):** `export_texture_compression` defaults to `0` (Keep Source) on Windows and `2` (Recompress to Zstd) on Linux/macOS. Values are `0` Keep Source, `1` Recompress to GDeflate, `2` Recompress to Zstd, and `3` Uncompressed. `texture_recompress_level` (default `3`, range `1..19`; clamped to `12` when recompressing to GDeflate) controls the encoder effort. Zstd is the fastest CPU-decoding option and is fully supported by `SoftwareFallback` and the CPU resource loader, while the Win32 DirectStorage GPU path currently only supports None/GDeflate (even with DirectStorage 1.4.0 installed), so Windows exports should use Keep Source or GDeflate. Explicitly uncompressed imports are never recompressed. The old `store_uncompressed_textures` boolean is hidden and only used to migrate old presets.
 - **Steam & delta patching (`dsgd_extension/steampipe_1mb_alignment`):** Off by default. Enable it before shipping on Steam so payloads are bin-packed into 1 MiB chunks; editing one texture then only rewrites the chunks it occupies instead of shifting every payload behind it in `textures.dspkg`.
 - **Disabling archive bundling (`dsgd_extension/bundle_textures_dspkg = false`):** Skips `textures.dspkg` completely and leaves `.dstex` files inside the `.pck`, loading them through CPU decompression at runtime. Useful for quick fallback/debugging builds or A/B comparisons.
 - **License & attribution files (`include_dsgd_license_file`, `include_directstorage_license_file`, `merge_license_files`):** Enabled by default to satisfy MPL-2.0 Section 3.2(a) and Microsoft DirectStorage redistribution terms. The exporter removes and rewrites these files on every export so the directory always matches the active preset. If you disable them to display attributions in-game instead, include the MPL-2.0 license notice, the DSGD source URL (`https://github.com/medium-effort/godot-directstorage-extension`), the attributions from `THIRD_PARTY_NOTICES.txt`, and (on Windows) Microsoft's DirectStorage runtime `LICENSE.txt` and `NOTICES.txt`.

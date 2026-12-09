@@ -172,8 +172,8 @@ powershell -ExecutionPolicy Bypass -File .vscode/build_remote.ps1 -Local -Target
 
 About 6 minutes cold. This produces the two things worktrees reuse:
 
-- `godot-cpp/gen` — the generated bindings;
-- `godot-cpp/bin/libgodot-cpp.windows.*.lib` — one static library per target/dev_build variant.
+- `godot-cpp/gen` - the generated bindings (repaired additively via `robocopy` in `tools/wt_share_godot_cpp.ps1` if `gen/include` or `gen/src` drifts);
+- `godot-cpp/bin/libgodot-cpp.windows.*.lib` - one static library per target/dev_build variant (severed hardlinks are refreshed automatically by `tools/wt_share_godot_cpp.ps1` when the primary checkout relinks `godot-cpp`).
 
 Without them a worktree still works, but the bootstrap prints "primary godot-cpp/gen is not generated
 yet — skipping prebuilt sharing", the worktree's `.env` gets `GODOT_CPP_PREBUILT=0`, and that worktree
@@ -333,6 +333,7 @@ SCons itself does not evict cache entries, so `tools/scons_cache.ps1` enforces s
   builds oversubscribe; stagger them, or build sequentially when timing matters.
 - **Disk.** One built worktree with tests is about 330 MB real (plus hardlinks that cost nothing). Plan
   roughly 150 MB per editing worktree and 350 MB per built-and-tested one.
+- **Test runs (`tools/run_guard.ps1`).** `.vscode/run_gdextest_local.ps1` and `.vscode/run_d3d12_windowed.ps1` serialize same-workspace runs via `dsgd_run_<workspace_hash>`, and use the machine-wide `dsgd_run_global` mutex for full headless (`run_gdextest_local.ps1` without `-Filter`) and windowed D3D12 (`run_d3d12_windowed.ps1`) runs so parallel worktrees do not distort CPU/GPU timing (`-NoGlobalGuard` opts out; filtered headless runs stay parallel).
 - **Remote builds stay serial.** With `REMOTE_BUILD=1` every run shares one `REMOTE_DIR`, one
   "SCons succeeded" marker, and `verify_remote.ps1 -CleanOrphans` task-kills by build directory, so
   parallel remote builds corrupt each other. Parallel worktrees require local builds.

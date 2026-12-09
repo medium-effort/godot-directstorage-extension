@@ -4,7 +4,7 @@
 ## dsgd
 ### Unofficial DirectStorage Binding for Godot 4
 
-#### Up to:<br/>2.2x faster cold boots · 4.1x faster texture streaming · 1.8x smaller exported texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
+#### Up to:<br/>2.8x faster cold boots · 5.2x faster texture streaming · 1.8x smaller exported texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
 </div>
 <br/>
 
@@ -71,7 +71,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 - [Encryption Guide](docs/encryption-guide.md) - `.dspkg` archive encryption and PCK key delivery
 - [Verifying an Exported Build](docs/verifying-an-exported-build.md) - Checking exported archives, runtime DLLs, and license outputs
 - [Custom Godot Builds](docs/custom-godot-builds.md) - Building Godot from source with D3D12 enabled
-- [Demo Project (`project/README.md`)](project/README.md) - F5 A/B benchmark and 5-mode loading demo (`loading_demo_menu.tscn`, procedural asset generator setup via EditorScript or headless CLI)
+- [Demo Project (`project/README.md`)](project/README.md) - F5 A/B benchmark and 7-mode loading demo (`loading_demo_menu.tscn`, procedural asset generator setup via EditorScript or headless CLI)
 
 ### For Developers
 - [Building & Testing from Source](docs/for_developers/building-and-testing.md) - Prerequisites, DirectStorage SDK fetch, `gdextest` suites, `.env` remote builds, artifact sync, and GDExtension hot-reload
@@ -167,7 +167,7 @@ List of models used:
 ---
 
 <a id="note-1"></a>
-\* Based on median 5-iteration benchmarks (arena_v2 and bistro presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (FILE_FLAG_NO_BUFFERING) on Windows 11. Texture footprint compares .dspkg (GDeflate) against uncompressed S3TC .ctex payloads. Benchmark was done on dsgd v1.0.0. See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
+\* Based on median 5-iteration benchmarks (`arena_v2` and `bistro_v2` presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (FILE_FLAG_NO_BUFFERING) on Windows 11. Texture footprint compares .dspkg (GDeflate) against uncompressed S3TC .ctex payloads. Benchmark was done on dsgd v1.1.0 (commit `5096a86`). See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
 
 <a id="note-2"></a>
 \*\* Full DirectStorage DMA and GPU GDeflate decompression require Windows 10/11 (x64) with Godot's D3D12 renderer. The same sources and `.dspkg`/`.dstex` assets also run cross-platform on desktop (Linux, macOS, and non-D3D12 Windows) via the `SoftwareFallback` backend (multi-threaded CPU decompression). Export-time texture codec is selected per export with `dsgd_extension/export_texture_compression` (Keep Source, Recompress to GDeflate, Recompress to Zstd, Uncompressed), defaulting to Keep Source on Windows and Recompress to Zstd on Linux/macOS. Zstd is the fastest CPU-decoding option on non-DirectStorage targets; Windows exports keep source until a DirectStorage 1.4 runtime path exists.

@@ -23,7 +23,7 @@ Require exactly one line of the form:
 DSPKG_BOOT status=ok mode=protected entries=<n> key_id=<16 hex>
 ```
 
-Then scan the pack that ships next to it:
+Then scan the pack that ships next to it (or pass the exported `.exe` directly for an embedded-PCK build):
 
 ```powershell
 godot --headless --path <your-project> --script res://addons/directstorage_accelerator/tools/dspkg_pack_scan.gd -- --pack "<export-dir>/game.pck"

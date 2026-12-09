@@ -1,6 +1,6 @@
 # Benchmarks & Performance Analysis
 
-This document summarizes the measured benchmark results behind the headline claims in the [repository README](../README.md), using two 5-iteration exported release runs (`arena_v2` and `bistro`, `2track` suite, captured 2026-11-24).
+This document summarizes the measured benchmark results behind the headline claims in the [repository README](../README.md), using two 5-iteration exported release runs (`arena_v2` captured 2026-12-09 and `bistro_v2` captured 2026-12-08, `2track` suite, `api_line=1.1`).
 
 > [!NOTE]
 > The standalone `dsgd-benchmark` harness repository used to generate these reports is currently a work in progress and will be published separately later.
@@ -11,11 +11,11 @@ This document summarizes the measured benchmark results behind the headline clai
 
 | Headline Claim | Measured Baseline | Measured DirectStorage (GPU GDeflate) | Ratio | Preset & Metric |
 | :--- | ---: | ---: | :---: | :--- |
-| **Up to 2.2x faster cold boots** | `2384.8 ms` (Stock Vanilla) | `1051.0 ms` | **2.27x** | `arena_v2` Flow 1 True Cold Boot (`1.74x` vs. Tuned 16-Thread Vanilla at `1823.8 ms`) |
-| **Up to 4.1x faster texture streaming** | `353.5 MiB/s` (Stock Vanilla) | `1474.4 MiB/s` (`2115.4 MiB/s` DS Batch) | **4.17x** | `bistro` Flow 1 Phase 2 Logical Throughput (`1.85x` vs. Tuned Vanilla at `797.7 MiB/s`) |
-| **Up to 1.8x smaller exported texture footprint** | `917.4 MiB` (S3TC `.ctex`) | `500.9 MiB` (`textures.dspkg`) | **1.83x** | `bistro` `main` (274 textures; `zone_b` 136 textures: `485.3 -> 242.1 MiB`, `2.00x` smaller) |
+| **Up to 2.8x faster cold boots** | `2502.7 ms` (Stock Vanilla) | `879.7 ms` | **2.85x** | `arena_v2` Flow 1 True Cold Boot (`2.26x` vs. Tuned 16-Thread Vanilla at `1985.2 ms`) |
+| **Up to 5.2x faster texture streaming** | `368.9 MiB/s` (Stock Vanilla) | `1948.8 MiB/s` (`2063.7 MiB/s` DS Batch) | **5.28x** | `bistro_v2` Flow 1 Phase 2 Logical Throughput (`2.38x` vs. Tuned Vanilla at `819.7 MiB/s`) |
+| **Up to 1.8x smaller exported texture footprint** | `917.4 MiB` (S3TC `.ctex`) | `500.9 MiB` (`textures.dspkg`) | **1.83x** | `bistro_v2` `main` (274 textures; `zone_b` 137 textures: `485.3 -> 242.1 MiB`, `2.00x` smaller) |
 
-On `bistro`, total cold boot drops from `2669.3 ms` to `1642.5 ms` (**1.63x** vs. Stock Vanilla, **1.49x** vs. Tuned Vanilla at `2455.1 ms`). On `arena_v2`, Phase 2 logical streaming reaches `1491.3 MiB/s` (`1978.9 MiB/s` DS Batch) vs. `583.1 MiB/s` Stock (**2.56x**) and `812.8 MiB/s` Tuned (**1.83x**), and exported texture footprint shrinks from `1337.7 MiB` to `758.6 MiB` (**1.76x** smaller).
+On `bistro_v2`, total cold boot drops from `2557.3 ms` to `1314.8 ms` (**1.95x** vs. Stock Vanilla, **2.21x** vs. Tuned Vanilla at `2901.1 ms`). On `arena_v2`, Phase 2 logical streaming reaches `1940.7 MiB/s` (`1964.8 MiB/s` DS Batch) vs. `554.3 MiB/s` Stock (**3.50x**) and `751.4 MiB/s` Tuned (**2.58x**), and exported texture footprint shrinks from `1337.7 MiB` to `758.6 MiB` (**1.76x** smaller).
 
 ---
 
@@ -23,78 +23,89 @@ On `bistro`, total cold boot drops from `2669.3 ms` to `1642.5 ms` (**1.63x** vs
 
 | Item | Configuration / Value |
 | :--- | :--- |
-| **Execution & Build** | `exported_release`, `dsgd_64.dll` (`template_release`, `is_dev_build=false`, commit `f79fa1d`), Godot 4.7, 1080p exclusive fullscreen |
+| **Execution & Build** | `exported_release`, `dsgd_64.dll` (`template_release`, `is_dev_build=false`, commit `5096a86`, `api_line=1.1`), Godot 4.7, 1080p exclusive fullscreen |
 | **Extension Settings** | `staging_buffer_size_mb=64`, `queue_capacity=1024`, `texture_cache_max_entries=2048` |
 | **CPU** | 12th Gen Intel Core i3-12100F (8 logical cores) |
 | **GPU** | NVIDIA GeForce GTX 1050 Ti (4004 MiB dedicated VRAM, 16258 MiB shared, `UMA=false`, `d3d12`, GPU GDeflate `tier=2`, optimized compute queue) |
 | **Storage (`res://`)** | `C:\` NVMe SSD, NTFS, Windows BypassIO `Enabled`, `directstorage_supported=true` |
 | **Methodology** | 5 iterations per mode (median reported, min-max range shown); OS file cache purged between cold runs via `FILE_FLAG_NO_BUFFERING` (`--per-set-cleanup`) |
-| **Host Contention Caveat** | Windows Defender (`MsMpEng`) active among top processes (~532-547 MiB RAM; pre-run idle CPU 1.6%-2.1%, GPU 0.0%) |
-| **Self-Verification** | **2021 / 2021** assertions passed on both `arena_v2` and `bistro` (zero unexpected CPU fallbacks, zero draw-time PSO compilations, material texture-type validation) |
+| **Host Contention Caveat** | Windows Defender (`MsMpEng`) active among top processes (~428-616 MiB RAM; pre-run idle CPU 1.2%-1.3%, GPU 0.0%) |
+| **Self-Verification** | **2441 / 2441** assertions passed on both `arena_v2` and `bistro_v2` (zero unexpected CPU fallbacks, zero draw-time PSO compilations, material texture-type validation) |
 
 ### Datasets
 
-- **`arena_v2`**: `main` has 329 textures (`1337.7 MiB` uncompressed S3TC -> `758.6 MiB` GDeflate, calibrated ratio `1.48x-3.71x`, including 5 `Decal`/`SpotLight3D` `ImageTexture` compat assets and 682 checked material slots); `zone_b` has 93 textures (`280.3 MiB` raw -> `158.9 MiB` GDeflate). Light scene graph (`Ph 3 Bind` ~56-67 ms), so total load time is texture-I/O dominated.
-- **`bistro`**: `main` has 274 textures (`917.4 MiB` uncompressed S3TC -> `500.9 MiB` GDeflate, calibrated ratio `1.00x-369.77x`, 3284 checked material slots); `zone_b` has 136 textures (`485.3 MiB` raw -> `242.1 MiB` GDeflate). Heavy real-world geometry and material scene graph (`Ph 3 Bind` ~919-990 ms), showing how DirectStorage behaves when non-texture scene loading (loading/uploading external `.res` `ArrayMesh` geometry plus building the material/node graph) is a major share of total boot time.
+- **`arena_v2`**: `main` has 329 textures (`1337.7 MiB` uncompressed S3TC -> `758.6 MiB` GDeflate, including 5 `Decal`/`SpotLight3D` `ImageTexture` compat assets and 682 checked material slots); `zone_b` has 93 textures (`280.3 MiB` raw -> `158.9 MiB` GDeflate). Light scene graph (`Ph 3 Bind` ~65-100 ms), so total load time is texture-I/O dominated.
+- **`bistro_v2`**: `main` has 274 textures (`917.4 MiB` uncompressed S3TC -> `500.9 MiB` GDeflate, 3284 checked material slots); `zone_b` has 137 textures (`485.3 MiB` raw -> `242.1 MiB` GDeflate). Heavy real-world geometry and material scene graph (`Ph 3 Bind` ~725-947 ms), showing how DirectStorage behaves when non-texture scene loading (loading/uploading external `.res` `ArrayMesh` geometry plus building the material/node graph) is a major share of total boot time.
+
+### Reading the Tables & Terminology
+
+- **Load Phases**: `Ph 1 Disc` = dependency discovery (`.tscn` or `.dspkg` TOC scan); `Ph 2 Stream` = texture I/O, decompression, and upload (`Vanilla Stock` also parses the `.tscn` in `Ph 2`, leaving `Ph 1` and `Ph 3` near `0 ms`); `Ph 3 Bind` = loading the `.tscn`/`.res` meshes and binding prewarmed textures; `Ph 4 Inst+PSO` = scene instantiation and initial draw/PSO setup.
+- **Modes & Baselines**: `Vanilla Stock` (`Mode 1`) uses standard `ResourceLoader.load_threaded_request()` on the `.tscn` with Godot's weak `ResourceCache`. `Vanilla Tuned` (`Mode 2`) is a best-effort GDScript baseline using 16-thread `load_threaded_request()` texture prewarming plus a strong reference cache. `DS CPU Fallback` (`Mode 3`) uses `SoftwareFallback`; `DS RAM/UMA` (`Mode 4`) uses DirectStorage to stage into system RAM (`ImageTexture`); `DS GPU` (`Mode 5`) streams directly into `Texture2DRD` VRAM.
+- **Tracks (`T1` / `T2`)**: `T1` (Track 1) uses uncompressed S3TC payloads (`0%` compression, equal disk size) to isolate I/O and transport; `T2` (Track 2) compresses `.dspkg` payloads with GDeflate or Zstd.
+- **Throughput**: `Ph 2 Logical (MiB/s)` = uncompressed S3TC payload divided by `Ph 2 Stream` wall time (end-to-end effective speed); `DS Batch (MiB/s)` = native DirectStorage queue/decompression throughput reported by `DSProfiler`.
+- **Background Streaming Columns**: `Slices (W/M/H)` = `DSRuntime` adaptive pacing frames classified as **W**arm / **M**ild / **H**eavy; `B1 Stream / B2 Inst` = worst frame spike during background streaming vs. main-thread scene instantiation; `Dropped` = frames exceeding the 60 Hz budget (`16.6 ms` uncapped in B1, `18.3 ms` paced in B2).
+- **Other Shorthand**: `compat` = `ImageTexture` compatibility assets required by `Decal`/`SpotLight3D`; `RID Drain` = waiting for `RenderingDevice` to free evicted GPU texture RIDs; `api_line=1.1` = benchmark harness API version.
 
 ---
 
 ## 3. Cold Boot & Size vs. Speed Comparison (Flow 1: OS Cache Purged)
 
-Track 1 uses uncompressed S3TC payloads (`0%` compression, equal disk size) to isolate pure I/O and transport differences. Track 2 compresses `.dspkg` payloads with GDeflate.
+Track 1 uses uncompressed S3TC payloads (`0%` compression, equal disk size) to isolate pure I/O and transport differences. Track 2 compresses `.dspkg` payloads with GDeflate or Zstd (CPU Fallback Zstd).
 
 ### `arena_v2` Cold Boot (5-Iteration Median)
 
 | Pipeline | Disk (MiB) | Size vs. Vanilla | Ph 1 Disc (ms) | Ph 2 Stream (ms) | Ph 3 Bind (ms) | Ph 4 Inst+PSO (ms) | Total (ms) | Ph 2 Logical (MiB/s) | DS Batch (MiB/s) | vs. Vanilla Stock |
 | :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| T1 Vanilla Stock (`load_threaded_request`, `.ctex`) | 1337.7 | 1.00x | 0.0 | 2294.0 | 0.0 | 90.8 | 2384.8 (2312.6-2754.4) | 583.1 | - | 1.00x |
-| T1 Vanilla Tuned (16-Thread + Cache, `.ctex`) | 1337.7 | 1.00x | 23.3 | 1645.7 | 58.3 | 96.5 | 1823.8 (1821.8-1825.2) | 812.8 | - | 1.31x |
-| T1 DS CPU Fallback (`SoftwareFallback`, Raw) | 1339.0 | 1.00x | 4.7 | 1139.7 | 64.8 | 90.5 | 1299.7 (1292.3-1314.1) | 1173.7 | 1262.1 | 1.83x |
-| T1 DS RAM/UMA (D3D12 Queue -> CPU, Raw) | 1339.0 | 1.00x | 3.9 | 1226.3 | 56.1 | 93.9 | 1380.1 (1374.1-1396.9) | 1090.8 | 1182.3 | 1.73x |
-| T1 DS GPU Raw (DirectStorage DMA, Raw) | 1339.0 | 1.00x | 3.7 | 1136.3 | 64.7 | 87.7 | 1292.2 (1288.1-1424.6) | 1177.3 | 1192.8 | 1.85x |
-| T2 DS CPU Fallback (`SoftwareFallback`, GDeflate) | 758.6 | 1.76x smaller | 3.3 | 1538.1 | 66.5 | 90.4 | 1698.2 (1682.7-1741.3) | 869.7 | 1084.0 | 1.40x |
-| T2 DS RAM/UMA (D3D12 Queue + CPU GDeflate) | 758.6 | 1.76x smaller | 2.8 | 1686.2 | 56.0 | 92.8 | 1837.7 (1671.0-1966.7) | 793.3 | 1240.6 | 1.30x |
-| **T2 DS GPU GDeflate (DirectStorage DMA + Compute)** | **758.6** | **1.76x smaller** | **3.4** | **897.0** | **57.9** | **92.8** | **1051.0 (1036.8-1053.4)** | **1491.3** | **1978.9** | **2.27x** |
+| T1 Vanilla Stock (`load_threaded_request`, `.ctex`) | 1337.7 | 1.00x | 0.0 | 2413.4 | 0.0 | 89.3 | 2502.7 (2486.7-2557.4) | 554.3 | - | 1.00x |
+| T1 Vanilla Tuned (16-Thread + Cache, `.ctex`) | 1337.7 | 1.00x | 42.8 | 1780.3 | 64.6 | 97.6 | 1985.2 (1973.3-2345.3) | 751.4 | - | 1.26x |
+| T1 DS CPU Fallback (`SoftwareFallback`, Raw) | 1339.0 | 1.00x | 7.4 | 1211.0 | 87.8 | 100.0 | 1406.1 (1392.4-2653.3) | 1104.6 | 1175.7 | 1.78x |
+| T1 DS RAM/UMA (D3D12 Queue -> CPU, Raw) | 1339.0 | 1.00x | 7.8 | 1232.8 | 78.0 | 95.0 | 1413.7 (1408.5-1421.3) | 1085.1 | 1176.3 | 1.77x |
+| T1 DS GPU Raw (DirectStorage DMA, Raw) | 1339.0 | 1.00x | 7.7 | 1136.9 | 70.3 | 93.1 | 1308.0 (1302.0-1327.5) | 1176.6 | 1190.3 | 1.91x |
+| T2 DS CPU Fallback (`SoftwareFallback`, GDeflate) | 758.6 | 1.76x smaller | 7.6 | 1355.3 | 99.3 | 91.0 | 1553.3 (1548.3-1651.2) | 987.0 | 1050.8 | 1.61x |
+| T2 DS CPU Fallback (`SoftwareFallback`, Zstd) | 758.6 | 1.76x smaller | 7.2 | 690.3 | 99.8 | 94.6 | 891.9 (881.1-898.8) | 1937.8 | 3294.5 | 2.81x |
+| T2 DS RAM/UMA (D3D12 Queue + CPU GDeflate) | 758.6 | 1.76x smaller | 7.7 | 1522.1 | 87.0 | 90.8 | 1707.7 (1645.3-1758.7) | 878.8 | 1102.9 | 1.47x |
+| **T2 DS GPU GDeflate (DirectStorage DMA + Compute)** | **758.6** | **1.76x smaller** | **7.6** | **689.3** | **94.1** | **88.8** | **879.7 (873.0-882.9)** | **1940.7** | **1964.8** | **2.85x** |
 
-### `bistro` Cold Boot (5-Iteration Median)
+### `bistro_v2` Cold Boot (5-Iteration Median)
 
 | Pipeline | Disk (MiB) | Size vs. Vanilla | Ph 1 Disc (ms) | Ph 2 Stream (ms) | Ph 3 Bind (ms) | Ph 4 Inst+PSO (ms) | Total (ms) | Ph 2 Logical (MiB/s) | DS Batch (MiB/s) | vs. Vanilla Stock |
 | :--- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| T1 Vanilla Stock (`load_threaded_request`, `.ctex`) | 917.4 | 1.00x | 0.0 | 2595.2 | 0.1 | 74.1 | 2669.3 (2637.7-2848.3) | 353.5 | - | 1.00x |
-| T1 Vanilla Tuned (16-Thread + Cache, `.ctex`) | 917.4 | 1.00x | 311.4 | 1150.0 | 918.8 | 74.9 | 2455.1 (2337.0-2537.3) | 797.7 | - | 1.09x |
-| T1 DS CPU Fallback (`SoftwareFallback`, Raw) | 918.3 | 1.00x | 3.4 | 771.9 | 949.9 | 71.7 | 1796.9 (1712.7-1891.3) | 1188.5 | 1298.5 | 1.49x |
-| T1 DS RAM/UMA (D3D12 Queue -> CPU, Raw) | 918.3 | 1.00x | 3.4 | 844.9 | 946.5 | 72.5 | 1867.3 (1763.9-1978.8) | 1085.8 | 1105.8 | 1.43x |
-| T1 DS GPU Raw (DirectStorage DMA, Raw) | 918.3 | 1.00x | 3.8 | 797.0 | 989.7 | 70.2 | 1860.7 (1815.3-2041.2) | 1151.1 | 1173.6 | 1.43x |
-| T2 DS CPU Fallback (`SoftwareFallback`, GDeflate) | 500.9 | 1.83x smaller | 2.9 | 1295.3 | 953.0 | 72.8 | 2324.0 (2231.4-2465.1) | 708.2 | 862.3 | 1.15x |
-| T2 DS RAM/UMA (D3D12 Queue + CPU GDeflate) | 500.9 | 1.83x smaller | 2.9 | 1373.1 | 938.9 | 71.1 | 2386.0 (2315.7-3309.5) | 668.1 | 793.2 | 1.12x |
-| **T2 DS GPU GDeflate (DirectStorage DMA + Compute)** | **500.9** | **1.83x smaller** | **2.7** | **622.2** | **947.2** | **70.4** | **1642.5 (1535.9-1689.8)** | **1474.4** | **2115.4** | **1.63x** |
+| T1 Vanilla Stock (`load_threaded_request`, `.ctex`) | 917.4 | 1.00x | 0.0 | 2486.7 | 0.1 | 70.6 | 2557.3 (2550.1-2579.4) | 368.9 | - | 1.00x |
+| T1 Vanilla Tuned (16-Thread + Cache, `.ctex`) | 917.4 | 1.00x | 941.3 | 1119.1 | 764.7 | 75.9 | 2901.1 (2854.9-3020.7) | 819.7 | - | 0.88x |
+| T1 DS CPU Fallback (`SoftwareFallback`, Raw) | 918.3 | 1.00x | 10.6 | 805.1 | 912.7 | 71.3 | 1799.7 (1703.9-1896.0) | 1139.5 | 1225.3 | 1.42x |
+| T1 DS RAM/UMA (D3D12 Queue -> CPU, Raw) | 918.3 | 1.00x | 7.3 | 840.5 | 851.7 | 69.9 | 1769.4 (1670.5-1894.8) | 1091.4 | 1079.9 | 1.45x |
+| T1 DS GPU Raw (DirectStorage DMA, Raw) | 918.3 | 1.00x | 6.7 | 795.9 | 945.0 | 76.8 | 1824.3 (1695.8-2362.9) | 1152.6 | 1177.6 | 1.40x |
+| T2 DS CPU Fallback (`SoftwareFallback`, GDeflate) | 500.9 | 1.83x smaller | 7.0 | 1154.9 | 725.4 | 73.3 | 1960.6 (1931.7-1993.8) | 794.3 | 843.4 | 1.30x |
+| T2 DS CPU Fallback (`SoftwareFallback`, Zstd) | 500.9 | 1.83x smaller | 7.0 | 630.8 | 772.0 | 82.0 | 1491.8 (1382.1-2123.8) | 1454.2 | 1590.2 | 1.71x |
+| T2 DS RAM/UMA (D3D12 Queue + CPU GDeflate) | 500.9 | 1.83x smaller | 7.9 | 1178.8 | 946.8 | 72.8 | 2206.3 (2173.0-2315.8) | 778.2 | 753.5 | 1.16x |
+| **T2 DS GPU GDeflate (DirectStorage DMA + Compute)** | **500.9** | **1.83x smaller** | **6.7** | **470.7** | **766.2** | **71.1** | **1314.8 (1285.4-1569.3)** | **1948.8** | **2063.7** | **1.95x** |
 
 > [!NOTE]
 > Stock Vanilla (`load_threaded_request`) parses the `.tscn` inside `Ph 2 Stream` (leaving `Ph 3 Bind` near `0.0 ms`), so use `Total (ms)` for cross-mode comparison.
 
 ### Key Takeaways
 
-- **Pure transport win (Track 1)**: Even at equal disk size, `DS GPU Raw` cuts cold boot by **1.85x** on `arena_v2` and **1.43x** on `bistro`. `DSPkg` TOC discovery also drops `Ph 1 Disc` on `bistro` from `311.4 ms` (Tuned Vanilla) to `2.7-3.8 ms`.
-- **GPU vs. CPU GDeflate tradeoff**: On GPU, reading ~44% fewer bytes from NVMe plus compute decompression beats uncompressed reads (`1292.2 -> 1051.0 ms` on `arena_v2`; `1860.7 -> 1642.5 ms` on `bistro`). On CPU-only paths (`DS CPU Fallback`, `DS RAM/UMA`), GDeflate trades load time for smaller installs (`1299.7 -> 1698.2 ms` on `arena_v2`), which is why Linux/macOS exports default `store_uncompressed_textures = true`.
-- **Scene-bind ceiling on `bistro`**: `Ph 2 Stream` drops from `1150.0 ms` (Tuned Vanilla) / `2595.2 ms` (Stock Vanilla) to `622.2 ms`, while `Ph 3 Bind` remains ~`947 ms` across all prewarmed modes. DirectStorage accelerates texture streaming, not non-texture scene loading (external `.res` mesh I/O/upload and material/node construction).
+- **Pure transport win (Track 1)**: Even at equal disk size, `DS GPU Raw` cuts cold boot by **1.91x** on `arena_v2` and **1.40x** on `bistro_v2`. `DSPkg` TOC discovery also drops `Ph 1 Disc` on `bistro_v2` from `941.3 ms` (Tuned Vanilla) to `6.7-10.6 ms`.
+- **GPU vs. CPU decompression tradeoff**: On GPU, reading ~43-45% fewer bytes from NVMe plus compute decompression beats uncompressed reads (`1308.0 -> 879.7 ms` on `arena_v2`; `1824.3 -> 1314.8 ms` on `bistro_v2`). On CPU-only paths (`DS CPU Fallback`), Zstd is dramatically faster than CPU GDeflate (`891.9 ms` vs. `1553.3 ms` on `arena_v2`; `1491.8 ms` vs. `1960.6 ms` on `bistro_v2`), which is why Linux/macOS exports default to Zstd recompression.
+- **Scene-bind ceiling on `bistro_v2`**: `Ph 2 Stream` drops from `1119.1 ms` (Tuned Vanilla) / `2486.7 ms` (Stock Vanilla) to `470.7 ms`, while `Ph 3 Bind` remains ~`725-947 ms` across prewarmed modes. DirectStorage accelerates texture streaming, not non-texture scene loading (external `.res` mesh I/O/upload and material/node construction).
 
 ---
 
 ## 4. Player Lifecycle Flows (Cold Boot, Warm OS Cache, Level Swap, Respawn)
 
-| Player Flow | Preset | Vanilla Stock | Vanilla Tuned | DS GPU Raw | DS CPU GDeflate | DS GPU GDeflate |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
-| **Flow 1: True Cold Boot** (Cold OS Cache) | `arena_v2` | 2384.8 ms (1337.7 MiB) | 1823.8 ms (1337.7 MiB) | 1292.2 ms (1339.0 MiB) | 1698.2 ms (758.6 MiB) | **1051.0 ms** (758.6 MiB) |
-| **Flow 1: True Cold Boot** (Cold OS Cache) | `bistro` | 2669.3 ms (917.4 MiB) | 2455.1 ms (917.4 MiB) | 1860.7 ms (918.3 MiB) | 2324.0 ms (500.9 MiB) | **1642.5 ms** (500.9 MiB) |
-| **Flow 2: Quit & Relaunch** (Warm OS Cache) | `arena_v2` | 1040.0 ms (1337.7 MiB) | **751.1 ms** (1337.7 MiB) | 1293.5 ms (1339.0 MiB) | 1656.3 ms (758.6 MiB) | 1049.6 ms (758.6 MiB) |
-| **Flow 2: Quit & Relaunch** (Warm OS Cache) | `bistro` | 1421.5 ms (917.4 MiB) | **1104.5 ms** (917.4 MiB) | 1533.9 ms (918.3 MiB) | 1826.8 ms (500.9 MiB) | 1350.4 ms (500.9 MiB) |
-| **Flow 3: Level Swap** (Cold `zone_b`, cleared cache) | `arena_v2` | 488.3 ms (280.3 MiB) | 393.4 ms (280.3 MiB) | 327.3 ms (280.7 MiB) | 400.1 ms (158.9 MiB) | **277.7 ms** (158.9 MiB) |
-| **Flow 3: Level Swap** (Cold `zone_b`, cleared cache) | `bistro` | 1904.4 ms (485.3 MiB) | 1811.1 ms (485.3 MiB) | 1469.9 ms (485.8 MiB) | 1697.6 ms (242.1 MiB) | **1363.7 ms** (242.1 MiB) |
-| **Flow 4: Same-Level Respawn** (`zone_b` -> `zone_b`) | `arena_v2` | 253.4 ms (280.3 MiB) | 76.2 ms (0.0 MiB) | **71.0 ms** (0.0 MiB) | 73.2 ms (0.0 MiB) | 72.2 ms (0.0 MiB) |
-| **Flow 4: Same-Level Respawn** (`zone_b` -> `zone_b`) | `bistro` | 1230.0 ms (485.3 MiB) | **799.2 ms** (0.0 MiB) | 877.6 ms (0.0 MiB) | 862.1 ms (0.0 MiB) | 898.5 ms (0.0 MiB) |
+| Player Flow | Preset | Vanilla Stock | Vanilla Tuned | DS GPU Raw | DS CPU GDeflate | DS CPU Zstd | DS GPU GDeflate |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Flow 1: True Cold Boot** (Cold OS Cache) | `arena_v2` | 2502.7 ms (1337.7 MiB) | 1985.2 ms (1337.7 MiB) | 1308.0 ms (1339.0 MiB) | 1553.3 ms (758.6 MiB) | 891.9 ms (758.6 MiB) | **879.7 ms** (758.6 MiB) |
+| **Flow 1: True Cold Boot** (Cold OS Cache) | `bistro_v2` | 2557.3 ms (917.4 MiB) | 2901.1 ms (917.4 MiB) | 1824.3 ms (918.3 MiB) | 1960.6 ms (500.9 MiB) | 1491.8 ms (500.9 MiB) | **1314.8 ms** (500.9 MiB) |
+| **Flow 2: Quit & Relaunch** (Warm OS Cache) | `arena_v2` | 1077.2 ms (1337.7 MiB) | **763.4 ms** (1337.7 MiB) | 1299.2 ms (1339.0 MiB) | 1419.4 ms (758.6 MiB) | 852.4 ms (758.6 MiB) | 866.2 ms (758.6 MiB) |
+| **Flow 2: Quit & Relaunch** (Warm OS Cache) | `bistro_v2` | 1211.1 ms (917.4 MiB) | 989.9 ms (917.4 MiB) | 1317.8 ms (918.3 MiB) | 1606.8 ms (500.9 MiB) | 1090.1 ms (500.9 MiB) | **976.4 ms** (500.9 MiB) |
+| **Flow 3: Level Swap** (Cold `zone_b`, cleared cache) | `arena_v2` | 562.4 ms (280.3 MiB) | 447.0 ms (280.3 MiB) | 339.4 ms (280.7 MiB) | 379.8 ms (158.9 MiB) | **241.5 ms** (158.9 MiB) | 245.1 ms (158.9 MiB) |
+| **Flow 3: Level Swap** (Cold `zone_b`, cleared cache) | `bistro_v2` | 1989.7 ms (485.3 MiB) | 2686.9 ms (485.3 MiB) | 1376.4 ms (485.8 MiB) | 1612.1 ms (242.1 MiB) | 1371.5 ms (242.1 MiB) | **1306.3 ms** (242.1 MiB) |
+| **Flow 4: Same-Level Respawn** (`zone_b` -> `zone_b`) | `arena_v2` | 263.8 ms (280.3 MiB) | 79.3 ms (0.0 MiB) | 74.8 ms (0.0 MiB) | **71.9 ms** (0.0 MiB) | 73.1 ms (0.0 MiB) | 73.0 ms (0.0 MiB) |
+| **Flow 4: Same-Level Respawn** (`zone_b` -> `zone_b`) | `bistro_v2` | 929.7 ms (485.3 MiB) | 575.7 ms (0.0 MiB) | 563.6 ms (0.0 MiB) | 550.6 ms (0.0 MiB) | **543.9 ms** (0.0 MiB) | 570.0 ms (0.0 MiB) |
 
-- **Why Vanilla Tuned wins Flow 2 (Warm OS Cache)**: Vanilla `.ctex` stores uncompressed S3TC on disk, so when the dataset fits in Windows Standby RAM, Vanilla copies uncompressed blocks straight from memory with zero decompression. DirectStorage Mode 5 executes unbuffered NVMe DMA (`BypassIO`) + GPU GDeflate compute decompression on every cold launch.
-- **Flow 4 (Same-Level Respawn)**: Stock Vanilla relies on Godot's weak `ResourceCache`, so freeing `zone_b` drops its textures (`280.3` / `485.3 MiB` re-read on respawn). `DSTextureCache` keeps strong references (`0.0 MiB` disk read), cutting `arena_v2` respawn from `253.4 ms` to `72.2 ms` (**3.51x**).
+- **Flow 2 (Warm OS Cache)**: Vanilla `.ctex` stores uncompressed S3TC on disk, so when the dataset fits in Windows Standby RAM, Vanilla copies uncompressed blocks straight from memory with zero decompression. DirectStorage Mode 5 executes unbuffered NVMe DMA (`BypassIO`) + GPU GDeflate compute decompression on every launch, yet still edges out Tuned Vanilla on `bistro_v2` (`976.4 ms` vs. `989.9 ms`) thanks to fast `DSPkg` discovery and `470.7 ms` streaming.
+- **Flow 4 (Same-Level Respawn)**: Stock Vanilla relies on Godot's weak `ResourceCache`, so freeing `zone_b` drops its textures (`280.3` / `485.3 MiB` re-read on respawn). `DSTextureCache` keeps strong references (`0.0 MiB` disk read), cutting `arena_v2` respawn from `263.8 ms` to `73.0 ms` (**3.61x**).
 
 ---
 
@@ -109,54 +120,58 @@ Streams `zone_b` into a live orbiting 3D scene (`arena_v2` also runs a determini
 
 | Scenario & Mode | Base FPS | Stream FPS | 1% Low FPS | Worst Spike (B1 Stream / B2 Inst) | Dropped | Stream Wall (ms) | Proc CPU (ms) | Slices (W/M/H) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **B1** Vanilla Stock | 84.9 | 90.0 | 52.5 | 19.0 ms (`11.8 / 19.0`) | 1 (>16.6ms) | 401.4 | 1390.6 | - |
-| **B1** Vanilla Tuned | 84.2 | 22.3 | 6.2 | 160.0 ms (`160.0 / 18.9`) | 5 (>16.6ms) | 374.9 | 1812.5 | - |
-| **B1** DS GPU Raw | 84.7 | 88.0 | 56.1 | 17.8 ms (`17.8 / 10.0`) | 1 (>16.6ms) | 296.4 | 1453.1 | 21 / 0 / 0 |
-| **B1** DS CPU GDeflate | 84.6 | 70.8 | 35.7 | 28.0 ms (`28.0 / 10.1`) | 7 (>16.6ms) | 351.7 | 10781.3 | 10 / 5 / 0 |
-| **B1** DS GPU GDeflate | 84.8 | 57.3 | 26.2 | 38.2 ms (`38.2 / 19.2`) | 7 (>16.6ms) | 256.6 | 1218.8 | 2 / 3 / 2 |
-| **B2 (60 FPS)** Vanilla Stock | 61.2 | 62.5 | 40.8 | 24.5 ms (`17.1 / 24.5`) | 1 (>18.3ms) | 411.9 | 1687.5 | - |
-| **B2 (60 FPS)** Vanilla Tuned | 60.7 | 48.0 | 24.2 | 41.3 ms (`41.3 / 24.5`) | 8 (>18.3ms) | 471.3 | 1718.8 | - |
-| **B2 (60 FPS)** DS GPU Raw | 60.7 | 61.4 | 42.0 | 23.8 ms (`23.8 / 15.7`) | 5 (>18.3ms) | 723.6 | 1312.5 | 40 / 0 / 0 |
-| **B2 (60 FPS)** DS CPU GDeflate | 60.7 | 60.9 | 42.2 | 23.7 ms (`23.7 / 15.5`) | 1 (>18.3ms) | 1139.8 | 9281.3 | 31 / 0 / 0 |
-| **B2 (60 FPS)** DS GPU GDeflate | 60.7 | 61.3 | 42.8 | 23.3 ms (`23.3 / 15.7`) | 5 (>18.3ms) | 773.2 | 1250.0 | 41 / 0 / 0 |
+| **B1** Vanilla Stock | 85.5 | 90.5 | 53.2 | 18.8 ms (`11.8 / 18.8`) | 1 (>16.6ms) | 465.3 | 1531.3 | - |
+| **B1** Vanilla Tuned | 85.0 | 23.8 | 6.0 | 167.4 ms (`167.4 / 18.6`) | 5 (>16.6ms) | 436.0 | 1671.9 | - |
+| **B1** DS GPU Raw | 85.7 | 87.7 | 55.6 | 18.0 ms (`18.0 / 10.0`) | 1 (>16.6ms) | 297.0 | 1718.8 | 20 / 0 / 0 |
+| **B1** DS CPU GDeflate | 85.1 | 72.0 | 35.0 | 28.6 ms (`28.6 / 18.9`) | 4 (>16.6ms) | 332.4 | 9671.9 | 15 / 2 / 0 |
+| **B1** DS CPU Zstd | 85.5 | 69.5 | 20.7 | 48.4 ms (`48.4 / 10.5`) | 4 (>16.6ms) | 228.6 | 2234.4 | 5 / 4 / 0 |
+| **B1** DS GPU GDeflate | 84.8 | 55.3 | 29.1 | 34.4 ms (`34.4 / 10.1`) | 7 (>16.6ms) | 265.2 | 1046.9 | 2 / 5 / 2 |
+| **B2 (60 FPS)** Vanilla Stock | 60.7 | 62.2 | 40.8 | 24.5 ms (`16.8 / 24.5`) | 1 (>18.3ms) | 462.6 | 1578.1 | - |
+| **B2 (60 FPS)** Vanilla Tuned | 60.7 | 47.4 | 21.9 | 45.6 ms (`45.6 / 24.6`) | 10 (>18.3ms) | 499.4 | 1859.4 | - |
+| **B2 (60 FPS)** DS GPU Raw | 61.0 | 60.8 | 43.4 | 23.1 ms (`23.1 / 15.8`) | 4 (>18.3ms) | 1240.2 | 1453.1 | 71 / 0 / 0 |
+| **B2 (60 FPS)** DS CPU GDeflate | 61.1 | 60.8 | 42.0 | 23.8 ms (`23.8 / 15.7`) | 1 (>18.3ms) | 1224.2 | 7875.0 | 34 / 0 / 0 |
+| **B2 (60 FPS)** DS CPU Zstd | 60.7 | 61.0 | 42.1 | 23.7 ms (`23.7 / 15.7`) | 2 (>18.3ms) | 1057.4 | 2078.1 | 29 / 0 / 0 |
+| **B2 (60 FPS)** DS GPU GDeflate | 60.7 | 60.8 | 42.5 | 23.5 ms (`23.5 / 15.7`) | 4 (>18.3ms) | 1224.8 | 1515.6 | 70 / 0 / 0 |
 
-### `bistro` Background Streaming
+### `bistro_v2` Background Streaming
 
 | Scenario & Mode | Base FPS | Stream FPS | 1% Low FPS | Worst Spike (B1 Stream / B2 Inst) | Dropped | Stream Wall (ms) | Proc CPU (ms) | Slices (W/M/H) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **B1** Vanilla Stock | 134.2 | 116.7 | 99.9 | 69.6 ms (`10.0 / 69.6`) | 2 (>16.6ms) | 3319.3 | 2078.1 | - |
-| **B1** Vanilla Tuned | 133.2 | 101.7 | 88.0 | 313.4 ms (`313.4 / 70.4`) | 3 (>16.6ms) | 4658.5 | 2968.8 | - |
-| **B1** DS GPU Raw | 133.3 | 110.8 | 81.8 | 68.3 ms (`14.0 / 68.3`) | 2 (>16.6ms) | 4477.9 | 3031.3 | 56 / 0 / 0 |
-| **B1** DS CPU GDeflate | 133.1 | 110.4 | 89.5 | 64.5 ms (`40.3 / 64.5`) | 3 (>16.6ms) | 4409.3 | 14390.6 | 71 / 0 / 0 |
-| **B1** DS GPU GDeflate | 134.0 | 105.5 | 29.3 | 70.4 ms (`54.5 / 70.4`) | 9 (>16.6ms) | 4458.0 | 3000.0 | 2 / 5 / 5 |
-| **B2 (60 FPS)** Vanilla Stock | 60.7 | 59.2 | 39.4 | 65.9 ms (`16.8 / 65.9`) | 2 (>18.3ms) | 3045.1 | 2078.1 | - |
-| **B2 (60 FPS)** Vanilla Tuned | 60.7 | 55.3 | 38.4 | 332.6 ms (`332.6 / 71.1`) | 3 (>18.3ms) | 4495.2 | 2906.3 | - |
-| **B2 (60 FPS)** DS GPU Raw | 60.7 | 59.4 | 50.0 | 71.9 ms (`20.0 / 71.9`) | 10 (>18.3ms) | 4966.9 | 2468.8 | 69 / 0 / 0 |
-| **B2 (60 FPS)** DS CPU GDeflate | 60.7 | 59.6 | 56.6 | 58.5 ms (`18.2 / 58.5`) | 2 (>18.3ms) | 5711.0 | 10796.9 | 66 / 0 / 0 |
-| **B2 (60 FPS)** DS GPU GDeflate | 60.7 | 59.5 | 49.5 | 68.2 ms (`20.2 / 68.2`) | 11 (>18.3ms) | 5012.4 | 2812.5 | 71 / 0 / 0 |
+| **B1** Vanilla Stock | 117.3 | 112.6 | 103.1 | 68.5 ms (`9.7 / 68.5`) | 2 (>16.6ms) | 1892.5 | 2046.9 | - |
+| **B1** Vanilla Tuned | 124.6 | 111.3 | 97.9 | 73.6 ms (`10.3 / 73.6`) | 2 (>16.6ms) | 2823.3 | 2140.6 | - |
+| **B1** DS GPU Raw | 125.6 | 113.2 | 55.1 | 76.4 ms (`16.8 / 76.4`) | 3 (>16.6ms) | 1325.3 | 1546.9 | 53 / 0 / 0 |
+| **B1** DS CPU GDeflate | 125.4 | 112.9 | 32.0 | 74.0 ms (`31.3 / 74.0`) | 3 (>16.6ms) | 1461.0 | 12078.1 | 71 / 0 / 0 |
+| **B1** DS CPU Zstd | 125.7 | 112.0 | 34.1 | 65.8 ms (`29.4 / 65.8`) | 3 (>16.6ms) | 1338.3 | 3015.6 | 24 / 0 / 0 |
+| **B1** DS GPU GDeflate | 124.1 | 98.0 | 20.2 | 67.8 ms (`49.4 / 67.8`) | 11 (>16.6ms) | 1334.4 | 1390.6 | 6 / 10 / 1 |
+| **B2 (60 FPS)** Vanilla Stock | 60.7 | 58.5 | 38.7 | 71.9 ms (`16.9 / 71.9`) | 2 (>18.3ms) | 1900.1 | 1828.1 | - |
+| **B2 (60 FPS)** Vanilla Tuned | 58.4 | 58.8 | 26.8 | 79.7 ms (`37.3 / 79.7`) | 3 (>18.3ms) | 2931.3 | 2328.1 | - |
+| **B2 (60 FPS)** DS GPU Raw | 60.7 | 58.9 | 39.0 | 83.6 ms (`20.1 / 83.6`) | 10 (>18.3ms) | 3199.6 | 2078.1 | 138 / 0 / 0 |
+| **B2 (60 FPS)** DS CPU GDeflate | 60.7 | 58.9 | 38.2 | 81.5 ms (`17.6 / 81.5`) | 2 (>18.3ms) | 3178.4 | 8718.8 | 65 / 0 / 0 |
+| **B2 (60 FPS)** DS CPU Zstd | 60.7 | 59.0 | 38.7 | 79.0 ms (`17.6 / 79.0`) | 2 (>18.3ms) | 3245.7 | 2593.8 | 66 / 0 / 0 |
+| **B2 (60 FPS)** DS GPU GDeflate | 60.7 | 58.9 | 38.9 | 83.6 ms (`22.7 / 83.6`) | 11 (>18.3ms) | 3163.6 | 1968.8 | 138 / 0 / 0 |
 
 ### Key Takeaways
 
-- **Why background pacing matters**: Uncapped `DS GPU GDeflate` (`B1`) finishes fastest (`256.6 ms` on `arena_v2`), but GPU compute decompression competes with 3D rendering on a GTX 1050 Ti (`84.8 -> 57.3 FPS`, 1% low `26.2 FPS`). Enabling `DSRuntime.set_background_pacing(true)` with `chunk_size = 1` and a `2 MiB` cap (`B2`) keeps `arena_v2` locked at `61.3 FPS` (`42.8 FPS` 1% low, `23.3 ms` worst spike, `41 / 0 / 0` slices), compared to Tuned Vanilla's `48.0 FPS` / `24.2 FPS` 1% low / `41.3 ms` spike.
-- **CPU offload during gameplay**: In `B2`, `DS GPU GDeflate` uses **7.4x less** process CPU time than `DS CPU GDeflate` on `arena_v2` (`1250.0 ms` vs. `9281.3 ms`) and **3.8x less** on `bistro` (`2812.5 ms` vs. `10796.9 ms`).
-- **Isolating streaming vs. instantiation spikes**: On `bistro` `B2`, the ~`58-72 ms` worst frame across all modes occurs in `B2 Inst` (main-thread scene instantiation), while the `B1 Stream` phase stays at `17.4-20.2 ms` across DirectStorage modes vs. `332.6 ms` for Tuned Vanilla.
+- **Why background pacing matters**: Uncapped `DS GPU GDeflate` (`B1`) finishes quickly (`265.2 ms` on `arena_v2`), but GPU compute decompression competes with 3D rendering on a GTX 1050 Ti (`84.8 -> 55.3 FPS`, 1% low `29.1 FPS`). Enabling `DSRuntime.set_background_pacing(true)` with `chunk_size = 1` and a `2 MiB` cap (`B2`) keeps `arena_v2` locked at `60.8 FPS` (`42.5 FPS` 1% low, `23.5 ms` worst spike, `70 / 0 / 0` slices), compared to Tuned Vanilla's `47.4 FPS` / `21.9 FPS` 1% low / `45.6 ms` spike.
+- **CPU offload during gameplay**: In `B2`, `DS GPU GDeflate` uses **5.2x less** process CPU time than `DS CPU GDeflate` on `arena_v2` (`1515.6 ms` vs. `7875.0 ms`) and **4.4x less** on `bistro_v2` (`1968.8 ms` vs. `8718.8 ms`).
+- **Isolating streaming vs. instantiation spikes**: On `bistro_v2` `B2`, the ~`72-84 ms` worst frame across all modes occurs in `B2 Inst` (main-thread scene instantiation), while the `B1 Stream` phase stays at `17.6-22.7 ms` across DirectStorage modes vs. `37.3 ms` for Tuned Vanilla.
 
 ---
 
 ## 6. Cache Residency & Memory Reclamation Verification (Scenario C, Mode 5)
 
-| Metric | `arena_v2` | `bistro` |
+| Metric | `arena_v2` | `bistro_v2` |
 | :--- | ---: | ---: |
 | Expected / Cached Textures After Prewarm | 329 / 329 | 274 / 274 |
-| Warm Same-Scene Re-Bind Total / Bind (ms) | 124.33 ms / 57.45 ms | 744.45 ms / 677.48 ms |
+| Warm Same-Scene Re-Bind Total / Bind (ms) | 130.79 ms / 55.76 ms | 494.07 ms / 417.36 ms |
 | Warm Same-Scene Disk Bytes Read | 0 B | 0 B |
-| `DSTextureCache.clear_unused()` Evicted / Duration | 329 entries / 2011 usec | 274 entries / 1340 usec |
-| Render-Thread RID Drain (10 frames + `frame_post_draw`) | 13.86 ms | 12.44 ms |
+| `DSTextureCache.clear_unused()` Evicted / Duration | 329 entries / 1912 usec | 274 entries / 1359 usec |
+| Render-Thread RID Drain Duration (10 frames + `frame_post_draw`) | 13.37 ms | 13.11 ms |
 | `DSTextureCache.get_cached_count()` After Eviction | 0 | 0 |
 | Texture VRAM Baseline / Loaded / Post-Evict (MiB) | 44.7 / 1975.3 / 591.2 MiB | 44.7 / 1038.5 / 76.8 MiB |
 | Texture VRAM Delta / Reclaimed (MiB) | +1930.6 MiB / -1384.1 MiB | +993.9 MiB / -961.7 MiB |
-| Total Device VRAM Baseline / Loaded / Post-Evict (MiB) | 78.2 / 2059.5 / 664.8 MiB | 78.2 / 2088.4 / 134.8 MiB |
-| Total Device VRAM Delta / Reclaimed (MiB) | +1981.3 MiB / -1394.7 MiB | +2010.1 MiB / -1953.6 MiB |
+| Total Device VRAM Baseline / Loaded / Post-Evict (MiB) | 78.2 / 2057.7 / 663.1 MiB | 78.2 / 1476.8 / 136.2 MiB |
+| Total Device VRAM Delta / Reclaimed (MiB) | +1979.5 MiB / -1394.7 MiB | +1398.6 MiB / -1340.6 MiB |
 
 `DSTextureCache.get_cached_count()` returns cleanly to `0` on both presets; Godot's `RenderingDevice` retains a baseline working-set pool after eviction.
 
@@ -167,4 +182,4 @@ Streams `zone_b` into a live orbiting 3D scene (`arena_v2` also runs a determini
 - [Runtime Texture Streaming, Prewarm & Caching](runtime-streaming-and-prewarm.md) - `DSPreloader`, `set_background_pacing()`, and `DSTextureCache` residency
 - [Diagnostics, Profiling & Benchmarking](diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` diagnostics, `DSRuntime` slice telemetry, and mode-switching
 - [GDeflate Compression Level Benchmarks](for_developers/gdeflate-compression-benchmarks.md) - Per-asset GDeflate level 1-12 ratios and import timings
-- [Demo Project (`project/README.md`)](../project/README.md) - F5 A/B benchmark and 5-mode loading demo setup
+- [Demo Project (`project/README.md`)](../project/README.md) - F5 A/B benchmark and 7-mode loading demo setup

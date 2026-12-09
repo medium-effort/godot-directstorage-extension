@@ -10,7 +10,7 @@ The extension is built with SCons against the vendored SDKs, so there is no pack
 
 | Requirement | Version / notes |
 | :--- | :--- |
-| Windows | Windows 10/11 x64 for the DirectStorage path. The same sources also build on Linux/macOS, where they compile to the software fallback backend only. |
+| Windows | Windows 10/11 x64 or ARM64 (`arch=arm64`) for the DirectStorage path. The same sources also build on Linux/macOS, where they compile to the software fallback backend only. |
 | Python | 3.8 or newer on `PATH` (3.10 verified). SCons and the `godot-cpp` binding generator run on it. |
 | SCons | **4.11 or newer**: `python -m pip install --upgrade "scons>=4.11"` (verified with 4.11.1). Older releases such as 4.6 do not know Visual Studio 2026 (VS 18 / MSVC 14.5), silently fall back to MinGW, and fail at the first compile with `x86_64-w64-mingw32-gcc` not found. Check with `scons --version`. |
 | MSVC C++ toolset | Visual Studio 2022 or 2026 **Build Tools** with the "Desktop development with C++" workload (MSVC 14.50 verified). Only the C++ toolset and the Windows SDK are needed — the IDE is not. |
@@ -21,7 +21,7 @@ The extension is built with SCons against the vendored SDKs, so there is no pack
 ### Vendored in the repository
 
 - `thirdparty/directstorage/include/` — DirectStorage SDK headers (`dstorage.h`, `dstorageerr.h`), MIT-licensed (see `thirdparty/directstorage/LICENSE-CODE.txt`).
-- `thirdparty/gdeflate/`, `thirdparty/monocypher/` - compression and crypto sources compiled into the DLL.
+- `thirdparty/gdeflate/`, `thirdparty/monocypher/`, `thirdparty/zstd/` - compression (GDeflate and Zstd 1.5.7) and crypto sources compiled into the DLL.
 
 ### Submodules
 
@@ -31,7 +31,7 @@ The extension is built with SCons against the vendored SDKs, so there is no pack
 
 ### Fetched once per checkout (EULA-bound, not committed)
 
-`thirdparty/directstorage/lib/x64/dstorage.lib`, `thirdparty/directstorage/bin/x64/dstorage.dll`, and `dstoragecore.dll` come from the pinned official NuGet package. The package's `distributable_files.txt` lists only the two runtime DLLs, and the import library is not in that list, so neither is redistributed from this repository.
+`thirdparty/directstorage/lib/<arch>/dstorage.lib`, `thirdparty/directstorage/bin/<arch>/dstorage.dll`, and `dstoragecore.dll` (`<arch>` is `x64` or `arm64`) come from the pinned official NuGet package. The package's `distributable_files.txt` lists only the two runtime DLLs, and the import library is not in that list, so neither is redistributed from this repository.
 
 Run the fetch before the first Windows build:
 
@@ -60,8 +60,8 @@ Add `dev_build=yes` to a `template_debug` build for the development variant with
 
 | Artifact | Purpose |
 | :--- | :--- |
-| `dsgd_64.debug.dll` | editor and `template_debug` libraries |
-| `dsgd_64.dll` | `template_release` library |
+| `dsgd_64.debug.dll` / `dsgd_arm64.debug.dll` | editor and `template_debug` libraries (x64 / ARM64) |
+| `dsgd_64.dll` / `dsgd_arm64.dll` | `template_release` libraries (x64 / ARM64) |
 | `dstorage.dll`, `dstoragecore.dll` | copied from the fetched SDK next to the DLL |
 | `build_manifest.json` | build status, commit, size, `sha256`, source snapshot id, and the `dspkg-key-id` tag of each binary |
 
@@ -97,7 +97,7 @@ Pipeline behaviour is read from `.env` (gitignored). Copy [`.env.example`](../..
 
 ## 5. Deploying a Build
 
-Building and deploying are separate steps. `SCons` only produces artifacts: the flat `dsgd_64*.dll` binaries plus `build_manifest.json` in `project/addons/directstorage_accelerator/bin/`, next to the DirectStorage runtime DLLs it copies from `thirdparty/directstorage/bin/x64/`. Running `scons` by hand therefore never writes into another project.
+Building and deploying are separate steps. `SCons` only produces artifacts: the flat `dsgd_64*.dll` / `dsgd_arm64*.dll` binaries plus `build_manifest.json` in `project/addons/directstorage_accelerator/bin/`, next to the DirectStorage runtime DLLs it copies from `thirdparty/directstorage/bin/<arch>/`. Running `scons` by hand therefore never writes into another project.
 
 Deployment is one implementation, [`tools/sync_artifacts.py`](../../tools/sync_artifacts.py), invoked by the pipeline:
 

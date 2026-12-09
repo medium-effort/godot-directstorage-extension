@@ -103,8 +103,7 @@ the extension is the same in every build.
 | **Build from source, no key** | no | You want to build the extension yourself from the same tree. |
 | **Build from source with a baked key** | yes | Legacy (experiments only). The key can be recovered from the DLL, so this is weaker than the PCK you already use. Do not choose it for a new project. |
 
-The shipped game never calls `DSPkg.set_global_encryption_key()`. That method exists for tooling and
-for the editor (see **Previewing packaged textures**).
+The shipped game never calls `DSPkg.set_global_encryption_key()`. That method (along with `DSPkg.begin_global_key_scope()` / `end_global_key_scope()`, which preserves editor preview keys during export) exists for tooling and for the editor (see **Previewing packaged textures**), and any remaining global key copies are wiped with `crypto_wipe` at static teardown.
 
 ---
 
@@ -209,8 +208,7 @@ Why the filter is mandatory: **Encrypt Exported PCK** on its own **encrypts noth
 per file from the include and exclude globs. With an empty include list the injected key entry would
 be written in the clear and anyone holding the pack could open the archive. The exporter checks this
 before it injects anything and fails closed when the filter misses; after the export writes the pack,
-the exporter scans the pack it wrote: a standalone `.pck` export ends with a `PACK_VERIFY` line, and
-`status=fail` there marks the export failed.
+the exporter scans the pack it wrote: both standalone `.pck` and embedded-PCK executable exports end with a `PACK_VERIFY` line, and `status=fail` there marks the export failed.
 
 #### Export modes
 
@@ -403,8 +401,7 @@ Yes, and it is the normal choice. The prebuilt binaries carry no key, so the DLL
 opens the archive.
 
 **Do I have to call `set_global_encryption_key` in my game?**
-No. The runtime reads the key from `res://.dspkg/toc.key` itself. The method is for tooling and for
-editor previews.
+No. The runtime reads the key from `res://.dspkg/toc.key` itself. `set_global_encryption_key()` (and `begin_global_key_scope()` / `end_global_key_scope()`) is only for tooling and editor previews; a teardown guard wipes any remaining key copies on exit.
 
 **What if I lose the key?**
 You cannot open existing packs or their archives. There is no recovery path, by design.
@@ -458,7 +455,8 @@ above matters.
 | `dsgd_extension/verify_pack_on_export` | add-on export option | post-export standalone `.pck` verification (header, non-empty directory, no plaintext key magic); on by default |
 | `dsgd_extension/enforce_archive_pairing` | add-on export option | publishes a random archive id; off publishes `0` and disables the check |
 | `dsgd_extension/steampipe_1mb_alignment` | add-on export option | 1 MiB payload chunking so a changed texture only rewrites the chunks it occupies (smaller SteamPipe deltas); off by default |
-| `dsgd_extension/store_uncompressed_textures` | add-on export option | repacks textures uncompressed on export; off by default on Windows, on by default on Linux/macOS |
+| `dsgd_extension/export_texture_compression` | add-on export option | recompresses textures on export (`0` Keep Source, `1` GDeflate, `2` Zstd, `3` Uncompressed); defaults to `0` on Windows and `2` on Linux/macOS |
+| `dsgd_extension/texture_recompress_level` | add-on export option | encoder effort (`1-19`, default `3`; clamped to `12` for GDeflate) |
 | `dsgd_extension/include_dsgd_license_file` | add-on export option | writes `dsgd_LICENSE.txt` (project license + third-party components of `dsgd_64.dll`); on by default |
 | `dsgd_extension/include_directstorage_license_file` | add-on export option | writes the Microsoft DirectStorage runtime license and notices as `DIRECTSTORAGE_LICENSE.txt`; on by default |
 | `dsgd_extension/merge_license_files` | add-on export option | when both files are included, appends the runtime texts to `dsgd_LICENSE.txt` and skips the separate file; on by default |

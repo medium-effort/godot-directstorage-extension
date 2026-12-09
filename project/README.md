@@ -14,19 +14,21 @@ This directory (`project/`) is the **dsgd Demo** Godot 4.7 project (`project.god
 Press **F5** (Play Project) to run the default scene (`main.tscn`).
 
 - Requires **no manual setup**: on first run it generates and caches 5 passes x 3 procedural textures (2048x2048 RGBA8) under `user://ds_ab_bench/` (outside `res://`) and compares DirectStorage `.dstex` loading against standard Godot `.res` CPU loading.
-- Includes a button to switch to the **5-Mode Loading Screen Demo** (`res://demo/loading_demo_menu.tscn`).
+- Includes a button to switch to the **7-Mode Loading Screen Demo** (`res://demo/loading_demo_menu.tscn`).
 
 ---
 
-## 2. 5-Mode Loading Screen Demo (`res://demo/loading_demo_menu.tscn`)
+## 2. 7-Mode Loading Screen Demo (`res://demo/loading_demo_menu.tscn`)
 
-Compares five loading strategies on a procedural 3D arena level (48 x 2048x2048 textures + 1 dedicated 2048x2048 normal map):
+Compares seven loading strategies on a procedural 3D arena level (48 x 2048x2048 textures + 1 dedicated 2048x2048 normal map), with an opt-in `DSDebugOverlay` HUD (`F3` to show/hide, `F4` to toggle Compact/Full Details):
 
 - **Vanilla Load (Sync)** - [`demo/loaders/vanilla_sync_loader.gd`](demo/loaders/vanilla_sync_loader.gd)
 - **Vanilla Optimized (Threaded)** - [`demo/loaders/vanilla_threaded_loader.gd`](demo/loaders/vanilla_threaded_loader.gd)
 - **DS (CPU Prewarm)** - [`demo/loaders/ds_prewarm_loader.gd`](demo/loaders/ds_prewarm_loader.gd)
 - **DS (GPU Prewarm)** - [`demo/loaders/ds_prewarm_loader.gd`](demo/loaders/ds_prewarm_loader.gd)
 - **DS (GPU Prewarm + Threaded Scene)** - [`demo/loaders/ds_gpu_paced_loader.gd`](demo/loaders/ds_gpu_paced_loader.gd)
+- **DS (No Prewarm - Sync)** - synchronous `ResourceLoader.load()` on the `.dstex` scene
+- **DS (No Prewarm - Threaded)** - `ResourceLoader.load_threaded_request()` on the `.dstex` scene
 
 Demo assets are generated procedurally into gitignored `res://demo_generated/` (`vanilla/` and `ds/`) so large binary textures are not committed to Git.
 
