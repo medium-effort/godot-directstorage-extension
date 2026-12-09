@@ -127,6 +127,42 @@ String DSStreamDriver::effective_gpu_slice_label(const String &p_label, double p
 	return "warm";
 }
 
+int DSStreamDriver::step_gpu_window(int p_current_window, const String &p_label, double p_frame_ms,
+		double p_mild_budget_ms, int64_t p_dedicated_vram_mb,
+		int p_max_window, int &r_streak) {
+	// Clamp both inputs: a 0 ceiling (raw set_pacing bypassing the GDScript
+	// 1..16 clamp) must never produce a 0 window, which would stop all pumping.
+	const int max_window = std::max(1, p_max_window);
+	// Low-VRAM guardrail: cap the background window at 1 chunk on <= 4 GiB
+	// discrete GPUs, 2 once the scene is comfortably warm. 0 means "unknown or
+	// integrated", which keeps the configured ceiling.
+	const int low_vram_cap = (p_label == "warm") ? 2 : 1;
+	const int effective_max_window = (p_dedicated_vram_mb > 0 && p_dedicated_vram_mb <= 4096)
+			? std::min(max_window, low_vram_cap)
+			: max_window;
+	int window = std::clamp(p_current_window, 1, effective_max_window);
+	if (p_label == "heavy") {
+		r_streak = 0;
+		return 1;
+	}
+	if (p_label == "mild") {
+		r_streak = 0;
+		return std::max(1, window - 1);
+	}
+	// warm: step up only after a sustained streak. Resetting on step-up keeps at
+	// least GPU_WARM_STREAK_STEP_FRAMES warm frames between each +1.
+	if (p_frame_ms > p_mild_budget_ms) {
+		r_streak = 0;
+		return window;
+	}
+	++r_streak;
+	if (r_streak >= GPU_WARM_STREAK_STEP_FRAMES) {
+		r_streak = 0;
+		window = std::min(effective_max_window, window + 1);
+	}
+	return window;
+}
+
 bool DSStreamDriver::should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms) {
 	const String effective = effective_gpu_slice_label(slice_label, p_frame_ms, p_mild_budget_ms, p_heavy_budget_ms);
 	int stride = 1;
@@ -260,6 +296,7 @@ void DSStreamDriver::apply_pacing_config(const Dictionary &p_config) {
 	cpu_window_items = std::min(cpu_window_items, pacing.cpu_bg_max_items);
 	cpu_window_bytes = std::min<int64_t>(cpu_window_bytes, pacing.cpu_bg_max_bytes);
 	gpu_window_chunks = std::min(gpu_window_chunks, pacing.gpu_bg_max_window_chunks);
+	gpu_warm_streak = 0;
 }
 
 Dictionary DSStreamDriver::get_pacing_config() const {
@@ -287,6 +324,7 @@ void DSStreamDriver::reset_stats() {
 	gpu_pump_cooldown_frames = 0;
 	gpu_loading_burst_streak = 0;
 	gpu_window_chunks = 1;
+	gpu_warm_streak = 0;
 	cpu_window_init = false;
 	cpu_pump_cooldown_frames = 0;
 	cpu_poll_cooldown_frames = 0;
@@ -307,6 +345,7 @@ void DSStreamDriver::set_background_pacing(bool p_enabled) {
 	cpu_pump_cooldown_frames = 0;
 	cpu_loading_burst_streak = 0;
 	gpu_window_chunks = 1;
+	gpu_warm_streak = 0;
 	cpu_window_init = false;
 }
 
@@ -599,47 +638,45 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	// 4. GPU chunk pumping.
 	const bool has_gpu_unbuilt = cache->get_unbuilt_gpu_prewarm_count(0) > 0;
 	const String gpu_slice_label = effective_gpu_slice_label(next_label, frame_ms, gpu_mild_budget, gpu_heavy_budget);
-	bool gpu_pumped_this_tick = false;
 	if (pacing.background_pacing) {
-		const bool gpu_in_flight = cache->has_gpu_requests_in_flight(0);
-		// Low-VRAM guardrail: cap the background GPU window at 1 chunk on <= 4 GiB
-		// discrete GPUs without mutating the GDScript PROFILE_BALANCED preset.
-		const int64_t dedicated_vram_mb = ctx->get_dedicated_vram_mb();
-		const int effective_max_window = (dedicated_vram_mb > 0 && dedicated_vram_mb <= 4096)
-				? std::min(pacing.gpu_bg_max_window_chunks, 1)
-				: pacing.gpu_bg_max_window_chunks;
-		gpu_window_chunks = std::min(gpu_window_chunks, effective_max_window);
+		const int in_flight_chunks = cache->get_in_flight_gpu_chunk_count(0);
 		if (has_gpu_unbuilt) {
+			// Pipelined window with warm-streak hysteresis. Keep the step inside
+			// the unbuilt gate, like the old AIMD: idle warm frames must not
+			// pre-ramp the window and give a new batch a >1 starting depth.
+			// The low-VRAM guardrail lives in the pure step so it is testable
+			// without real hardware.
+			gpu_window_chunks = step_gpu_window(gpu_window_chunks, gpu_slice_label, frame_ms,
+					gpu_mild_budget, ctx->get_dedicated_vram_mb(), pacing.gpu_bg_max_window_chunks,
+					gpu_warm_streak);
 			if (gpu_slice_label == "heavy") {
-				gpu_window_chunks = 1;
 				gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
 			} else if (gpu_slice_label == "mild") {
-				gpu_window_chunks = std::max(1, gpu_window_chunks - 1);
 				if (is_frame_capped() && frame_ms > gpu_mild_budget) {
 					gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
 				}
-			} else if (!gpu_in_flight && smooth_streak >= 2 && frame_ms <= gpu_mild_budget) {
-				gpu_window_chunks = std::min(effective_max_window, gpu_window_chunks + 1);
 			}
 		}
 		if (gpu_pump_cooldown_frames > 0) {
 			gpu_pump_cooldown_frames--;
-		} else if (!gpu_in_flight && has_gpu_unbuilt) {
+		} else if (has_gpu_unbuilt) {
 			if (gpu_slice_label == "warm") {
 				const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));
-				for (int i = 0; i < gpu_window_chunks; i++) {
+				// Top the window up to its depth instead of waiting for every
+				// chunk to drain. in_flight_chunks counts chunks until they are
+				// wrapped, so pumping cannot outrun completion reaping.
+				const int to_pump = gpu_window_chunks - in_flight_chunks;
+				for (int i = 0; i < to_pump; i++) {
 					if (i > 0 && time != nullptr && (time->get_ticks_usec() - tick_start_usec) >= bg_budget) {
 						break;
 					}
 					cache->pump_gpu_prewarm();
-					gpu_pumped_this_tick = true;
 					if (time != nullptr && (time->get_ticks_usec() - tick_start_usec) >= bg_budget) {
 						break;
 					}
 				}
-			} else if (should_pump_gpu_now(frame_ms, gpu_mild_budget, gpu_heavy_budget)) {
+			} else if (in_flight_chunks == 0 && should_pump_gpu_now(frame_ms, gpu_mild_budget, gpu_heavy_budget)) {
 				cache->pump_gpu_prewarm();
-				gpu_pumped_this_tick = true;
 			}
 		}
 	} else {
@@ -713,12 +750,17 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	if (pacing.background_pacing && time != nullptr) {
 		const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));
 		const uint64_t elapsed = time->get_ticks_usec() - tick_start_usec;
-		if (!gpu_pumped_this_tick || elapsed < bg_budget) {
-			const int remaining_usec = elapsed < bg_budget
-					? static_cast<int>(std::min<uint64_t>(2000, bg_budget - elapsed))
-					: 1;
-			cache->poll_completed(0, 32, remaining_usec, true);
-		}
+		// Keep reaping a bounded batch even on over-budget frames. A full skip
+		// wedges completion: terminal requests stop counting as in flight, but
+		// the wrapper is still in s.pending, so nothing can refill the window
+		// and no tag can finish. One constant-cost GPU wrap is cheap; the 1 us
+		// slice keeps the old never-quite-zero bound without a large burst.
+		const bool in_budget = elapsed < bg_budget;
+		const int max_items = in_budget ? 8 : 1;
+		const int remaining_usec = in_budget
+				? static_cast<int>(std::min<uint64_t>(2000, bg_budget - elapsed))
+				: 1;
+		cache->poll_completed(0, max_items, remaining_usec, true);
 	} else {
 		cache->poll_completed(0, 32, 2000, true);
 	}

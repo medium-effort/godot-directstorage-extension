@@ -261,6 +261,13 @@ public:
 	static int get_unbuilt_prewarm_count(uint64_t p_tag = 0);
 	static int get_unbuilt_cpu_prewarm_count(uint64_t p_tag = 0);
 	static int get_unbuilt_gpu_prewarm_count(uint64_t p_tag = 0);
+	// Diagnostic + pacing input: distinct GPU chunks still in flight, counting
+	// one per gpu_chunk_id across the pending map. A chunk counts while its
+	// requests are non-terminal or while it is in the render-thread alloc gap;
+	// terminal requests stop counting as soon as hardware finishes, even if the
+	// wrapper is awaiting poll_completed(). Backlog in gpu_chunks and gpu_failed
+	// entries are excluded. p_tag == 0 counts all tags.
+	static int get_in_flight_gpu_chunk_count(uint64_t p_tag = 0);
 	static bool has_gpu_requests_in_flight(uint64_t p_tag = 0);
 	static void set_background_pacing(bool p_enabled);
 	static bool is_background_pacing();
@@ -349,6 +356,19 @@ private:
 		RID gpu_tex_rid;
 		bool is_gpu = false;
 		bool gpu_failed = false;
+		// Monotonic id of the GpuChunk this GPU entry belongs to. One chunk can
+		// hold several textures, so the in-flight window counts chunks, not
+		// Tracked entries (see get_in_flight_gpu_chunk_count()).
+		uint64_t gpu_chunk_id = 0;
+		// Set when pump_gpu_prewarm() moves the owning chunk into
+		// gpu_posted_chunks, and cleared by attach_uploads() once its requests
+		// are staged. It marks ONLY the render-thread alloc gap; a chunk with
+		// attached requests stays in flight through its requests' terminal
+		// status instead. Clearing at attach is load-bearing: leaving it set
+		// until poll_completed() erases the entry keeps the driver's window full
+		// across over-budget frames where completion polling is deferred, so no
+		// further chunk can ever be pumped.
+		bool gpu_chunk_posted = false;
 		// Set while this CPU entry is awaiting paced submission in cpu_queue.
 		bool cpu_queued = false;
 		// Set while this CPU entry is being built by an offloaded worker task.
@@ -415,6 +435,7 @@ private:
 	};
 	struct GpuChunk {
 		uint64_t tag = 0;
+		uint64_t chunk_id = 0;
 		std::vector<GpuChunkItem> items;
 	};
 
@@ -442,6 +463,7 @@ private:
 		std::unordered_map<int64_t, Tracked> pending;
 		HashMap<String, int> pending_paths;
 		int64_t next_id = 1;
+		uint64_t next_gpu_chunk_id = 1;
 		std::mutex archive_mutex;
 		String archive_path;
 		Ref<DSPkg> archive;

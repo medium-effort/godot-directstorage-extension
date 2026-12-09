@@ -2196,9 +2196,22 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 				for (size_t i = slices[slice_index].first; i < slices[slice_index].first + slices[slice_index].count; ++i) {
 					part.items.push_back(chunk.items[i]);
 				}
-				if (!part.items.empty()) {
-					s.gpu_chunks.push_back(part);
+				if (part.items.empty()) {
+					continue;
 				}
+				// One chunk id per planned callback, shared by every texture in
+				// it, so the driver's window counts chunks rather than textures.
+				part.chunk_id = s.next_gpu_chunk_id++;
+				if (s.next_gpu_chunk_id == 0) {
+					s.next_gpu_chunk_id = 1;
+				}
+				for (size_t i = 0; i < part.items.size(); ++i) {
+					std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(part.items[i].pending_id);
+					if (it != s.pending.end()) {
+						it->second.gpu_chunk_id = part.chunk_id;
+					}
+				}
+				s.gpu_chunks.push_back(part);
 			}
 		}
 	}
@@ -2269,7 +2282,18 @@ void DSPreloader::pump_gpu_prewarm() {
 		}
 		const size_t max_in_flight_chunks = s.background_pacing.load(std::memory_order_relaxed) ? 4 : 8;
 		if (s.gpu_posted_chunks.size() < max_in_flight_chunks && !s.gpu_chunks.empty() && gpu_available) {
-			s.gpu_posted_chunks.push_back(s.gpu_chunks.front());
+			const GpuChunk &posting = s.gpu_chunks.front();
+			// Mark before the chunk leaves gpu_chunks: the in-flight count must
+			// not see a posted chunk as backlog. attach_uploads() clears this
+			// when requests land, so the count follows request liveness from
+			// there instead of waiting for poll_completed() to erase the entry.
+			for (size_t i = 0; i < posting.items.size(); ++i) {
+				std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(posting.items[i].pending_id);
+				if (it != s.pending.end()) {
+					it->second.gpu_chunk_posted = true;
+				}
+			}
+			s.gpu_posted_chunks.push_back(posting);
 			s.gpu_chunks.pop_front();
 			have_chunk = true;
 		}
@@ -2289,6 +2313,15 @@ void DSPreloader::pump_gpu_prewarm() {
 			std::lock_guard<std::mutex> lock(state().mutex);
 			State &s = state();
 			if (!s.gpu_posted_chunks.empty()) {
+				// No render thread to receive it: undo the posted marker so the
+				// in-flight count does not hold a slot for a chunk nobody runs.
+				const GpuChunk &failed = s.gpu_posted_chunks.back();
+				for (size_t i = 0; i < failed.items.size(); ++i) {
+					std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(failed.items[i].pending_id);
+					if (it != s.pending.end()) {
+						it->second.gpu_chunk_posted = false;
+					}
+				}
 				s.gpu_posted_chunks.pop_back();
 			}
 		}
@@ -2381,6 +2414,10 @@ void DSPreloader::alloc_gpu_item_on_render_thread(RenderingDevice *p_rd, DSConte
 		for (int i = 0; i < p_count; ++i) {
 			it->second.requests.push_back(uploads[i]);
 		}
+		// Requests now carry the in-flight state. Keeping the posted marker here
+		// would make the chunk stay counted after every request turns terminal,
+		// as long as completion polling is deferred by a frame-time budget.
+		it->second.gpu_chunk_posted = false;
 		return true;
 	};
 
@@ -2432,9 +2469,17 @@ void DSPreloader::process_gpu_chunk_on_render_thread() {
 	}
 	if (rs == nullptr || !rs->is_on_render_thread()) {
 		// Wrong thread (should not happen: posted via
-		// call_on_render_thread). Re-queue at front; pump retries.
+		// call_on_render_thread). Re-queue at front; pump retries. Drop the
+		// posted marker too: the chunk is backlog again, not in flight, and a
+		// stale marker would hold a window slot until the retry pumps it.
 		std::lock_guard<std::mutex> lock(state().mutex);
 		State &s = state();
+		for (size_t i = 0; i < chunk.items.size(); ++i) {
+			std::unordered_map<int64_t, Tracked>::iterator it = s.pending.find(chunk.items[i].pending_id);
+			if (it != s.pending.end()) {
+				it->second.gpu_chunk_posted = false;
+			}
+		}
 		s.gpu_chunks.push_front(chunk);
 		return;
 	}
@@ -3443,6 +3488,55 @@ int DSPreloader::get_unbuilt_gpu_prewarm_count(uint64_t p_tag) {
 		}
 	}
 	return count;
+}
+
+int DSPreloader::get_in_flight_gpu_chunk_count(uint64_t p_tag) {
+	std::lock_guard<std::mutex> lock(state().mutex);
+	const State &s = state();
+	// Chunks in flight are few (window depth plus the alloc gap), so a small
+	// linear de-dupe beats a per-tick unordered_set allocation on the main
+	// thread. A chunk counts while its requests are live OR while it sits in
+	// the render-thread alloc gap (posted marker, requests not attached yet).
+	// Terminal requests leave the count immediately: the driver must be able
+	// to refill the window even on a frame whose completion poll was deferred.
+	std::vector<uint64_t> ids;
+	ids.reserve(8);
+	int anonymous = 0;
+	for (std::unordered_map<int64_t, Tracked>::const_iterator it = s.pending.begin(); it != s.pending.end(); ++it) {
+		const Tracked &t = it->second;
+		if (p_tag != 0 && t.tag != p_tag) {
+			continue;
+		}
+		if (!t.is_gpu || t.gpu_failed) {
+			continue;
+		}
+		bool in_flight = t.gpu_chunk_posted;
+		for (int i = 0; !in_flight && i < t.requests.size(); ++i) {
+			if (!is_terminal(t.requests[i])) {
+				in_flight = true;
+			}
+		}
+		if (!in_flight) {
+			continue;
+		}
+		if (t.gpu_chunk_id == 0) {
+			// Legacy or injected entry with no chunk id: never collapse these
+			// into a single chunk.
+			++anonymous;
+			continue;
+		}
+		bool seen = false;
+		for (size_t i = 0; i < ids.size(); ++i) {
+			if (ids[i] == t.gpu_chunk_id) {
+				seen = true;
+				break;
+			}
+		}
+		if (!seen) {
+			ids.push_back(t.gpu_chunk_id);
+		}
+	}
+	return static_cast<int>(ids.size()) + anonymous;
 }
 
 bool DSPreloader::has_gpu_requests_in_flight(uint64_t p_tag) {

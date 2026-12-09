@@ -165,6 +165,7 @@ public:
 	int get_unbuilt_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_cpu_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_gpu_prewarm_count(uint64_t p_tag = 0) const;
+	int get_in_flight_gpu_chunk_count(uint64_t p_tag = 0) const;
 	bool has_gpu_requests_in_flight(uint64_t p_tag = 0) const;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// C++-only test seams; deliberately not bound (no new GDScript surface).

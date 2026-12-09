@@ -1132,6 +1132,10 @@ int DSTextureCache::get_unbuilt_gpu_prewarm_count(uint64_t p_tag) const {
 	return DSPreloader::get_unbuilt_gpu_prewarm_count(p_tag);
 }
 
+int DSTextureCache::get_in_flight_gpu_chunk_count(uint64_t p_tag) const {
+	return DSPreloader::get_in_flight_gpu_chunk_count(p_tag);
+}
+
 bool DSTextureCache::has_gpu_requests_in_flight(uint64_t p_tag) const {
 	return DSPreloader::has_gpu_requests_in_flight(p_tag);
 }

@@ -267,3 +267,101 @@ GDEX_TEST_T(stream_driver, background_pacing_toggle_never_tears_tick_state, TAG_
 	GDEX_EXPECT_EQ(driver->get_gpu_window_chunks(), 1);
 	GDEX_EXPECT_EQ(driver->get_cpu_loading_burst_streak(), 0);
 }
+
+GDEX_TEST_T(stream_driver, gpu_window_steps_up_only_after_warm_streak, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	int streak = 0;
+	int window = 1;
+	for (int i = 0; i + 1 < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 1);
+	GDEX_EXPECT_EQ(streak, DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES - 1);
+
+	window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 4, streak);
+	GDEX_EXPECT_EQ(window, 2);
+	GDEX_EXPECT_EQ(streak, 0);
+
+	// Another full streak steps up again, never past the configured ceiling.
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 3);
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES * 4; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 4);
+}
+
+GDEX_TEST_T(stream_driver, gpu_window_mild_and_heavy_collapse_and_reset_streak, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	int streak = 5;
+	int window = 3;
+	window = DSStreamDriver::step_gpu_window(window, "mild", 20.0, 16.6, 8192, 4, streak);
+	GDEX_EXPECT_EQ(window, 2);
+	GDEX_EXPECT_EQ(streak, 0);
+
+	streak = 5;
+	window = 3;
+	window = DSStreamDriver::step_gpu_window(window, "heavy", 40.0, 16.6, 8192, 4, streak);
+	GDEX_EXPECT_EQ(window, 1);
+	GDEX_EXPECT_EQ(streak, 0);
+
+	// A warm label on an over-budget frame does not step; it clears the streak.
+	streak = 5;
+	window = 2;
+	window = DSStreamDriver::step_gpu_window(window, "warm", 20.0, 16.6, 8192, 4, streak);
+	GDEX_EXPECT_EQ(window, 2);
+	GDEX_EXPECT_EQ(streak, 0);
+}
+
+GDEX_TEST_T(stream_driver, gpu_window_low_vram_caps_warm_depth_at_two, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	int streak = 0;
+	int window = 1;
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 4000, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 2);
+
+	// It cannot exceed 2 on a 4 GiB card, however long the streak runs.
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES * 4; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 4000, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 2);
+
+	streak = 0;
+	window = DSStreamDriver::step_gpu_window(window, "mild", 20.0, 16.6, 4000, 4, streak);
+	GDEX_EXPECT_EQ(window, 1);
+
+	// Unknown (0) VRAM keeps the configured ceiling.
+	streak = 0;
+	window = 1;
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 0, 4, streak);
+	}
+	GDEX_EXPECT_EQ(window, 2);
+}
+
+GDEX_TEST_T(stream_driver, gpu_window_never_returns_zero_for_degenerate_config, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	int streak = 0;
+
+	// A raw set_pacing call can bypass the GDScript 1..16 clamp. A zero ceiling
+	// must not become a zero window, which would stop every GPU pump.
+	GDEX_EXPECT_EQ(DSStreamDriver::step_gpu_window(0, "warm", 8.0, 16.6, 8192, 0, streak), 1);
+	streak = DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES;
+	GDEX_EXPECT_EQ(DSStreamDriver::step_gpu_window(3, "warm", 8.0, 16.6, 4000, 0, streak), 1);
+	streak = 0;
+	GDEX_EXPECT_EQ(DSStreamDriver::step_gpu_window(3, "mild", 20.0, 16.6, 8192, 0, streak), 1);
+	streak = 0;
+	GDEX_EXPECT_EQ(DSStreamDriver::step_gpu_window(3, "heavy", 40.0, 16.6, 8192, 0, streak), 1);
+
+	// A positive ceiling of one still caps the step after a long streak.
+	streak = 0;
+	int window = 0;
+	for (int i = 0; i < DSStreamDriver::GPU_WARM_STREAK_STEP_FRAMES * 2; ++i) {
+		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 1, streak);
+	}
+	GDEX_EXPECT_EQ(window, 1);
+}

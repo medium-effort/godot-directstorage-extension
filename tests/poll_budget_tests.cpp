@@ -57,22 +57,51 @@ struct PrewarmBudgetTest {
 	// complete_gpu_entry() without storing, but still charges its estimate to
 	// the slice byte budget. Used to pin that the first-item exemption survives
 	// only for constant-cost GPU entries.
-	static int64_t inject_gpu_failed_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta) {
+	static int64_t inject_gpu_failed_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
+			uint64_t p_chunk_id = 0, bool p_posted = false) {
 		DSPreloader::Tracked tracked;
 		tracked.tag = p_tag;
 		tracked.meta = p_meta;
 		tracked.is_gpu = true;
 		tracked.gpu_failed = true;
+		tracked.gpu_chunk_id = p_chunk_id;
+		tracked.gpu_chunk_posted = p_posted;
 		return publish(tracked);
 	}
 
 	static int64_t inject_gpu_request_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
-			const Ref<DSRequest> &p_req) {
+			const Ref<DSRequest> &p_req, uint64_t p_chunk_id = 0) {
 		DSPreloader::Tracked tracked;
 		tracked.tag = p_tag;
 		tracked.meta = p_meta;
 		tracked.is_gpu = true;
 		tracked.requests.push_back(p_req);
+		tracked.gpu_chunk_id = p_chunk_id;
+		// Requests are attached, so the posted marker is already cleared.
+		return publish(tracked);
+	}
+
+	static int64_t inject_gpu_posted_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
+			uint64_t p_chunk_id) {
+		// Render-thread alloc gap: posted to the render thread, requests not
+		// attached yet. The chunk is in flight even though pending has no requests.
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = p_meta;
+		tracked.is_gpu = true;
+		tracked.gpu_chunk_id = p_chunk_id;
+		tracked.gpu_chunk_posted = true;
+		return publish(tracked);
+	}
+
+	static int64_t inject_gpu_backlog_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
+			uint64_t p_chunk_id) {
+		// Still queued in gpu_chunks: no posted marker and no requests yet.
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = p_meta;
+		tracked.is_gpu = true;
+		tracked.gpu_chunk_id = p_chunk_id;
 		return publish(tracked);
 	}
 
@@ -585,6 +614,80 @@ GDEX_TEST_T(poll_budget, has_gpu_requests_in_flight_tracks_non_terminal_gpu_entr
 	req_submitted->set_status(godot::DSRequest::STATUS_COMPLETED);
 	GDEX_EXPECT_FALSE(cache->has_gpu_requests_in_flight(tag_a));
 	GDEX_EXPECT_FALSE(cache->has_gpu_requests_in_flight(0));
+}
+
+GDEX_TEST_T(poll_budget, in_flight_gpu_chunks_counts_posted_chunks_by_id, TAG_UNIT) {
+	godot::DSTextureCache *cache = make_budget_cache(ctx);
+	const uint64_t tag_a = 98021ULL;
+	const uint64_t tag_b = 98022ULL;
+	godot::DSPreloader::Payload meta = make_payload("res://gpu_chunk_count.png", 64);
+
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(0), 0);
+
+	// Four textures of one attached chunk count once.
+	for (int i = 0; i < 4; ++i) {
+		godot::Ref<godot::DSRequest> req;
+		req.instantiate();
+		req->set_status(godot::DSRequest::STATUS_SUBMITTED);
+		godot::PrewarmBudgetTest::inject_gpu_request_entry(tag_a, meta, req, 7);
+	}
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_a), 1);
+
+	// Two more distinct posted chunks in the render-thread alloc gap count too.
+	godot::PrewarmBudgetTest::inject_gpu_posted_entry(tag_a, meta, 8);
+	godot::PrewarmBudgetTest::inject_gpu_posted_entry(tag_a, meta, 9);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_a), 3);
+
+	// Unposted backlog is not in flight, whatever its chunk id.
+	for (int i = 0; i < 3; ++i) {
+		godot::PrewarmBudgetTest::inject_gpu_backlog_entry(tag_a, meta, 11 + i);
+	}
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_a), 3);
+
+	// Terminal requests leave the window immediately, so an over-budget frame
+	// where completion polling is deferred cannot wedge all future pumping.
+	godot::Ref<godot::DSRequest> req_done;
+	req_done.instantiate();
+	req_done->set_status(godot::DSRequest::STATUS_COMPLETED);
+	godot::PrewarmBudgetTest::inject_gpu_request_entry(tag_a, meta, req_done, 40);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_a), 3);
+
+	// Another tag does not leak into a tag-scoped count.
+	{
+		godot::Ref<godot::DSRequest> req;
+		req.instantiate();
+		req->set_status(godot::DSRequest::STATUS_SUBMITTED);
+		godot::PrewarmBudgetTest::inject_gpu_request_entry(tag_b, meta, req, 20);
+	}
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_a), 3);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag_b), 1);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(0), 4);
+}
+
+GDEX_TEST_T(poll_budget, in_flight_gpu_chunks_excludes_failed_and_terminal, TAG_UNIT) {
+	godot::DSTextureCache *cache = make_budget_cache(ctx);
+	const uint64_t tag = 98023ULL;
+	godot::DSPreloader::Payload meta = make_payload("res://gpu_chunk_edges.png", 64);
+
+	// A failed posted chunk never counts.
+	godot::PrewarmBudgetTest::inject_gpu_failed_entry(tag, meta, 30, true);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag), 0);
+
+	// Terminal requests are done at the hardware level. The wrapper is still in
+	// s.pending awaiting poll_completed(), but it must not hold a window slot.
+	godot::Ref<godot::DSRequest> req_done;
+	req_done.instantiate();
+	req_done->set_status(godot::DSRequest::STATUS_COMPLETED);
+	godot::PrewarmBudgetTest::inject_gpu_request_entry(tag, meta, req_done, 31);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag), 0);
+
+	// Anonymous entries (no chunk id) are never collapsed into one chunk.
+	godot::Ref<godot::DSRequest> req_anon;
+	req_anon.instantiate();
+	req_anon->set_status(godot::DSRequest::STATUS_SUBMITTED);
+	godot::PrewarmBudgetTest::inject_gpu_request_entry(tag, meta, req_anon, 0);
+	godot::PrewarmBudgetTest::inject_gpu_request_entry(tag, meta, req_anon, 0);
+	GDEX_EXPECT_EQ(cache->get_in_flight_gpu_chunk_count(tag), 2);
 }
 
 GDEX_TEST_T(poll_budget, background_pacing_caps_in_flight_build_bytes_while_allowing_first_oversize, TAG_UNIT) {

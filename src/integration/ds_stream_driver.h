@@ -64,6 +64,14 @@ public:
 	// transitions the GUT suite used to assert in GDScript.
 	static String effective_gpu_slice_label(const String &p_label, double p_frame_ms,
 			double p_mild_budget_ms, double p_heavy_budget_ms);
+	// Consecutive warm frames required before the background GPU window steps up.
+	static constexpr int GPU_WARM_STREAK_STEP_FRAMES = 6;
+	// Background GPU window step with warm-streak hysteresis. Returns the next
+	// window depth and advances r_streak in place. Pure so gdextest can pin the
+	// transitions without a device, a RenderingDevice or a real VRAM query.
+	static int step_gpu_window(int p_current_window, const String &p_label, double p_frame_ms,
+			double p_mild_budget_ms, int64_t p_dedicated_vram_mb,
+			int p_max_window, int &r_streak);
 	bool should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms);
 	void step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
 			double p_heavy_at, int p_cores, bool p_did_pump);
@@ -84,6 +92,7 @@ public:
 	int64_t get_cpu_window_bytes() const { return cpu_window_bytes; }
 	int get_cpu_loading_burst_streak() const { return cpu_loading_burst_streak; }
 	int get_gpu_window_chunks() const { return gpu_window_chunks; }
+	int get_gpu_warm_streak() const { return gpu_warm_streak; }
 	int get_active_task_count() const;
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -157,6 +166,7 @@ private:
 	bool drain_reported = true;
 
 	int gpu_window_chunks = 1;
+	int gpu_warm_streak = 0;
 	int gpu_pump_frames_since = 0;
 	int gpu_pump_cooldown_frames = 0;
 	int gpu_loading_burst_streak = 0;
