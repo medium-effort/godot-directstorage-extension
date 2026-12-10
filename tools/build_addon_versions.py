@@ -405,11 +405,15 @@ def _is_workdir_build_fresh(work_dir: Path, build_target: str) -> tuple[bool, st
 
 
 def _bootstrap_temp_worktree(ps_exe: str, worktree_dir: Path) -> None:
+    # Match .config/wt.toml pre-start order: share godot-cpp before writing .env.
+    # wt_bootstrap_env.ps1 only sets GODOT_CPP_PREBUILT=1 when the -GodotCppPrebuilt
+    # switch is passed and a prebuilt .lib is already linked here; SConstruct
+    # refuses to compile otherwise when the shared gen/libs are present.
     steps = [
         [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TOOLS_DIR / "wt_bootstrap_submodules.ps1"), str(REPO_ROOT), str(worktree_dir)],
         [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TOOLS_DIR / "wt_bootstrap_directstorage.ps1"), str(REPO_ROOT), str(worktree_dir)],
-        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TOOLS_DIR / "wt_bootstrap_env.ps1"), str(REPO_ROOT), str(worktree_dir / ".env")],
         [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TOOLS_DIR / "wt_share_godot_cpp.ps1"), str(REPO_ROOT), str(worktree_dir)],
+        [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(TOOLS_DIR / "wt_bootstrap_env.ps1"), str(REPO_ROOT), str(worktree_dir / ".env"), "-GodotCppPrebuilt"],
     ]
     for cmd in steps:
         _run_cmd(cmd, cwd=worktree_dir)
