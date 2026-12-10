@@ -61,6 +61,8 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace godot {
 
@@ -75,6 +77,11 @@ constexpr uint64_t kTrackedFormatMask =
 		Mesh::ARRAY_FORMAT_COLOR |
 		Mesh::ARRAY_FORMAT_TEX_UV |
 		Mesh::ARRAY_FORMAT_TEX_UV2;
+
+bool warm_trace_enabled() {
+	const char *value = std::getenv("DSGD_PSO_WARM_TRACE");
+	return value != nullptr && std::string(value) == "1";
+}
 
 } // namespace
 
@@ -508,14 +515,13 @@ const std::vector<DSPsoWarmer::MeshSurfaceInfo> &DSPsoWarmer::_get_mesh_surface_
 	}
 
 	std::vector<MeshSurfaceInfo> surfaces;
-	bool has_shadow_mesh = false;
-	if (ArrayMesh *am = Object::cast_to<ArrayMesh>(p_mesh.ptr())) {
-		has_shadow_mesh = am->get_shadow_mesh().is_valid();
-	}
+	ArrayMesh *am = Object::cast_to<ArrayMesh>(p_mesh.ptr());
+	const bool has_shadow_mesh = am != nullptr && am->get_shadow_mesh().is_valid();
 
 	RenderingServer *rs = RenderingServer::get_singleton();
 	const RID mesh_rid = p_mesh->get_rid();
 	const int32_t scount = p_mesh->get_surface_count();
+	const bool trace = warm_trace_enabled();
 	surfaces.reserve(static_cast<size_t>(std::max<int32_t>(0, scount)));
 
 	for (int32_t s = 0; s < scount; ++s) {
@@ -523,9 +529,17 @@ const std::vector<DSPsoWarmer::MeshSurfaceInfo> &DSPsoWarmer::_get_mesh_surface_
 		info.has_shadow_mesh = has_shadow_mesh;
 		info.material = p_mesh->surface_get_material(s);
 
+		uint64_t rid_fmt = 0;
 		if (rs != nullptr && mesh_rid.is_valid()) {
 			Dictionary surf_dict = rs->mesh_get_surface(mesh_rid, s);
-			const uint64_t raw_fmt = static_cast<uint64_t>(int64_t(surf_dict.get("format", 0)));
+			rid_fmt = static_cast<uint64_t>(int64_t(surf_dict.get("format", 0)));
+		}
+		// ArrayMesh exposes the authoritative vertex layout, including UV2. The
+		// RID dictionary is only a fallback for Mesh types that do not expose it.
+		const uint64_t array_fmt = am != nullptr ? static_cast<uint64_t>(am->surface_get_format(s)) : 0ULL;
+		uint64_t raw_fmt = array_fmt != 0 ? array_fmt : rid_fmt;
+
+		if (raw_fmt != 0) {
 			info.format_mask = raw_fmt & kTrackedFormatMask;
 			info.compressed = (raw_fmt & Mesh::ARRAY_FLAG_COMPRESS_ATTRIBUTES) != 0;
 			info.skinned = (raw_fmt & Mesh::ARRAY_FORMAT_BONES) != 0;
@@ -550,9 +564,23 @@ const std::vector<DSPsoWarmer::MeshSurfaceInfo> &DSPsoWarmer::_get_mesh_surface_
 				}
 				info.format_mask = mask;
 				info.skinned = arrays[Mesh::ARRAY_BONES].get_type() != Variant::NIL;
+				raw_fmt = mask;
 			} else {
 				info.format_mask = kDefaultFormatMask;
+				raw_fmt = kDefaultFormatMask;
 			}
+		}
+
+		if (trace) {
+			std::fprintf(stdout,
+					"DSGD_WARM_SURF mesh=%lld surf=%d rid_fmt=0x%llx array_fmt=0x%llx raw_fmt=0x%llx tracked=0x%llx compressed=%d skinned=%d\n",
+					static_cast<long long>(mid), s,
+					static_cast<unsigned long long>(rid_fmt),
+					static_cast<unsigned long long>(array_fmt),
+					static_cast<unsigned long long>(raw_fmt),
+					static_cast<unsigned long long>(info.format_mask),
+					info.compressed ? 1 : 0,
+					info.skinned ? 1 : 0);
 		}
 		surfaces.push_back(std::move(info));
 	}
@@ -599,6 +627,13 @@ void DSPsoWarmer::_register_entry(
 			pm_id);
 
 	std::string full_key = mkey + suffix;
+	if (warm_trace_enabled()) {
+		std::fprintf(stdout,
+				"DSGD_WARM_ENTRY key=%s fmt=0x%llx gi=%d shadow=%d multi=%d\n",
+				full_key.c_str(),
+				static_cast<unsigned long long>(p_format_mask),
+				p_gi_mode, p_cast_shadow, p_is_multimesh ? 1 : 0);
+	}
 	auto existing = seen_entry_keys.find(full_key);
 	if (existing != seen_entry_keys.end()) {
 		if (p_cast_shadow != GeometryInstance3D::SHADOW_CASTING_SETTING_OFF) {
