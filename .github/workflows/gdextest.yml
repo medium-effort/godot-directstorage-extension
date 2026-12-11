@@ -132,26 +132,34 @@ jobs:
     
     steps:
       - name: Checkout repository
+        id: checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
 
       - name: Configure C++ compiler (Linux/Ubuntu)
+        id: configure_compiler_linux
         if: runner.os == 'Linux'
         run: |
+          exec > >(tee configure-compiler.log) 2>&1
           sudo apt-get update
           sudo apt-get install -y g++ make python3-pip
           
       - name: Configure C++ compiler (macOS)
+        id: configure_compiler_macos
         if: runner.os == 'macOS'
         run: |
+          exec > >(tee configure-compiler.log) 2>&1
           brew install cmake
           
       - name: Configure Python and SCons
+        id: configure_python
         run: |
+          exec > >(tee configure-python.log) 2>&1
           python -m pip install --upgrade pip setuptools wheel scons
 
       - name: Fetch DirectStorage SDK (Windows)
+        id: fetch_ds
         # The DirectStorage runtime DLLs and import library are EULA-bound and are
         # not committed (see tools/fetch_directstorage.py). CI is the only
         # non-interactive path, so the acceptance is explicit here. Local builds
@@ -160,6 +168,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          exec > >(tee fetch-directstorage.log) 2>&1
           python tools/fetch_directstorage.py --version 1.3.0 --decision accept
 
       - name: Cache Godot binary
@@ -169,9 +178,11 @@ jobs:
           key: godot-4.7.2-${{ matrix.os }}
 
       - name: Download Godot 4.7.2
+        id: download_godot
         shell: bash
         run: |
           set -euo pipefail
+          exec > >(tee download-godot.log) 2>&1
           case "${{ runner.os }}" in
             Linux)
               FILE="Godot_v4.7.2-stable_linux.x86_64.zip"
@@ -210,6 +221,7 @@ jobs:
           key: godot-4.8-${{ matrix.os }}
 
       - name: Download Godot 4.8 (ubuntu)
+        id: download_godot48
         # Forward-compatibility probe: the same extension build is loaded by a
         # second engine release. Q84's RendererDummy fix lands in 4.8, but the
         # extension still has to load and pass the script suite there first.
@@ -217,6 +229,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          exec > >(tee download-godot48.log) 2>&1
           FILE="Godot_v4.8-stable_linux.x86_64.zip"
           BIN="Godot_v4.8-stable_linux.x86_64"
           if [ ! -f godot-4.8.zip ]; then
@@ -251,6 +264,7 @@ jobs:
         run: echo "SCONS_CACHE_ENTRIES=$(find .scons-cache -type f 2>/dev/null | wc -l | tr -d ' ')" >> "$GITHUB_ENV"
 
       - name: Verify native ARM64 Python (Windows ARM64)
+        id: verify_python
         # The windows-11-arm image ships native ARM64 Python. Fail loudly if an
         # emulated x64 interpreter is on PATH: SCons would then build x64 DLLs
         # that an ARM64 Godot cannot load, surfacing much later as a confusing
@@ -258,6 +272,7 @@ jobs:
         if: matrix.os == 'windows-11-arm'
         shell: bash
         run: |
+          exec > >(tee verify-python.log) 2>&1
           MACHINE=$(python -c "import platform; print(platform.machine())")
           echo "Python platform.machine()=$MACHINE"
           case "$MACHINE" in
@@ -444,33 +459,67 @@ jobs:
           GODOT_48: ${{ env.GODOT_48 }}
 
       - name: Publish failure summary
-        # Runs for ANY failed step, not just a broken SCons build: a failure in
-        # the GDScript validation step previously produced no job summary at
-        # all because that step ran after the build-only summary step.
+        # Runs for ANY failed step and reports the EARLIEST one: a skipped build
+        # is not a build failure, so a setup failure (e.g. missing unzip) must
+        # not be summarized from a nonexistent scons-build.log. Setup steps tee
+        # their output to a log so the first error line reaches the summary.
         if: failure()
         shell: bash
         run: |
-          if [ "${{ steps.build.outcome }}" != "success" ]; then
+          report_setup_failure() {
+            local label="$1" log="$2"
+            echo "Publishing setup failure summary from ${label}"
+            if [ -f "$log" ]; then
+              python .github/scripts/extract_build_errors.py "$log" --kind setup
+            else
+              printf '### ❌ Setup Failure on %s\n\nThe `%s` step failed before the build and no step log was captured. Open that step in the Actions UI for the error.\n' "${RUNNER_OS:-Unknown OS}" "$label" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          }
+
+          if [ "${{ steps.checkout.outcome }}" = "failure" ]; then
+            report_setup_failure "Checkout repository" "checkout.log"
+          elif [ "${{ steps.configure_compiler_linux.outcome }}" = "failure" ]; then
+            report_setup_failure "Configure C++ compiler (Linux/Ubuntu)" "configure-compiler.log"
+          elif [ "${{ steps.configure_compiler_macos.outcome }}" = "failure" ]; then
+            report_setup_failure "Configure C++ compiler (macOS)" "configure-compiler.log"
+          elif [ "${{ steps.configure_python.outcome }}" = "failure" ]; then
+            report_setup_failure "Configure Python and SCons" "configure-python.log"
+          elif [ "${{ steps.fetch_ds.outcome }}" = "failure" ]; then
+            report_setup_failure "Fetch DirectStorage SDK (Windows)" "fetch-directstorage.log"
+          elif [ "${{ steps.download_godot.outcome }}" = "failure" ]; then
+            report_setup_failure "Download Godot 4.7.2" "download-godot.log"
+          elif [ "${{ steps.download_godot48.outcome }}" = "failure" ]; then
+            report_setup_failure "Download Godot 4.8 (ubuntu)" "download-godot48.log"
+          elif [ "${{ steps.verify_python.outcome }}" = "failure" ]; then
+            report_setup_failure "Verify native ARM64 Python (Windows ARM64)" "verify-python.log"
+          elif [ "${{ steps.build.outcome }}" = "failure" ]; then
             echo "Publishing build failure summary from scons-build.log"
             python .github/scripts/extract_build_errors.py scons-build.log --kind build
           elif [ "${{ steps.gdscript.outcome }}" = "failure" ]; then
             echo "Publishing validation failure summary from gdscript-check.log"
             python .github/scripts/extract_build_errors.py gdscript-check.log --kind validation
           else
+            FAILED_TEST=0
             if [ "${{ steps.gdextest.outcome }}" = "failure" ]; then
               echo "Publishing gdextest failure summary from gdextest.log"
               # Compiler diagnostics for the failing source lines live in the
               # build log, not the test log. Attach them so the summary carries
               # the root cause (e.g. Clang -Wdangling) without opening the run.
               python .github/scripts/extract_build_errors.py gdextest.log --kind test --context-log scons-build.log
+              FAILED_TEST=1
             fi
             if [ "${{ steps.gut.outcome }}" = "failure" ]; then
               echo "Publishing GUT failure summary from gut.log"
               python .github/scripts/extract_build_errors.py gut.log --kind test
+              FAILED_TEST=1
             fi
             if [ "${{ steps.gut48.outcome }}" = "failure" ]; then
               echo "Publishing GUT (Godot 4.8) failure summary from gut-4.8.log"
               python .github/scripts/extract_build_errors.py gut-4.8.log --kind test
+              FAILED_TEST=1
+            fi
+            if [ "$FAILED_TEST" -eq 0 ]; then
+              printf '### ❌ Job Failure on %s\n\nNo failed step with a captured log was found. Open the failing step in the Actions UI for details.\n' "${RUNNER_OS:-Unknown OS}" >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
 

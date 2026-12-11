@@ -42,6 +42,7 @@ ERROR_PATTERNS = [
     re.compile(r"^\[SCons\] ERROR:", re.IGNORECASE),                     # SConstruct validation abort
     re.compile(r"^\s*SCRIPT ERROR:", re.IGNORECASE),                     # Godot GDScript
     re.compile(r"^\s*ERROR:\s"),                                         # Godot engine error
+    re.compile(r"\bcommand not found\b", re.IGNORECASE),                 # shell: missing tool in a bash step
     TEST_FAILURE_PATTERN,                                                # gdextest failing test
 ]
 
@@ -54,6 +55,13 @@ FAILURE_KINDS = {
         "unit": "error(s)",
         "empty": "No compiler error patterns detected in log. Check the build log tail below.",
         "tail": "Build Log",
+    },
+    "setup": {
+        "heading": "Setup Failure",
+        "diagnostics": "Diagnostics",
+        "unit": "error(s)",
+        "empty": "No error patterns detected in the setup log. Check the log tail below.",
+        "tail": "Setup Log",
     },
     "validation": {
         "heading": "Validation Failure",
