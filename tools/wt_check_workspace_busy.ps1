@@ -25,7 +25,7 @@
     The machine-wide guard is a conservative addition: a landing into workspace A
     is artifact-safe while a guarded test runs in workspace B, but this check
     reports BUSY for any machine-wide guard so a landing waits until no guarded
-    test is active anywhere. Other runnable tools (check_scripts.ps1,
+    test is active anywhere. Other runnable tools (check_scripts.py,
     ensure_project_imported.ps1, the export-contract gate, run_gut.py,
     scons_cache.ps1) expose no mutex, so this check cannot see them. Treat that
     as a known gap, not as proof that no tool is running.

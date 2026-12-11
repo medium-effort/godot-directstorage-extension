@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Headless GDScript syntax validation for the DirectStorage addon scripts.
 
-Rewrite of check_scripts.ps1 in Python. Resolves the Godot console executable from
-environment variables, .env, or PATH (the PATH_ALLOWLIST.md lookup is intentionally
-omitted). Runs the project import helper if present, then validates every *.gd
-file under the addon scripts directory with `godot --headless --editor --check-only`.
+Replacement for the deprecated check_scripts.ps1. Resolves the Godot console
+executable from environment variables, .env, or PATH (the PATH_ALLOWLIST.md lookup
+is intentionally omitted). Runs the project import helper if present, then validates
+every *.gd file under the addon scripts directory with `godot --headless --editor
+--check-only`.
 
-Exit codes: 0 on success, 1 on parse/import failure.
+Exit codes: 0 on success, 1 on parse/import failure, 2 when the compiled GDExtension
+editor library is missing (an environment precondition: no script was validated).
 """
 
 import argparse
+import platform
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +20,42 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
 sys.path.insert(0, str(TOOLS_DIR))
 from godot_path import resolve_godot, resolve_powershell  # noqa: E402
+
+
+def editor_library_path(manifest):
+    """Resolve the editor library named in the addon manifest for this OS/arch.
+
+    Returns None when the platform has no matching entry, so an unsupported
+    architecture falls through to Godot's own error instead of a false guard.
+    """
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    if system == "windows":
+        key = "windows.editor.arm64" if machine in ("arm64", "aarch64") else "windows.editor.x86_64"
+    elif system == "linux":
+        key = "linux.editor.x86_64"
+    elif system == "darwin":
+        key = "macos.editor"
+    else:
+        return None
+
+    if not manifest.is_file():
+        return None
+    in_libraries = False
+    with manifest.open("r", encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if line.startswith("[") and line.endswith("]"):
+                in_libraries = line[1:-1].strip() == "libraries"
+                continue
+            if not in_libraries or line.startswith(";") or line.startswith("#") or "=" not in line:
+                continue
+            name, value = line.split("=", 1)
+            if name.strip() == key:
+                relative = value.strip().strip('"').strip("'")
+                if relative:
+                    return manifest.parent / relative
+    return None
 
 
 def main() -> int:
@@ -51,6 +90,24 @@ def main() -> int:
     if not script_files:
         print(f"[check_scripts] No GDScript (*.gd) files found in '{scripts_dir}'.")
         return 0
+
+    # A --check-only run loads the editor library named in the addon manifest. Without
+    # the binary Godot registers no native classes, so scripts referencing DSPkg,
+    # DSCrypto or DSTools report false "Identifier ... not declared" errors and the
+    # footer blames the source. Fail before the import helper and before one Godot
+    # process per script.
+    manifest = scripts_dir.parent / "directstorage_accelerator.gdextension"
+    library = editor_library_path(manifest)
+    if library is not None and not library.is_file():
+        print("=" * 80, file=sys.stderr)
+        print(" [PARSE CHECK SKIPPED] GDExtension editor library is not built in this checkout.", file=sys.stderr)
+        print(f" Missing: {library}", file=sys.stderr)
+        print(" Without it Godot cannot register DSPkg, DSCrypto, DSTools and the other native", file=sys.stderr)
+        print(" classes, so a parse check would only report false 'Identifier not declared' errors.", file=sys.stderr)
+        print(" Build the addon first (for example .vscode/build_remote.ps1 -Local -Target", file=sys.stderr)
+        print(" template_debug), then re-run this check. No GDScript file was validated.", file=sys.stderr)
+        print("=" * 80, file=sys.stderr)
+        return 2
 
     # Runtime version table check (best effort)
     runtime_check_py = repo_root / "tools" / "check_runtime_versions.py"

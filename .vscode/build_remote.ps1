@@ -2348,17 +2348,14 @@ if (-not $SkipVerify) {
     } else {
         Write-Status "[verify] Validating addon GDScript syntax..." -ForegroundColor Cyan
         $checkScriptPy = Join-Path $PSScriptRoot "..\tools\check_scripts.py"
-        $checkScriptPs1 = Join-Path $PSScriptRoot "check_scripts.ps1"
-        if (Test-Path -LiteralPath $checkScriptPy) {
-            & python $checkScriptPy
-            if ($LASTEXITCODE -ne 0) {
-                Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
-            }
-        } elseif (Test-Path -LiteralPath $checkScriptPs1) {
-            & powershell -ExecutionPolicy Bypass -File $checkScriptPs1
-            if ($LASTEXITCODE -ne 0) {
-                Show-BuildFailure -Step "GDScript Verification" -Message "One or more addon GDScript files failed syntax validation. Aborting before sync." -Code 1
-            }
+        if (-not (Test-Path -LiteralPath $checkScriptPy)) {
+            Show-BuildFailure -Step "GDScript Verification" -Message "tools/check_scripts.py is missing; cannot validate addon GDScript syntax." -Code 1
+        }
+        & python $checkScriptPy
+        $checkExit = $LASTEXITCODE
+        if ($checkExit -ne 0) {
+            $reason = if ($checkExit -eq 2) { "the GDExtension editor library has not been built" } else { "one or more addon GDScript files failed syntax validation" }
+            Show-BuildFailure -Step "GDScript Verification" -Message "GDScript verification failed (exit $checkExit): $reason. Aborting before sync." -Code 1
         }
 
         # 5b-2. Authored Scene Load Verification

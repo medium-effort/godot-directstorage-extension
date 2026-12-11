@@ -1,3 +1,5 @@
+# DEPRECATED: use tools/check_scripts.py instead. This checker is kept for
+# historical reference only and is no longer called by the build or VS Code tasks.
 <#
 .SYNOPSIS
     Runs headless GDScript syntax validation across addon scripts.
@@ -111,6 +113,67 @@ $scriptFiles = @(Get-ChildItem -LiteralPath $absScriptsDir -Filter "*.gd" -File 
 if ($scriptFiles.Count -eq 0) {
     Write-Warning "[check_scripts] No GDScript (*.gd) files found in '$absScriptsDir'."
     exit 0
+}
+
+# A --check-only run loads the editor library named in the addon manifest. When that
+# binary has not been built yet (fresh worktree, a release-only build, etc.) Godot
+# registers no native classes, so scripts referencing DSPkg, DSCrypto or DSTools
+# report "Identifier ... not declared" and the footer blames the source instead of
+# the missing artifact. Read the manifest's editor entry up front and stop before
+# spawning one Godot process per script.
+function Get-EditorLibraryRelativePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$Key
+    )
+
+    $inLibraries = $false
+    foreach ($line in (Get-Content -LiteralPath $ManifestPath)) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inLibraries = ($matches[1] -eq "libraries")
+            continue
+        }
+        if (-not $inLibraries -or $trimmed.StartsWith(";") -or $trimmed.StartsWith("#")) { continue }
+        $eq = $trimmed.IndexOf("=")
+        if ($eq -lt 0) { continue }
+        if ($trimmed.Substring(0, $eq).Trim() -eq $Key) {
+            return $trimmed.Substring($eq + 1).Trim().Trim('"')
+        }
+    }
+    return $null
+}
+
+$osIsWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
+$osIsLinux = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Linux)
+$osIsMacOS = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::OSX)
+$archIsArm64 = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64
+
+$editorKey = if ($osIsWindows) { if ($archIsArm64) { "windows.editor.arm64" } else { "windows.editor.x86_64" } }
+             elseif ($osIsLinux) { "linux.editor.x86_64" }
+             elseif ($osIsMacOS) { "macos.editor" }
+             else { $null }
+
+if ($editorKey) {
+    $addonDir = Split-Path -Parent $absScriptsDir
+    $manifestPath = Join-Path $addonDir "directstorage_accelerator.gdextension"
+    if (Test-Path -LiteralPath $manifestPath) {
+        $libraryRel = Get-EditorLibraryRelativePath -ManifestPath $manifestPath -Key $editorKey
+        if ($libraryRel) {
+            $libraryPath = Join-Path $addonDir $libraryRel
+            if (-not (Test-Path -LiteralPath $libraryPath)) {
+                Write-Host "================================================================================" -ForegroundColor Red
+                Write-Host " [PARSE CHECK SKIPPED] GDExtension editor library is not built in this checkout." -ForegroundColor White -BackgroundColor DarkRed
+                Write-Host " Missing: $libraryPath" -ForegroundColor Yellow
+                Write-Host " Without it Godot cannot register DSPkg, DSCrypto, DSTools and the other native" -ForegroundColor Yellow
+                Write-Host " classes, so a parse check would only report false 'Identifier not declared' errors." -ForegroundColor Yellow
+                Write-Host " Build the addon first (for example .vscode/build_remote.ps1 -Local -Target template_debug)," -ForegroundColor Yellow
+                Write-Host " then re-run this check. No GDScript file was validated." -ForegroundColor Yellow
+                Write-Host "================================================================================" -ForegroundColor Red
+                exit 2
+            }
+        }
+    }
 }
 
 # GDExtension classes resolve only when the project has been imported once: without

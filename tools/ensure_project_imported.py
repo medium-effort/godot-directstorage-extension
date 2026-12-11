@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Ensure a Godot project checkout has been imported (extension_list.cfg exists)."""
+"""Ensure a Godot project checkout has been imported.
+
+Both .godot/extension_list.cfg (so GDExtension classes resolve) and
+.godot/uid_cache.bin (so uid:// preloads resolve) must exist. The short
+--quit-after 4 pass writes the registry but exits before the scan persists the
+UID cache, so a longer second pass runs until both files are present.
+"""
 
 import argparse
 import subprocess
@@ -43,28 +49,34 @@ def main():
         return 1
 
     registry = project_abs / ".godot" / "extension_list.cfg"
+    uid_cache = project_abs / ".godot" / "uid_cache.bin"
 
     godot = resolve_godot(repo_root, args.godot)
     if not godot:
         print("[ensure-project-imported] Could not locate a Godot console executable.", file=sys.stderr)
         return 1
 
-    if registry.is_file():
+    if registry.is_file() and uid_cache.is_file():
         if not args.quiet:
-            print("[ensure-project-imported] already imported.")
+            print("[ensure-project-imported] already imported: registry + uid cache.")
         return 0
 
     if not args.quiet:
         print("[ensure-project-imported] Import needed; running the editor scan...")
 
     for frames in (4, 240):
-        if registry.is_file():
+        if registry.is_file() and uid_cache.is_file():
             break
         run_godot(godot, ["--headless", "--editor", "--quit-after", str(frames), "--path", str(project_abs)],
                   project_abs, args.timeout)
 
-    if not registry.is_file():
-        print("[ensure-project-imported] The import did not produce extension_list.cfg.", file=sys.stderr)
+    if not registry.is_file() or not uid_cache.is_file():
+        missing = []
+        if not registry.is_file():
+            missing.append("extension_list.cfg")
+        if not uid_cache.is_file():
+            missing.append("uid_cache.bin")
+        print(f"[ensure-project-imported] The import did not produce: {', '.join(missing)}. GDExtension classes or uid:// preloads will not resolve.", file=sys.stderr)
         return 1
 
     if not args.quiet:
