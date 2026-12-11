@@ -36,6 +36,13 @@ const LEGACY_BACKUP_DIR := "res://addons/directstorage_accelerator/.migration_ba
 ## disk-backed pattern: rebuild on miss/stale, prune entries no longer present.
 const FOOTPRINT_CACHE_PATH := "res://.godot/dsgd/footprint_cache.json"
 const FOOTPRINT_CACHE_SCHEMA := 1
+## Written by apply_migration and consumed by EditorPlugin after our importer is
+## registered. A headless migration writes sidecars before the editor starts; the
+## editor's early import pass can run before add_import_plugin() and rewrite them
+## with the stock importer. The marker lets that specific regression be repaired.
+const PENDING_MIGRATION_PATH := "res://.godot/dsgd_pending_migration.json"
+const PENDING_MIGRATION_SCHEMA := 1
+const PENDING_MIGRATION_MAX_ATTEMPTS := 2
 
 ## ZIPPacker.ZipAppend.APPEND_CREATE, duplicated as an int because naming the
 ## class here would make this whole file a parse error on an engine built
@@ -1116,6 +1123,7 @@ static func _is_dest_key(stripped: String) -> bool:
 static func apply_migration(entries: Array) -> Dictionary:
 	var reimport_sources: Array[String] = []
 	var failed: Array[Dictionary] = []
+	var pending_entries: Array[Dictionary] = []
 
 	for e in entries:
 		if not bool(e.get("eligible", false)):
@@ -1144,13 +1152,128 @@ static func apply_migration(entries: Array) -> Dictionary:
 				failed.append({"source": src_res, "error": "UID mismatch after rewrite"})
 				continue
 
+		var layered := str(mapped_params.get("__layered_target", "")) == "true"
+		pending_entries.append({
+			"source": src_res,
+			"mode": mode,
+			"params": mapped_params.duplicate(true),
+			"importer": str(e.get("target_importer", LAYERED_IMPORTER if layered else TARGET_IMPORTER)),
+			"version": int(e.get("expected_version", LAYERED_IMPORTER_VERSION if layered else TARGET_VERSION)),
+			"attempts": 0,
+		})
 		reimport_sources.append(src_res)
+
+	# The repair marker is replaced on every apply, so a new migration cannot
+	# inherit a stale repair list from an earlier run.
+	_write_pending_migration(pending_entries)
 
 	return {
 		"ok": failed.is_empty(),
 		"reimport_sources": reimport_sources,
 		"failed": failed,
 	}
+
+
+## Writes the pending-repair marker. An empty list removes any previous marker.
+## The marker lives under res://.godot so Godot never scans or imports it.
+static func _write_pending_migration(entries: Array[Dictionary]) -> int:
+	if entries.is_empty():
+		_clear_pending_migration()
+		return OK
+	var payload := {
+		"schema": PENDING_MIGRATION_SCHEMA,
+		"entries": entries,
+	}
+	return _atomic_write_bytes(PENDING_MIGRATION_PATH, JSON.stringify(payload).to_utf8_buffer())
+
+
+static func _load_pending_migration() -> Array[Dictionary]:
+	var raw := _read_bytes(PENDING_MIGRATION_PATH)
+	if raw.is_empty():
+		return []
+	var parsed: Variant = JSON.parse_string(raw.get_string_from_utf8())
+	if not (parsed is Dictionary):
+		return []
+	var payload: Dictionary = parsed
+	if int(payload.get("schema", -1)) != PENDING_MIGRATION_SCHEMA:
+		return []
+	var out: Array[Dictionary] = []
+	for item in payload.get("entries", []):
+		if item is Dictionary:
+			out.append(item)
+	return out
+
+
+static func _clear_pending_migration() -> void:
+	if not FileAccess.file_exists(PENDING_MIGRATION_PATH):
+		return
+	var err := DirAccess.remove_absolute(ProjectSettings.globalize_path(PENDING_MIGRATION_PATH))
+	if err != OK:
+		push_warning("Migration: failed to clear pending repair marker: %s" % error_string(err))
+
+
+## Repairs sidecars that the editor rewrote with the stock importer before our
+## import plugin was registered (cold first scan imports before plugin init).
+## Verified sidecars are dropped from the marker; the marker is removed once no
+## entry remains. Bounded to PENDING_MIGRATION_MAX_ATTEMPTS so a permanently
+## failing source cannot be rewritten on every editor start.
+static func repair_pending_migration() -> Dictionary:
+	var pending := _load_pending_migration()
+	if pending.is_empty():
+		return {"repaired": [], "failed": [], "pending": 0}
+
+	var repaired: Array[String] = []
+	var failed: Array[Dictionary] = []
+	var remaining: Array[Dictionary] = []
+
+	for item in pending:
+		var src := str(item.get("source", ""))
+		var imp_res := src + ".import"
+		var cp := _load_import(imp_res)
+		if cp == null:
+			failed.append({"source": src, "error": "Unreadable .import during repair"})
+			remaining.append(item)
+			continue
+
+		var expected_importer := str(item.get("importer", TARGET_IMPORTER))
+		var expected_version := int(item.get("version", TARGET_VERSION))
+		var importer := str(cp.get_value("remap", "importer", ""))
+		var iver := int(cp.get_value("remap", "importer_version", -1))
+
+		# importer_version=0 means the rewrite happened but no import has run yet.
+		# Keep that entry pending: the early pass may still be about to revert it.
+		if importer == expected_importer and iver >= expected_version:
+			continue
+
+		var attempts := int(item.get("attempts", 0)) + 1
+		if attempts > PENDING_MIGRATION_MAX_ATTEMPTS:
+			failed.append({"source": src, "error": "Repair attempt limit reached"})
+			continue
+
+		var raw := _read_bytes(imp_res)
+		if raw.is_empty():
+			failed.append({"source": src, "error": "Could not read .import"})
+			remaining.append(item)
+			continue
+
+		var mode := str(item.get("mode", "adopt"))
+		var params: Dictionary = item.get("params", {})
+		var err := _atomic_write_bytes(imp_res, rewrite_import(raw, mode, params))
+		if err != OK:
+			failed.append({"source": src, "error": "Repair write failed: %s" % error_string(err)})
+			remaining.append(item)
+			continue
+
+		item["attempts"] = attempts
+		remaining.append(item)
+		repaired.append(src)
+
+	if remaining.is_empty():
+		_clear_pending_migration()
+	else:
+		_write_pending_migration(remaining)
+
+	return {"repaired": repaired, "failed": failed, "pending": remaining.size()}
 
 
 # ==============================================================================

@@ -29,6 +29,7 @@ var _extra_artifacts: Array[String] = []
 func before_each() -> void:
 	_zip_to_clean = ""
 	_extra_artifacts.clear()
+	CORE._clear_pending_migration()
 	Helpers.ensure_clean_dir(TEST_DIR)
 	Helpers.ensure_clean_dir(V5_DIR)
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path("res://.godot/imported"))
@@ -45,6 +46,7 @@ func after_each() -> void:
 		if FileAccess.file_exists(zglob):
 			DirAccess.remove_absolute(zglob)
 		_cleanup_empty_backup_dir(CORE.DEFAULT_BACKUP_DIR)
+	CORE._clear_pending_migration()
 	Helpers.rm_dir_recursive(TEST_DIR)
 	Helpers.rm_dir_recursive(V5_DIR)
 
@@ -391,6 +393,71 @@ func test_upgrade_parameter_preservation() -> void:
 	assert_eq(CORE.action_mode_for_entry({"mode": "repair", "base_mode": "repair"}, 3), "upgrade")
 	assert_eq(CORE.action_mode_for_entry({"mode": "adopt", "base_mode": "adopt"}, 2), "adopt")
 	assert_eq(CORE.action_mode_for_entry({"base_mode": "adopt"}, 0), "skip")
+
+
+func _pending_entry(src: String, params: Dictionary) -> Array[Dictionary]:
+	return [{
+		"source": src,
+		"mode": "adopt",
+		"params": params,
+		"importer": CORE.TARGET_IMPORTER,
+		"version": CORE.TARGET_VERSION,
+		"attempts": 0,
+	}]
+
+
+func test_pending_migration_marker_roundtrip() -> void:
+	var src := TEST_DIR + "/marker.png"
+	assert_eq(CORE._write_pending_migration(_pending_entry(src, {"compression/mode": "0"})), OK)
+	var loaded := CORE._load_pending_migration()
+	assert_eq(loaded.size(), 1)
+	assert_eq(str(loaded[0].get("source", "")), src)
+	assert_eq(str(loaded[0].get("importer", "")), CORE.TARGET_IMPORTER)
+	assert_eq(int(loaded[0].get("version", -1)), CORE.TARGET_VERSION)
+	CORE._clear_pending_migration()
+	assert_eq(CORE._load_pending_migration().size(), 0)
+
+
+func test_repair_restores_stock_sidecar() -> void:
+	var src := TEST_DIR + "/repair.png"
+	var imp := src + ".import"
+	_write_text(
+		imp,
+		"[remap]\n\nimporter=\"texture\"\n"
+		+ "type=\"CompressedTexture2D\"\n"
+		+ "uid=\"%s\"\n\n" % TEST_UID
+		+ "[deps]\n\nsource_file=\"%s\"\n\n" % src
+		+ "[params]\n\ncompress/mode=2\ndetect_3d/compress_to=0\n"
+	)
+	CORE._write_pending_migration(_pending_entry(src, {"compression/mode": "0"}))
+	var result: Dictionary = CORE.repair_pending_migration()
+	assert_eq((result.get("repaired", []) as Array).size(), 1)
+	assert_eq(int(result.get("pending", -1)), 1)
+	var cp := ConfigFile.new()
+	assert_eq(cp.load(imp), OK)
+	assert_eq(str(cp.get_value("remap", "importer", "")), CORE.TARGET_IMPORTER)
+	assert_eq(str(cp.get_value("remap", "type", "")), "Texture2D")
+	assert_false(cp.has_section_key("params", "detect_3d/compress_to"))
+	# A stock sidecar has no version line; rewrite_import only rewrites an existing
+	# one. Godot still reimports because the DS importer's version (5) exceeds the
+	# absent value (0), which is what the repair needs.
+	assert_eq(int(cp.get_value("remap", "importer_version", -1)), -1)
+
+
+func test_repair_drops_verified_entry_and_clears_marker() -> void:
+	var src := TEST_DIR + "/verified.png"
+	var imp := src + ".import"
+	_write_text(
+		imp,
+		"[remap]\n\nimporter=\"%s\"\n" % CORE.TARGET_IMPORTER
+		+ "importer_version=%d\n" % CORE.TARGET_VERSION
+		+ "type=\"Texture2D\"\nuid=\"%s\"\n" % TEST_UID
+	)
+	CORE._write_pending_migration(_pending_entry(src, {"compression/mode": "0"}))
+	var result: Dictionary = CORE.repair_pending_migration()
+	assert_eq((result.get("repaired", []) as Array).size(), 0)
+	assert_eq(int(result.get("pending", -1)), 0)
+	assert_false(FileAccess.file_exists(CORE.PENDING_MIGRATION_PATH))
 
 
 func _write_bytes(path: String, bytes: PackedByteArray) -> void:

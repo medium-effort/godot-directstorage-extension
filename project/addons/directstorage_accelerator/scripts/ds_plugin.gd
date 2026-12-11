@@ -151,6 +151,21 @@ func _enter_tree() -> void:
 			_export_plugin = exporter_script.new()
 			add_export_plugin(_export_plugin)
 
+	# A headless migration writes sidecars before this editor process starts. In a
+	# cold first scan Godot imports them at ~50%, before add_import_plugin() at
+	# ~66%, so those files can be rewritten by the stock importer with no importer
+	# called "directstorage_texture" available. Now that both importers are
+	# registered, restore any sidecar listed in the pending marker and let the
+	# scan that follows reimport it through the DS importer.
+	if Engine.is_editor_hint():
+		var repair_result: Dictionary = DSMigrationCore.repair_pending_migration()
+		var repaired: Array = repair_result.get("repaired", [])
+		if not repaired.is_empty():
+			print(LOG_PREFIX + "Restored %d .import sidecar(s) rewritten before the importer was registered." % repaired.size())
+			var repair_fs := EditorInterface.get_resource_filesystem()
+			if repair_fs != null:
+				repair_fs.call_deferred("scan")
+
 	if Engine.is_editor_hint() and EditorInterface.get_editor_main_screen() != null:
 		_add_tools_submenu()
 
