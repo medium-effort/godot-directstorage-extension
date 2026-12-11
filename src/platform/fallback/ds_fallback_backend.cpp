@@ -221,7 +221,7 @@ void FallbackBackend::worker_thread_func() {
 
 		// CPU file I/O + GDeflate decompression stay on this worker thread,
 		// never on the main thread. No Godot scene/render/WorkerThreadPool API
-		// calls here (Q22/Q48); completion is observed via status polling.
+		// calls here (Q22/P16); completion is observed via status polling.
 		if (!should_drop_request(item.request, true)) {
 			process_request(item.request, &scratch);
 		}
