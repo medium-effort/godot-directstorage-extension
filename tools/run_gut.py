@@ -84,6 +84,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--godot", default=None, help="Path to Godot console executable.")
     parser.add_argument("--select", default=None, help="Optional GUT -gselect script filter.")
     parser.add_argument("--no-fetch", action="store_true", help="Do not download GUT if missing.")
+    parser.add_argument(
+        "--junit-file",
+        default="gut-results.xml",
+        help="JUnit XML file name written under project/ (default: gut-results.xml).",
+    )
     args, extra_gut_args = parser.parse_known_args(argv)
 
     repo_root = args.repo_root.resolve()
@@ -106,10 +111,20 @@ def main(argv: list[str] | None = None) -> int:
     ]
     if args.select:
         cmd.append(f"-gselect={args.select}")
+
+    # GUT writes the junit report under res://. An explicit -gjunit_xml_file in
+    # the pass-through args still wins, but then the post-run existence check
+    # cannot know the path and is skipped (as before).
+    explicit_junit_arg = any(a.startswith("-gjunit_xml_file") for a in extra_gut_args)
+    junit_name = (args.junit_file or "").strip() or "gut-results.xml"
+    if junit_name.startswith("res://"):
+        junit_name = junit_name[len("res://"):]
+    if not explicit_junit_arg:
+        cmd.append(f"-gjunit_xml_file=res://{junit_name}")
     cmd.extend(extra_gut_args)
 
-    results_xml = project_dir / "gut-results.xml"
-    check_junit = not any(a.startswith("-gjunit_xml_file") for a in extra_gut_args)
+    results_xml = project_dir / junit_name
+    check_junit = not explicit_junit_arg
     if check_junit and results_xml.is_file():
         results_xml.unlink()
 
@@ -117,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     completed = subprocess.run(cmd)
     if completed.returncode == 0 and check_junit and not results_xml.is_file():
         print(
-            "[gut] ERROR: GUT exited 0 without producing gut-results.xml (aborted during init?).",
+            f"[gut] ERROR: GUT exited 0 without producing {junit_name} (aborted during init?).",
             file=sys.stderr,
         )
         return 1

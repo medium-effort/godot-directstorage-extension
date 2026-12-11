@@ -126,6 +126,8 @@ jobs:
         # Resolved by the resolve-runners job. Push, PR and workflow_call runs
         # always get the standard four legs; dispatch-only labels appear only
         # when explicitly requested.
+        # Ubuntu legs additionally run GUT on Godot 4.8 as a forward-compat
+        # probe; every leg still tests the pinned 4.7.2 engine.
         os: ${{ fromJSON(needs.resolve-runners.outputs.runners) }}
     
     steps:
@@ -197,6 +199,30 @@ jobs:
             chmod +x "$BIN"
           fi
           echo "GODOT=${GITHUB_WORKSPACE}/${BIN}" >> "$GITHUB_ENV"
+
+      - name: Cache Godot 4.8 binary (ubuntu)
+        if: startsWith(matrix.os, 'ubuntu')
+        uses: actions/cache@v4
+        with:
+          path: godot-4.8.zip
+          key: godot-4.8-${{ matrix.os }}
+
+      - name: Download Godot 4.8 (ubuntu)
+        # Forward-compatibility probe: the same extension build is loaded by a
+        # second engine release. Q84's RendererDummy fix lands in 4.8, but the
+        # extension still has to load and pass the script suite there first.
+        if: startsWith(matrix.os, 'ubuntu')
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILE="Godot_v4.8-stable_linux.x86_64.zip"
+          BIN="Godot_v4.8-stable_linux.x86_64"
+          if [ ! -f godot-4.8.zip ]; then
+            curl -fsSL -o godot-4.8.zip "https://github.com/godotengine/godot-builds/releases/download/4.8-stable/${FILE}"
+          fi
+          unzip -o godot-4.8.zip -d godot-4.8
+          chmod +x "godot-4.8/${BIN}"
+          echo "GODOT_48=${GITHUB_WORKSPACE}/godot-4.8/${BIN}" >> "$GITHUB_ENV"
 
       - name: Restore SCons cache
         # id: the "Summarize SCons cache" step reports which key was actually
@@ -391,15 +417,29 @@ jobs:
           path: .cache/gut
           key: gut-${{ hashFiles('tools/fetch_gut.py') }}
 
-      - name: Run GUT (GDScript unit tests)
+      - name: Run GUT (Godot 4.7.2)
         id: gut
         if: ${{ !cancelled() && steps.build.outcome == 'success' && steps.gdscript.outcome == 'success' }}
         shell: bash
         run: |
           set -o pipefail
-          python tools/run_gut.py --godot "$GODOT" 2>&1 | tee gut.log
+          python tools/run_gut.py --godot "$GODOT" --junit-file gut-4.7.2-results.xml 2>&1 | tee gut.log
         env:
           GODOT: ${{ env.GODOT }}
+
+      - name: Run GUT (Godot 4.8, ubuntu)
+        id: gut48
+        # Forward-compatibility probe: the same build and project import are
+        # reused by a second engine release. The junit name is explicit so
+        # neither pass can overwrite the other; run_gut.py deletes and verifies
+        # that exact path itself.
+        if: ${{ !cancelled() && startsWith(matrix.os, 'ubuntu') && steps.build.outcome == 'success' && steps.gdscript.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          python tools/run_gut.py --godot "$GODOT_48" --junit-file gut-4.8-results.xml 2>&1 | tee gut-4.8.log
+        env:
+          GODOT_48: ${{ env.GODOT_48 }}
 
       - name: Publish failure summary
         # Runs for ANY failed step, not just a broken SCons build: a failure in
@@ -425,6 +465,10 @@ jobs:
             if [ "${{ steps.gut.outcome }}" = "failure" ]; then
               echo "Publishing GUT failure summary from gut.log"
               python .github/scripts/extract_build_errors.py gut.log --kind test
+            fi
+            if [ "${{ steps.gut48.outcome }}" = "failure" ]; then
+              echo "Publishing GUT (Godot 4.8) failure summary from gut-4.8.log"
+              python .github/scripts/extract_build_errors.py gut-4.8.log --kind test
             fi
           fi
 
@@ -475,7 +519,9 @@ jobs:
             scons-build.log
             gdscript-check.log
             gut.log
-            project/gut-results.xml
+            project/gut-4.7.2-results.xml
+            gut-4.8.log
+            project/gut-4.8-results.xml
             gdextest.log
           if-no-files-found: ignore
 
@@ -497,20 +543,35 @@ jobs:
           collapsed: always
 
       - name: Add GUT summary heading
-        if: always() && hashFiles('project/gut-results.xml') != ''
+        if: always() && hashFiles('project/gut-4.7.2-results.xml') != ''
         shell: bash
-        run: echo "### GUT (GDScript Unit Tests)" >> "$GITHUB_STEP_SUMMARY"
+        run: echo "### GUT (GDScript Unit Tests, Godot 4.7.2)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GUT report (GitHub Annotations)
         uses: dorny/test-reporter@v3.2.0
-        if: always() && hashFiles('project/gut-results.xml') != ''
+        if: always() && hashFiles('project/gut-4.7.2-results.xml') != ''
         with:
-          name: GUT (${{ matrix.os }})
-          path: project/gut-results.xml
+          name: GUT (${{ matrix.os }}, Godot 4.7.2)
+          path: project/gut-4.7.2-results.xml
           reporter: java-junit
           fail-on-error: false
           # dorny defaults to collapsed: auto, which expands the whole report
           # whenever any test fails and leaves no toggle. Always collapse here.
+          collapsed: always
+
+      - name: Add GUT 4.8 summary heading
+        if: always() && hashFiles('project/gut-4.8-results.xml') != ''
+        shell: bash
+        run: echo "### GUT (Godot 4.8, forward-compat probe)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish GUT 4.8 report (GitHub Annotations)
+        uses: dorny/test-reporter@v3.2.0
+        if: always() && hashFiles('project/gut-4.8-results.xml') != ''
+        with:
+          name: GUT (${{ matrix.os }}, Godot 4.8)
+          path: project/gut-4.8-results.xml
+          reporter: java-junit
+          fail-on-error: false
           collapsed: always
 
       - name: Summarize SCons cache
