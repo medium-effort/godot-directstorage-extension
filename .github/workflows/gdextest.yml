@@ -194,7 +194,9 @@ jobs:
           if [ ! -f godot.zip ]; then
             curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/${FILE}"
           fi
-          unzip -o godot.zip
+          # Windows runners' bash has no unzip on PATH; tar (bsdtar) ships on all
+          # three runners and extracts .zip archives natively.
+          tar -xf godot.zip
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "$BIN"
           fi
