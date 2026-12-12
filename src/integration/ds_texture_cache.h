@@ -163,6 +163,9 @@ public:
 	int poll_completed(uint64_t p_tag = 0, int p_max_items = 0, int p_max_usec = 4000, bool p_gpu_only = false);
 	int get_pending_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_prewarm_count(uint64_t p_tag = 0) const;
+	// Tier the last scene-dependency resolution used: "sequence", "index", or
+	// "crawl"; empty before the first resolution. Release-safe A/B proof.
+	String get_last_prewarm_source() const;
 	int get_unbuilt_cpu_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_gpu_prewarm_count(uint64_t p_tag = 0) const;
 	int get_in_flight_gpu_chunk_count(uint64_t p_tag = 0) const;

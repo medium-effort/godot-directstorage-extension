@@ -208,6 +208,7 @@ static func build_data(node: Node = null) -> Dictionary:
 		"loader_hits": int(cap.get("loader_cache_hits", 0)),
 		"double_loads": int(cap.get("loader_double_loads", 0)),
 		"prewarm_origin_served": -1,
+		"prewarm_source": str(_call(cache, "get_last_prewarm_source", "")),
 		"cpu_fallback_total": fallback_total,
 		"cpu_fallbacks": fallbacks,
 		"has_error": has_error,
@@ -429,6 +430,8 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 	if ctx == null:
 		_add(lines, "DSContext singleton unavailable")
 	else:
+		_add(lines, "prewarm_source: %s" % str(_call(cache, "get_last_prewarm_source", "")))
+		_add(lines, "setting prewarm_resolution: %s" % str(_setting("dsgd_extension/prewarm_resolution", "auto")))
 		if not report.is_empty():
 			_add(lines, "loader_gpu_loads: %s" % str(report.get("loader_gpu_loads", 0)))
 			_add(lines, "loader_hits: %s" % str(report.get("loader_cache_hits", 0)))

@@ -649,6 +649,219 @@ PackedByteArray build_scene_deps_header_tlv(
 	return out;
 }
 
+// Builds a v5 header extension TLV table containing DS_TLV_TAG_PREWARM_SEQUENCE.
+// Payload format (version 1):
+//   u8  format_version (1)
+//   u32 scene_count
+//   repeated scene_count times:
+//     u16 scene_path_len (> 0)
+//     u8  scene_path_utf8[scene_path_len]
+//     u32 entry_count
+//     u32 boot_count (<= entry_count)
+//     u32 toc_indices[entry_count]
+// The first boot_count indices are the boot set; the rest are the stream set in
+// the order the caller supplied. Enforces DS_TLV_MAX_PAYLOAD and
+// DS_HEADER_TLV_MAX_TOTAL by omitting whole trailing scenes.
+PackedByteArray build_prewarm_sequence_header_tlv(
+		const HashMap<String, DSPkgStagedPrewarmSequence> &p_staged_sequences,
+		const std::vector<const DSPkgStagedEntry *> &p_sorted_entries,
+		uint32_t &r_omitted_scenes) {
+	r_omitted_scenes = 0;
+	if (p_staged_sequences.is_empty() || p_sorted_entries.empty()) {
+		return PackedByteArray();
+	}
+
+	HashMap<String, uint32_t> path_to_toc_index;
+	for (uint32_t i = 0; i < static_cast<uint32_t>(p_sorted_entries.size()); ++i) {
+		path_to_toc_index[p_sorted_entries[i]->resource_path] = i;
+	}
+
+	std::vector<String> sorted_scenes;
+	sorted_scenes.reserve(p_staged_sequences.size());
+	for (const KeyValue<String, DSPkgStagedPrewarmSequence> &entry : p_staged_sequences) {
+		sorted_scenes.push_back(entry.key);
+	}
+	std::sort(sorted_scenes.begin(), sorted_scenes.end());
+
+	struct EncodedSequence {
+		CharString utf8_scene;
+		std::vector<uint32_t> indices;
+		uint32_t boot_count = 0;
+	};
+
+	std::vector<EncodedSequence> encoded;
+	encoded.reserve(sorted_scenes.size());
+	constexpr uint64_t PAYLOAD_HEADER_SIZE = 5;
+	uint64_t payload_size = PAYLOAD_HEADER_SIZE;
+
+	for (const String &scene_path : sorted_scenes) {
+		const DSPkgStagedPrewarmSequence *sequence = p_staged_sequences.getptr(scene_path);
+		if (sequence == nullptr || sequence->ordered_paths.is_empty()) {
+			continue;
+		}
+		CharString utf8_scene = scene_path.utf8();
+		if (utf8_scene.length() <= 0 || utf8_scene.length() > UINT16_MAX) {
+			continue;
+		}
+
+		std::vector<uint32_t> indices;
+		std::unordered_set<uint32_t> seen_indices;
+		indices.reserve(static_cast<size_t>(sequence->ordered_paths.size()));
+		for (int64_t i = 0; i < sequence->ordered_paths.size(); ++i) {
+			const uint32_t *idx = path_to_toc_index.getptr(sequence->ordered_paths[i]);
+			if (idx != nullptr && seen_indices.insert(*idx).second) {
+				indices.push_back(*idx);
+			}
+		}
+		if (indices.empty()) {
+			continue;
+		}
+		const uint32_t boot_count = static_cast<uint32_t>(
+				std::clamp<int32_t>(sequence->boot_count, 0, static_cast<int32_t>(indices.size())));
+
+		const uint64_t record_bytes = 2ULL + static_cast<uint64_t>(utf8_scene.length()) + 4ULL + 4ULL +
+				static_cast<uint64_t>(indices.size()) * 4ULL;
+		uint64_t candidate_payload = 0;
+		uint64_t candidate_total = 0;
+		if (!checked_add(payload_size, record_bytes, candidate_payload) ||
+				candidate_payload > DS_TLV_MAX_PAYLOAD ||
+				!checked_add(DS_TLV_HEADER_SIZE, candidate_payload, candidate_total) ||
+				!align_up(candidate_total, 8, candidate_total) ||
+				candidate_total > DS_HEADER_TLV_MAX_TOTAL) {
+			++r_omitted_scenes;
+			continue;
+		}
+
+		payload_size = candidate_payload;
+		EncodedSequence rec;
+		rec.utf8_scene = utf8_scene;
+		rec.indices = std::move(indices);
+		rec.boot_count = boot_count;
+		encoded.push_back(std::move(rec));
+	}
+
+	if (encoded.empty()) {
+		return PackedByteArray();
+	}
+
+	uint64_t table_size = 0;
+	if (!checked_add(DS_TLV_HEADER_SIZE, payload_size, table_size) ||
+			!align_up(table_size, 8, table_size) ||
+			table_size > DS_HEADER_TLV_MAX_TOTAL) {
+		return PackedByteArray();
+	}
+
+	PackedByteArray out;
+	out.resize(static_cast<int64_t>(table_size));
+	memset(out.ptrw(), 0, static_cast<size_t>(table_size));
+	TOCBufferWriter writer(out.ptrw(), table_size);
+	writer.put_32(DS_TLV_TAG_PREWARM_SEQUENCE);
+	writer.put_32(static_cast<uint32_t>(payload_size));
+	writer.put_8(1); // format_version
+	writer.put_32(static_cast<uint32_t>(encoded.size()));
+	for (const EncodedSequence &rec : encoded) {
+		const uint16_t len = static_cast<uint16_t>(rec.utf8_scene.length());
+		writer.put_16(len);
+		writer.put_buffer(reinterpret_cast<const uint8_t *>(rec.utf8_scene.get_data()), len);
+		writer.put_32(static_cast<uint32_t>(rec.indices.size()));
+		writer.put_32(rec.boot_count);
+		for (uint32_t idx : rec.indices) {
+			writer.put_32(idx);
+		}
+	}
+	if (!writer.is_ok()) {
+		return PackedByteArray();
+	}
+	return out;
+}
+
+// Parses DS_TLV_TAG_PREWARM_SEQUENCE from an already-validated header TLV table.
+bool parse_prewarm_sequence_header_tlv(const uint8_t *p_data, uint64_t p_size,
+		const std::vector<String> &p_entry_paths,
+		HashMap<String, PackedStringArray> &r_paths,
+		HashMap<String, int32_t> &r_boot_counts,
+		bool &r_found, String &r_error) {
+	r_found = false;
+	r_paths.clear();
+	r_boot_counts.clear();
+	uint64_t cursor = 0;
+	while (cursor < p_size) {
+		uint32_t tag = 0;
+		uint32_t payload_size = 0;
+		memcpy(&tag, p_data + cursor, 4);
+		memcpy(&payload_size, p_data + cursor + 4, 4);
+		uint64_t padded_size = 0;
+		if (!checked_add(DS_TLV_HEADER_SIZE, payload_size, padded_size) ||
+				!align_up(padded_size, 8, padded_size) ||
+				padded_size > p_size - cursor) {
+			r_error = "Header TLV record extends past the table.";
+			return false;
+		}
+		if (tag == DS_TLV_TAG_PREWARM_SEQUENCE) {
+			r_found = true;
+			if (payload_size < 5) {
+				r_error = "Prewarm sequence TLV payload is truncated.";
+				return false;
+			}
+			TOCBufferReader reader(p_data + cursor + DS_TLV_HEADER_SIZE, payload_size);
+			const uint8_t format_version = reader.get_8();
+			if (format_version != 1) {
+				r_error = "Unsupported prewarm sequence TLV format version.";
+				return false;
+			}
+			const uint32_t scene_count = reader.get_32();
+			for (uint32_t s = 0; s < scene_count; ++s) {
+				if (!reader.has_remaining(6)) {
+					r_error = "Prewarm sequence TLV scene record is truncated.";
+					return false;
+				}
+				const uint16_t scene_len = reader.get_16();
+				if (scene_len == 0 || !reader.has_remaining(static_cast<uint64_t>(scene_len) + 8ULL)) {
+					r_error = "Prewarm sequence TLV scene path is invalid or truncated.";
+					return false;
+				}
+				PackedByteArray scene_bytes;
+				scene_bytes.resize(scene_len);
+				if (!reader.get_buffer(scene_bytes.ptrw(), scene_len)) {
+					r_error = "Failed to read scene path from prewarm sequence TLV.";
+					return false;
+				}
+				const String scene_path = String::utf8(reinterpret_cast<const char *>(scene_bytes.ptr()), scene_len);
+				const uint32_t entry_count = reader.get_32();
+				const uint32_t boot_count = reader.get_32();
+				if (boot_count > entry_count) {
+					r_error = "Prewarm sequence TLV boot count exceeds the entry count.";
+					return false;
+				}
+				uint64_t indices_bytes = 0;
+				if (!checked_multiply(entry_count, 4ULL, indices_bytes) || !reader.has_remaining(indices_bytes)) {
+					r_error = "Prewarm sequence TLV index list extends past payload.";
+					return false;
+				}
+				PackedStringArray paths;
+				paths.resize(static_cast<int64_t>(entry_count));
+				for (uint32_t d = 0; d < entry_count; ++d) {
+					const uint32_t idx = reader.get_32();
+					if (idx >= static_cast<uint32_t>(p_entry_paths.size())) {
+						r_error = "Prewarm sequence TLV references out-of-range TOC entry index.";
+						return false;
+					}
+					paths.set(static_cast<int64_t>(d), p_entry_paths[idx]);
+				}
+				r_paths[scene_path] = paths;
+				r_boot_counts[scene_path] = static_cast<int32_t>(boot_count);
+			}
+			if (!reader.is_ok() || reader.get_cursor() != payload_size) {
+				r_error = "Prewarm sequence TLV has trailing unconsumed bytes.";
+				return false;
+			}
+			return true;
+		}
+		cursor += padded_size;
+	}
+	return true;
+}
+
 // Parses DS_TLV_TAG_SCENE_DEPS from an already-validated header TLV table.
 bool parse_scene_deps_header_tlv(const uint8_t *p_data, uint64_t p_size,
 		const std::vector<String> &p_entry_paths,
@@ -881,6 +1094,7 @@ void DSPkg::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_repack_compression_format"), &DSPkg::get_repack_compression_format);
 	ClassDB::bind_method(D_METHOD("add_texture", "resource_path", "dstex_path", "mip_metadata"), &DSPkg::add_texture, DEFVAL(Dictionary()));
 	ClassDB::bind_method(D_METHOD("set_scene_dependencies", "scene_path", "dependencies"), &DSPkg::set_scene_dependencies);
+	ClassDB::bind_method(D_METHOD("set_prewarm_sequence", "scene_path", "ordered_paths", "boot_count"), &DSPkg::set_prewarm_sequence);
 	ClassDB::bind_method(D_METHOD("set_encryption_key", "key_hex"), &DSPkg::set_encryption_key);
 	ClassDB::bind_method(D_METHOD("set_encryption_key_bytes", "key_bytes"), &DSPkg::set_encryption_key_bytes);
 	ClassDB::bind_method(D_METHOD("finalize"), &DSPkg::finalize);
@@ -901,6 +1115,9 @@ void DSPkg::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_entries"), &DSPkg::get_entries);
 	ClassDB::bind_method(D_METHOD("has_scene_dependencies"), &DSPkg::has_scene_dependencies);
 	ClassDB::bind_method(D_METHOD("get_scene_dependencies", "scene_path"), &DSPkg::get_scene_dependencies);
+	ClassDB::bind_method(D_METHOD("has_prewarm_sequences"), &DSPkg::has_prewarm_sequences);
+	ClassDB::bind_method(D_METHOD("has_prewarm_sequence", "scene_path"), &DSPkg::has_prewarm_sequence);
+	ClassDB::bind_method(D_METHOD("get_prewarm_sequence", "scene_path"), &DSPkg::get_prewarm_sequence);
 	ClassDB::bind_method(D_METHOD("get_mip_entries_for_offset", "offset"), static_cast<Array (DSPkg::*)(uint64_t) const>(&DSPkg::get_mip_entries_for_offset));
 }
 
@@ -923,6 +1140,7 @@ Error DSPkg::create(const String &p_output_path, uint64_t p_archive_fingerprint)
 	repack_level = 3;
 	staging_entries.clear();
 	staged_scene_deps.clear();
+	staged_prewarm_sequences.clear();
 	is_building = true;
 	m_encryption_enabled = false;
 	crypto_wipe(m_encryption_key.data(), 32);
@@ -938,6 +1156,7 @@ void DSPkg::close_write() {
 	consume_sources_enabled = false;
 	staging_entries.clear();
 	staged_scene_deps.clear();
+	staged_prewarm_sequences.clear();
 }
 
 Error DSPkg::set_scene_dependencies(const String &p_scene_path, const PackedStringArray &p_dependencies) {
@@ -954,6 +1173,26 @@ Error DSPkg::set_scene_dependencies(const String &p_scene_path, const PackedStri
 	} else {
 		staged_scene_deps[p_scene_path] = p_dependencies;
 	}
+	return OK;
+}
+
+Error DSPkg::set_prewarm_sequence(const String &p_scene_path, const PackedStringArray &p_ordered_paths, int32_t p_boot_count) {
+	if (!is_building) {
+		UtilityFunctions::push_error("DSPkg: Not in building state. Call create() first.");
+		return ERR_UNCONFIGURED;
+	}
+	if (p_scene_path.is_empty()) {
+		UtilityFunctions::push_error("DSPkg: Scene path cannot be empty.");
+		return ERR_INVALID_PARAMETER;
+	}
+	if (p_ordered_paths.is_empty()) {
+		staged_prewarm_sequences.erase(p_scene_path);
+		return OK;
+	}
+	DSPkgStagedPrewarmSequence sequence;
+	sequence.ordered_paths = p_ordered_paths;
+	sequence.boot_count = std::max<int32_t>(0, p_boot_count);
+	staged_prewarm_sequences[p_scene_path] = sequence;
 	return OK;
 }
 
@@ -1820,10 +2059,25 @@ Error DSPkg::finalize() {
 	}
 
 	uint32_t omitted_scene_deps = 0;
-	const PackedByteArray header_ext_buf = build_scene_deps_header_tlv(staged_scene_deps, sorted_entries, omitted_scene_deps);
+	const PackedByteArray scene_deps_ext_buf = build_scene_deps_header_tlv(staged_scene_deps, sorted_entries, omitted_scene_deps);
 	if (omitted_scene_deps > 0) {
 		UtilityFunctions::push_warning("DSPkg: Scene dependency index exceeded the 1 MiB header TLV limit; omitted " +
 				String::num_uint64(omitted_scene_deps) + " scene(s) to fall back to runtime discovery.");
+	}
+	uint32_t omitted_prewarm_sequences = 0;
+	const PackedByteArray prewarm_sequence_ext_buf = build_prewarm_sequence_header_tlv(
+			staged_prewarm_sequences, sorted_entries, omitted_prewarm_sequences);
+	if (omitted_prewarm_sequences > 0) {
+		UtilityFunctions::push_warning("DSPkg: Prewarm sequence exceeded the 1 MiB header TLV limit; omitted " +
+				String::num_uint64(omitted_prewarm_sequences) + " scene(s) to fall back to runtime discovery.");
+	}
+	PackedByteArray header_ext_buf = scene_deps_ext_buf;
+	if (!prewarm_sequence_ext_buf.is_empty()) {
+		if (static_cast<uint64_t>(header_ext_buf.size()) + static_cast<uint64_t>(prewarm_sequence_ext_buf.size()) <= DS_HEADER_TLV_MAX_TOTAL) {
+			header_ext_buf.append_array(prewarm_sequence_ext_buf);
+		} else {
+			UtilityFunctions::push_warning("DSPkg: Prewarm sequence omitted because the header extension table would exceed the 1 MiB limit.");
+		}
 	}
 	const bool write_header_ext = !header_ext_buf.is_empty();
 
@@ -2308,7 +2562,9 @@ Error DSPkg::finalize() {
 		}
 		if (write_header_ext) {
 			header_v5.flags |= DSPKG_FLAG_EXTENSION_TABLE;
-			header_v5.capabilities |= DSPKG_CAP_SCENE_DEPS;
+			if (!scene_deps_ext_buf.is_empty()) {
+				header_v5.capabilities |= DSPKG_CAP_SCENE_DEPS;
+			}
 			header_v5.extension_offset = header_envelope_size + aligned_entry_table_size;
 			header_v5.extension_size = static_cast<uint32_t>(header_ext_buf.size());
 		} else {
@@ -2841,6 +3097,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 	entries_by_offset.clear();
 	scene_dependencies.clear();
 	has_scene_deps_index = false;
+	prewarm_sequence_paths.clear();
+	prewarm_sequence_boot_counts.clear();
+	has_prewarm_sequence_index = false;
 	is_opened = false;
 	gdeflate_validated = false;
 	opened_path = "";
@@ -2868,6 +3127,9 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 		entries_by_offset.clear();
 		scene_dependencies.clear();
 		has_scene_deps_index = false;
+		prewarm_sequence_paths.clear();
+		prewarm_sequence_boot_counts.clear();
+		has_prewarm_sequence_index = false;
 		is_opened = false;
 		gdeflate_validated = false;
 		opened_path = "";
@@ -3779,6 +4041,14 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 				}
 				has_scene_deps_index = found_scene_deps;
 			}
+			bool found_prewarm_sequence = false;
+			String prewarm_sequence_error;
+			if (!parse_prewarm_sequence_header_tlv(plaintext_toc.ptr() + extension_index, loaded_extension_size,
+						toc_entry_paths, prewarm_sequence_paths, prewarm_sequence_boot_counts,
+						found_prewarm_sequence, prewarm_sequence_error)) {
+				return fail(ERR_FILE_CORRUPT, prewarm_sequence_error);
+			}
+			has_prewarm_sequence_index = found_prewarm_sequence && !prewarm_sequence_paths.is_empty();
 			for (uint64_t p = extension_index + loaded_extension_size; p < toc_buffer_size; ++p) {
 				if (plaintext_toc.ptr()[p] != 0) {
 					return fail(ERR_FILE_CORRUPT, "v5 TOC trailing padding must be zero.");
@@ -4206,6 +4476,33 @@ PackedStringArray DSPkg::get_scene_dependencies(const String &p_scene_path) cons
 		return PackedStringArray();
 	}
 	return *deps;
+}
+
+bool DSPkg::has_prewarm_sequences() const {
+	return is_opened && has_prewarm_sequence_index && !prewarm_sequence_paths.is_empty();
+}
+
+bool DSPkg::has_prewarm_sequence(const String &p_scene_path) const {
+	if (!is_opened || !has_prewarm_sequence_index || p_scene_path.is_empty()) {
+		return false;
+	}
+	return prewarm_sequence_paths.getptr(p_scene_path) != nullptr;
+}
+
+Dictionary DSPkg::get_prewarm_sequence(const String &p_scene_path) const {
+	Dictionary out;
+	if (!is_opened || !has_prewarm_sequence_index || p_scene_path.is_empty()) {
+		return out;
+	}
+	const PackedStringArray *paths = prewarm_sequence_paths.getptr(p_scene_path);
+	if (paths == nullptr) {
+		return out;
+	}
+	const int32_t *boot_count = prewarm_sequence_boot_counts.getptr(p_scene_path);
+	out["scene_path"] = p_scene_path;
+	out["paths"] = *paths;
+	out["boot_count"] = boot_count != nullptr ? *boot_count : 0;
+	return out;
 }
 
 } // namespace godot

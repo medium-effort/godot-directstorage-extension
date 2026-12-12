@@ -242,6 +242,14 @@ struct DSPkgStagedEntry {
 	PackedInt32Array source_chunk_uncompressed_sizes;
 };
 
+// One scene's optional prewarm sequence: the dependency paths in the order the
+// runtime should request them, with the first boot_count entries reserved for
+// the first visible frame. Paths are mapped to TOC indices at finalize().
+struct DSPkgStagedPrewarmSequence {
+	PackedStringArray ordered_paths;
+	int32_t boot_count = 0;
+};
+
 class DSPkg : public Resource {
 	GDCLASS(DSPkg, Resource);
 
@@ -264,6 +272,7 @@ private:
 	int repack_level = 3;
 	std::vector<DSPkgStagedEntry> staging_entries;
 	HashMap<String, PackedStringArray> staged_scene_deps;
+	HashMap<String, DSPkgStagedPrewarmSequence> staged_prewarm_sequences;
 	bool is_building = false;
 	bool m_encryption_enabled = false;
 	std::array<uint8_t, 32> m_encryption_key = {};
@@ -292,6 +301,9 @@ private:
 	HashMap<uint64_t, DSPkgOffsetEntry> entries_by_offset;
 	HashMap<String, PackedStringArray> scene_dependencies;
 	bool has_scene_deps_index = false;
+	HashMap<String, PackedStringArray> prewarm_sequence_paths;
+	HashMap<String, int32_t> prewarm_sequence_boot_counts;
+	bool has_prewarm_sequence_index = false;
 	bool is_opened = false;
 	bool gdeflate_validated = false;
 
@@ -330,6 +342,7 @@ public:
 	int get_repack_compression_format() const;
 	Error add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata = Dictionary());
 	Error set_scene_dependencies(const String &p_scene_path, const PackedStringArray &p_dependencies);
+	Error set_prewarm_sequence(const String &p_scene_path, const PackedStringArray &p_ordered_paths, int32_t p_boot_count);
 	Error set_encryption_key(const String &p_key_hex);
 	Error set_encryption_key_bytes(const PackedByteArray &p_key_bytes);
 	Error finalize();
@@ -389,6 +402,9 @@ public:
 	Array get_entries() const;
 	bool has_scene_dependencies() const;
 	PackedStringArray get_scene_dependencies(const String &p_scene_path) const;
+	bool has_prewarm_sequences() const;
+	bool has_prewarm_sequence(const String &p_scene_path) const;
+	Dictionary get_prewarm_sequence(const String &p_scene_path) const;
 };
 
 } // namespace godot

@@ -441,6 +441,7 @@ void DSTextureCache::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("poll_completed", "tag", "max_items", "max_usec", "gpu_only"), &DSTextureCache::poll_completed, DEFVAL((uint64_t)0), DEFVAL(0), DEFVAL(4000), DEFVAL(false));
 	ClassDB::bind_method(D_METHOD("get_pending_prewarm_count", "tag"), &DSTextureCache::get_pending_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("get_unbuilt_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_prewarm_count, DEFVAL((uint64_t)0));
+	ClassDB::bind_method(D_METHOD("get_last_prewarm_source"), &DSTextureCache::get_last_prewarm_source);
 	ClassDB::bind_method(D_METHOD("get_unbuilt_cpu_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_cpu_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("get_unbuilt_gpu_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_gpu_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("has_gpu_requests_in_flight", "tag"), &DSTextureCache::has_gpu_requests_in_flight, DEFVAL((uint64_t)0));
@@ -1122,6 +1123,10 @@ int DSTextureCache::get_pending_prewarm_count(uint64_t p_tag) const {
 
 int DSTextureCache::get_unbuilt_prewarm_count(uint64_t p_tag) const {
 	return DSPreloader::get_unbuilt_prewarm_count(p_tag);
+}
+
+String DSTextureCache::get_last_prewarm_source() const {
+	return DSPreloader::get_last_prewarm_source();
 }
 
 int DSTextureCache::get_unbuilt_cpu_prewarm_count(uint64_t p_tag) const {

@@ -94,6 +94,74 @@ bool DSPreloader::was_texture_prewarmed(const String &p_path) {
 	return s_prewarmed_paths.has(p_path);
 }
 
+static std::atomic<bool> s_prewarm_source_logged{ false };
+
+// Tier used by the most recent collect_scene_textures_native() resolution.
+// Atomic so the diagnostic getter stays safe when called from the main thread
+// while a scene-prep worker resolves. Values mirror PrewarmSource.
+static std::atomic<int> s_last_prewarm_source{ 0 };
+
+enum class PrewarmSource {
+	None = 0,
+	Sequence = 1,
+	Index = 2,
+	Crawl = 3,
+};
+
+static const char *prewarm_source_name(PrewarmSource p_source) {
+	switch (p_source) {
+		case PrewarmSource::Sequence:
+			return "sequence";
+		case PrewarmSource::Index:
+			return "index";
+		case PrewarmSource::Crawl:
+			return "crawl";
+		default:
+			return "";
+	}
+}
+
+
+// How a scene's prewarm dependency list is resolved. `sequence` and `index` are
+// explicit A/B legs: they do not silently fall through to the other metadata
+// source, only to the runtime crawl.
+enum class PrewarmResolution {
+	Auto,
+	Sequence,
+	Index,
+	Crawl,
+};
+
+static PrewarmResolution get_prewarm_resolution(String &r_mode_name) {
+	String mode;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	OS *os = OS::get_singleton();
+	if (os != nullptr) {
+		mode = os->get_environment("DSGD_BENCH_PREWARM_RESOLUTION").strip_edges().to_lower();
+	}
+#endif
+	if (mode.is_empty()) {
+		ProjectSettings *ps = ProjectSettings::get_singleton();
+		if (ps != nullptr) {
+			mode = String(ps->get_setting("dsgd_extension/prewarm_resolution", "auto")).strip_edges().to_lower();
+		}
+	}
+	if (mode == "sequence") {
+		r_mode_name = "sequence";
+		return PrewarmResolution::Sequence;
+	}
+	if (mode == "index") {
+		r_mode_name = "index";
+		return PrewarmResolution::Index;
+	}
+	if (mode == "crawl") {
+		r_mode_name = "crawl";
+		return PrewarmResolution::Crawl;
+	}
+	r_mode_name = "auto";
+	return PrewarmResolution::Auto;
+}
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
 static std::atomic<int> s_last_poll_offloads{ 0 };
@@ -1448,7 +1516,26 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 		}
 	}
 
-	// Tier 1: O(1) prebuilt scene-dependency index inside textures.dspkg.
+	// Tier 1: optional per-scene sequence, then the prebuilt dependency index,
+	// both inside textures.dspkg. `prewarm_resolution` is a runtime A/B switch:
+	// auto = sequence -> index -> crawl, sequence = sequence -> crawl, index = index -> crawl,
+	// crawl = always crawl.
+	String resolution_mode;
+	const PrewarmResolution resolution = get_prewarm_resolution(resolution_mode);
+	auto publish = [&](const PackedStringArray &p_out, PrewarmSource p_source) {
+		s_last_prewarm_source.store(static_cast<int>(p_source));
+		{
+			std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+			if (s_scene_deps_cache.size() >= 256) {
+				s_scene_deps_cache.clear();
+			}
+			s_scene_deps_cache[cache_key] = p_out;
+		}
+		if (!s_prewarm_source_logged.exchange(true)) {
+			UtilityFunctions::print("DSPreloader: prewarm source=", prewarm_source_name(p_source),
+					" mode=", resolution_mode);
+		}
+	};
 	const String archive_path = resolve_archive_path();
 	if (!archive_path.is_empty()) {
 		Ref<DSPkg> archive;
@@ -1474,12 +1561,40 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 				}
 			}
 		}
-		if (archive.is_valid() && archive->has_scene_dependencies()) {
+		ProjectSettings *ps = ProjectSettings::get_singleton();
+		const bool skip_import_check = ps != nullptr &&
+				static_cast<bool>(ps->get_setting("dsgd_extension/skip_archive_import_check", false));
+		if (archive.is_valid() && resolution != PrewarmResolution::Crawl &&
+				resolution != PrewarmResolution::Index && archive->has_prewarm_sequence(root_scene)) {
+			const Dictionary sequence = archive->get_prewarm_sequence(root_scene);
+			const PackedStringArray sequence_paths = (PackedStringArray)sequence.get("paths", PackedStringArray());
+			PackedStringArray filtered;
+			std::unordered_set<std::string> seen;
+			for (int64_t i = 0; i < sequence_paths.size(); ++i) {
+				const String &dep_path = sequence_paths[i];
+				if (!is_engine_source_path(dep_path)) {
+					continue;
+				}
+				if (!skip_import_check) {
+					const Dictionary info = archive->get_entry_info(dep_path);
+					if (!info.is_empty() && static_cast<bool>(info.get("as_image_texture", false))) {
+						continue;
+					}
+				}
+				const std::string dep_key(dep_path.utf8().get_data());
+				if (seen.insert(dep_key).second) {
+					filtered.push_back(dep_path);
+				}
+			}
+			if (!filtered.is_empty()) {
+				publish(filtered, PrewarmSource::Sequence);
+				return filtered;
+			}
+		}
+		if (archive.is_valid() && resolution != PrewarmResolution::Crawl &&
+				resolution != PrewarmResolution::Sequence && archive->has_scene_dependencies()) {
 			const PackedStringArray indexed_deps = archive->get_scene_dependencies(root_scene);
 			if (!indexed_deps.is_empty()) {
-				ProjectSettings *ps = ProjectSettings::get_singleton();
-				const bool skip_import_check = ps != nullptr &&
-						static_cast<bool>(ps->get_setting("dsgd_extension/skip_archive_import_check", false));
 				std::unordered_set<std::string> indexed_set;
 				std::vector<String> indexed_list;
 				indexed_list.reserve(static_cast<size_t>(indexed_deps.size()));
@@ -1508,13 +1623,7 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 					for (size_t i = 0; i < indexed_list.size(); ++i) {
 						out.set(static_cast<int64_t>(i), indexed_list[i]);
 					}
-					{
-						std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
-						if (s_scene_deps_cache.size() >= 256) {
-							s_scene_deps_cache.clear();
-						}
-						s_scene_deps_cache[cache_key] = out;
-					}
+					publish(out, PrewarmSource::Index);
 					return out;
 				}
 			}
@@ -1574,14 +1683,12 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 		out.set(static_cast<int64_t>(i), found_list[i]);
 	}
 
-	{
-		std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
-		if (s_scene_deps_cache.size() >= 256) {
-			s_scene_deps_cache.clear();
-		}
-		s_scene_deps_cache[cache_key] = out;
-	}
+	publish(out, PrewarmSource::Crawl);
 	return out;
+}
+
+String DSPreloader::get_last_prewarm_source() {
+	return String(prewarm_source_name(static_cast<PrewarmSource>(s_last_prewarm_source.load())));
 }
 
 void DSPreloader::clear_scene_deps_cache() {

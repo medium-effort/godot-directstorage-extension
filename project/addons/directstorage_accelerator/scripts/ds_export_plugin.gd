@@ -1538,11 +1538,53 @@ func _collect_scene_archive_deps(scene_path: String) -> PackedStringArray:
 func _populate_scene_dependencies() -> void:
 	if _dspkg == null or _exported_scenes.is_empty() or not _dspkg.has_method("set_scene_dependencies"):
 		return
+	var boot_set_value: Variant = ProjectSettings.get_setting("dsgd_extension/prewarm_boot_set", {})
+	var boot_set: Dictionary = boot_set_value if boot_set_value is Dictionary else {}
+	var can_sequence: bool = _dspkg.has_method("set_prewarm_sequence")
 	var indexed_count: int = 0
+	var sequence_count: int = 0
 	for scene_path in _exported_scenes:
 		var deps := _collect_scene_archive_deps(scene_path)
-		if not deps.is_empty():
-			if _dspkg.call("set_scene_dependencies", scene_path, deps) == OK:
-				indexed_count += 1
+		if deps.is_empty():
+			continue
+		if _dspkg.call("set_scene_dependencies", scene_path, deps) == OK:
+			indexed_count += 1
+		if can_sequence:
+			var sequence := _build_prewarm_sequence(scene_path, deps, boot_set)
+			if _dspkg.call("set_prewarm_sequence", scene_path, sequence["paths"], int(sequence["boot_count"])) == OK:
+				sequence_count += 1
 	if indexed_count > 0:
 		print(LOG_PREFIX + "Indexed texture dependencies for ", indexed_count, " exported scene(s).")
+	if sequence_count > 0:
+		print(LOG_PREFIX + "Wrote prewarm sequences for ", sequence_count, " exported scene(s).")
+
+
+## Builds one scene's ordered prewarm list. The boot set comes from
+## dsgd_extension/prewarm_boot_set: a Dictionary of scene path -> texture paths.
+## Missing entries are skipped, then the remaining dependencies follow in their
+## sorted archive order. An absent setting leaves boot_count at 0.
+func _build_prewarm_sequence(scene_path: String, deps: PackedStringArray, boot_set: Dictionary) -> Dictionary:
+	var raw_boot: Variant = boot_set.get(scene_path, PackedStringArray())
+	var boot: PackedStringArray
+	if raw_boot is PackedStringArray:
+		boot = raw_boot
+	elif raw_boot is Array:
+		boot = PackedStringArray(raw_boot)
+	if boot.is_empty():
+		return {"paths": deps, "boot_count": 0}
+	var dep_set: Dictionary = {}
+	for p in deps:
+		dep_set[p] = true
+	var ordered := PackedStringArray()
+	var seen: Dictionary = {}
+	for p in boot:
+		var path := _resolve_scene_dep_path(String(p))
+		if dep_set.has(path) and not seen.has(path):
+			ordered.append(path)
+			seen[path] = true
+	var boot_count := ordered.size()
+	for p in deps:
+		if not seen.has(p):
+			ordered.append(p)
+			seen[p] = true
+	return {"paths": ordered, "boot_count": boot_count}

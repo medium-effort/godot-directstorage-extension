@@ -62,6 +62,10 @@
 			<param index="0" name="tag" type="int" default="0" />
 			<description>Returns the number of paced/CPU prewarm entries for [param tag] (or across all tags when [param tag] is [code]0[/code]) that have been submitted and still have non-terminal DirectStorage requests in flight.</description>
 		</method>
+		<method name="get_last_prewarm_source" qualifiers="const">
+			<return type="String" />
+			<description>Returns the tier the last scene-dependency resolution actually used: [code]sequence[/code] for a prewarm sequence, [code]index[/code] for the scene-dependency index, or [code]crawl[/code] for a live [method ResourceLoader] walk. Returns an empty string before the first resolution in this process. Because the value is published to this singleton it also reports the tier in release template builds, where process stdout is discarded.</description>
+		</method>
 		<method name="get_max_entries" qualifiers="const">
 			<return type="int" />
 			<description>Returns the maximum number of entries retained by the cache.</description>

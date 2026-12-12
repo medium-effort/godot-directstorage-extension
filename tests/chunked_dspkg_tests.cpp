@@ -12,6 +12,7 @@
 #include "compression/gdeflate_decompressor.h"
 #include "formats/dspkg_format.h"
 #include "formats/dstex_format.h"
+#include "integration/ds_preloader.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -141,4 +142,154 @@ GDEX_TEST_T(chunked_dspkg, chunked_texture_archive_round_trip, TAG_INTEGRATION) 
 	}
 	archive->close();
 	GDEX_EXPECT_EQ(source_offset, source.size());
+}
+
+GDEX_TEST_T(chunked_dspkg, prewarm_sequence_round_trip, TAG_INTEGRATION) {
+	const char *src_path = "user://gdextest_sequence_src.dstex";
+	const char *archive_path = "user://gdextest_sequence_archive.dspkg";
+	track_cleanup(ctx, { src_path, archive_path });
+
+	const godot::PackedByteArray source = make_chain();
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	GDEX_ASSERT_EQ(dstex->write_to_file(godot::String(src_path), source, kWidth, kHeight,
+						   godot::Image::FORMAT_RGBA8, kMips, 1, false, false, 0, 0, 0, 1),
+			godot::OK);
+
+	godot::PackedStringArray deps;
+	deps.push_back("res://sequence_a.dstex");
+	deps.push_back("res://sequence_b.dstex");
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(builder->create(godot::String(archive_path), kArchiveId), godot::OK);
+	GDEX_ASSERT_EQ(builder->add_texture(godot::String("res://sequence_a.dstex"),
+						   godot::String(src_path), godot::Dictionary()),
+			godot::OK);
+	GDEX_ASSERT_EQ(builder->add_texture(godot::String("res://sequence_b.dstex"),
+						   godot::String(src_path), godot::Dictionary()),
+			godot::OK);
+	GDEX_ASSERT_EQ(builder->set_scene_dependencies("res://sequence_scene.tscn", deps), godot::OK);
+
+	godot::PackedStringArray ordered;
+	ordered.push_back("res://sequence_b.dstex");
+	ordered.push_back("res://sequence_a.dstex");
+	GDEX_ASSERT_EQ(builder->set_prewarm_sequence("res://sequence_scene.tscn", ordered, 1), godot::OK);
+	// A boot count past the entry count is clamped by the builder.
+	godot::PackedStringArray clamped;
+	clamped.push_back("res://sequence_a.dstex");
+	GDEX_ASSERT_EQ(builder->set_prewarm_sequence("res://clamped_scene.tscn", clamped, 99), godot::OK);
+	// An unknown path is dropped; an empty sequence erases the scene.
+	godot::PackedStringArray unknown;
+	unknown.push_back("res://not_in_archive.dstex");
+	GDEX_ASSERT_EQ(builder->set_prewarm_sequence("res://unknown_scene.tscn", unknown, 0), godot::OK);
+	GDEX_ASSERT_EQ(builder->finalize(), godot::OK);
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(reader->open(godot::String(archive_path), kArchiveId), godot::OK);
+	GDEX_ASSERT_TRUE(reader->has_scene_dependencies());
+	GDEX_EXPECT_TRUE(reader->get_scene_dependencies("res://sequence_scene.tscn") == deps);
+	GDEX_ASSERT_TRUE(reader->has_prewarm_sequences());
+	GDEX_ASSERT_TRUE(reader->has_prewarm_sequence("res://sequence_scene.tscn"));
+	GDEX_EXPECT_FALSE(reader->has_prewarm_sequence("res://unknown_scene.tscn"));
+
+	const godot::Dictionary sequence = reader->get_prewarm_sequence("res://sequence_scene.tscn");
+	GDEX_ASSERT_TRUE(!sequence.is_empty());
+	GDEX_EXPECT_TRUE((godot::PackedStringArray)sequence["paths"] == ordered);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(sequence["boot_count"]), static_cast<int64_t>(1));
+
+	const godot::Dictionary clamped_sequence = reader->get_prewarm_sequence("res://clamped_scene.tscn");
+	GDEX_ASSERT_TRUE(!clamped_sequence.is_empty());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(clamped_sequence["boot_count"]), static_cast<int64_t>(1));
+
+	GDEX_EXPECT_TRUE(reader->get_prewarm_sequence("res://missing_scene.tscn").is_empty());
+}
+
+GDEX_TEST_T(chunked_dspkg, prewarm_sequence_resolution_order, TAG_INTEGRATION) {
+	const char *src_path = "user://gdextest_sequence_order_src.dstex";
+	const char *archive_path = "res://gdextest_sequence_order.dspkg";
+	const char *archive_name = "gdextest_sequence_order.dspkg";
+	const char *scene_path = "res://sequence_order_scene.tscn";
+	track_cleanup(ctx, { src_path, archive_path });
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	struct SavedSetting {
+		godot::String key;
+		bool had = false;
+		godot::Variant prev;
+	};
+	std::vector<SavedSetting> saved;
+	auto save_setting = [&](const char *key) {
+		SavedSetting s;
+		s.key = key;
+		s.had = ps->has_setting(key);
+		s.prev = s.had ? ps->get_setting(key) : godot::Variant();
+		saved.push_back(s);
+	};
+	save_setting("dsgd_extension/force_archive_resolution");
+	save_setting("dsgd_extension/archive_name");
+	save_setting("dsgd_extension/prewarm_resolution");
+	ctx.add_teardown([ps, saved]() {
+		for (const SavedSetting &s : saved) {
+			if (s.had) {
+				ps->set_setting(s.key, s.prev);
+			} else {
+				ps->clear(s.key);
+			}
+		}
+	});
+	ps->set_setting("dsgd_extension/force_archive_resolution", true);
+	ps->set_setting("dsgd_extension/archive_name", godot::String(archive_name));
+
+	const godot::PackedByteArray source = make_chain();
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	GDEX_ASSERT_EQ(dstex->write_to_file(godot::String(src_path), source, kWidth, kHeight,
+						   godot::Image::FORMAT_RGBA8, kMips, 1, false, false, 0, 0, 0, 1),
+			godot::OK);
+
+	const godot::String a("res://sequence_a.png");
+	const godot::String b("res://sequence_b.png");
+	const godot::String c("res://sequence_c.png");
+	godot::PackedStringArray deps;
+	deps.push_back(a);
+	deps.push_back(b);
+	deps.push_back(c);
+	godot::PackedStringArray sequence_order;
+	sequence_order.push_back(c);
+	sequence_order.push_back(a);
+	sequence_order.push_back(b);
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(builder->create(godot::String(archive_path), kArchiveId), godot::OK);
+	GDEX_ASSERT_EQ(builder->add_texture(a, godot::String(src_path), godot::Dictionary()), godot::OK);
+	GDEX_ASSERT_EQ(builder->add_texture(b, godot::String(src_path), godot::Dictionary()), godot::OK);
+	GDEX_ASSERT_EQ(builder->add_texture(c, godot::String(src_path), godot::Dictionary()), godot::OK);
+	GDEX_ASSERT_EQ(builder->set_scene_dependencies(godot::String(scene_path), deps), godot::OK);
+	GDEX_ASSERT_EQ(builder->set_prewarm_sequence(godot::String(scene_path), sequence_order, 1), godot::OK);
+	GDEX_ASSERT_EQ(builder->finalize(), godot::OK);
+
+	auto collect = [&](const char *mode) {
+		ps->set_setting("dsgd_extension/prewarm_resolution", godot::String(mode));
+		godot::DSPreloader::clear_scene_deps_cache();
+		return godot::DSPreloader::collect_scene_textures_native(godot::String(scene_path));
+	};
+	// The published source is what a release leg reports; assert it alongside
+	// the order so a tier that silently fell through to crawl cannot pass.
+	auto source_is = [&](const char *expected) {
+		return godot::DSPreloader::get_last_prewarm_source() == godot::String(expected);
+	};
+
+	GDEX_EXPECT_TRUE(collect("sequence") == sequence_order);
+	GDEX_EXPECT_TRUE(source_is("sequence"));
+	GDEX_EXPECT_TRUE(collect("index") == deps);
+	GDEX_EXPECT_TRUE(source_is("index"));
+	GDEX_EXPECT_TRUE(collect("auto") == sequence_order);
+	GDEX_EXPECT_TRUE(source_is("sequence"));
+	GDEX_EXPECT_TRUE(collect("crawl").is_empty());
+	GDEX_EXPECT_TRUE(source_is("crawl"));
+	ps->set_setting("dsgd_extension/prewarm_resolution", "auto");
 }

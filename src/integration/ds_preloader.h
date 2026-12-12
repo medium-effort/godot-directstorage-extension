@@ -182,6 +182,12 @@ public:
 			const String &p_scene_path = String());
 	static PackedStringArray collect_scene_textures_native(const String &p_scene_path);
 	static void clear_scene_deps_cache();
+
+	// Tier the last scene-dependency resolution actually used: "sequence",
+	// "index", or "crawl". Empty before the first resolution in this process.
+	// Published through DSTextureCache so a release A/B leg can report the tier
+	// it ran without relying on stdout, which a release template discards.
+	static String get_last_prewarm_source();
 	static void reap_scene_prep_tasks();
 	static Array take_completed_scene_preps();
 	static void cancel_scene_prep(int64_t p_scene_tag);
