@@ -1486,11 +1486,22 @@ static func _resolve_scene_dep_path(raw_dep: String) -> String:
 	var path: String = raw_dep.strip_edges()
 	if path.is_empty():
 		return ""
-	var sep_idx: int = path.find("::")
-	if sep_idx >= 0:
-		var suffix: String = path.substr(sep_idx + 2).strip_edges()
-		if not suffix.is_empty():
-			path = suffix
+	# ResourceLoader.get_dependencies() can return "uid://<id>::::<res://path>"
+	# (Godot 4.7, add_types false) or "res://res.tscn::<type>" (add_types true).
+	# Split on every "::" and keep the last segment that is a real path, so a
+	# sub-resource index or type suffix never replaces the owning file. Before
+	# this, the four-colon form produced "::res://..." and every scene indexed
+	# zero dependencies.
+	var parts: PackedStringArray = path.split("::")
+	if parts.size() > 1:
+		path = String()
+		for i in range(parts.size() - 1, -1, -1):
+			var candidate: String = parts[i].strip_edges()
+			if candidate.begins_with("res://") or candidate.begins_with("uid://"):
+				path = candidate
+				break
+		if path.is_empty():
+			path = parts[0].strip_edges()
 	if path.begins_with("uid://"):
 		var uid: int = ResourceUID.text_to_id(path)
 		if uid != ResourceUID.INVALID_ID and ResourceUID.has_id(uid):
