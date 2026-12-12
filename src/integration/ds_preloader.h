@@ -339,6 +339,15 @@ public:
 	static void _debug_set_reap_snapshot_hook_for_testing(const std::function<void()> &p_hook);
 	static int _debug_get_reap_double_claim_count_for_testing();
 	static int _debug_get_reap_wait_count_for_testing();
+	// Test-only: number of scene-prep cache-cap warnings emitted, so a suite
+	// can assert the guard fires once per over-cap job. Never bound.
+	static int _debug_get_scene_prep_cap_warning_count_for_testing();
+	static void _debug_reset_scene_prep_cap_warning_count_for_testing();
+	// Test-only: force the cap the warning guard compares against, so the test
+	// does not depend on a live DSTextureCache singleton (other suites delete
+	// it). A negative value restores the singleton lookup. Never bound.
+	static void _debug_set_scene_prep_cache_cap_override_for_testing(int p_cap);
+	static void _debug_clear_scene_prep_cache_cap_override_for_testing();
 #endif
 
 	friend struct PreloaderUnpackTest;
@@ -419,6 +428,7 @@ private:
 	static std::vector<ScenePrepJob *> scene_prep_jobs;
 	static std::vector<CompletedScenePrep> completed_scene_preps;
 	static void scene_prep_entry(void *p_userdata);
+	static void warn_if_scene_prep_exceeds_cache_cap(const String &p_scene_path, const PackedStringArray &p_paths);
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Guarded by s_reap_claim_mutex, never by scene_prep_mutex. The claim set
@@ -428,6 +438,8 @@ private:
 	static std::unordered_set<ScenePrepJob *> s_reap_claimed_jobs;
 	static std::atomic<int> s_reap_double_claim_count;
 	static std::atomic<int> s_reap_wait_count;
+	static std::atomic<int> s_scene_prep_cap_warning_count;
+	static std::atomic<int> s_scene_prep_cache_cap_override;
 #endif
 
 	// One GPU chunk: pending-table ids + payloads, allocated + enqueued +

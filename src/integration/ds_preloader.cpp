@@ -72,6 +72,8 @@ std::function<void()> DSPreloader::s_reap_snapshot_hook;
 std::unordered_set<DSPreloader::ScenePrepJob *> DSPreloader::s_reap_claimed_jobs;
 std::atomic<int> DSPreloader::s_reap_double_claim_count{ 0 };
 std::atomic<int> DSPreloader::s_reap_wait_count{ 0 };
+std::atomic<int> DSPreloader::s_scene_prep_cap_warning_count{ 0 };
+std::atomic<int> DSPreloader::s_scene_prep_cache_cap_override{ -1 };
 #endif
 
 // Every offloaded build id must reach wait_for_task_completion exactly once.
@@ -1551,6 +1553,36 @@ void DSPreloader::clear_scene_deps_cache() {
 	s_scene_deps_cache.clear();
 }
 
+void DSPreloader::warn_if_scene_prep_exceeds_cache_cap(const String &p_scene_path, const PackedStringArray &p_paths) {
+	const int path_count = p_paths.size();
+	if (path_count <= 0) {
+		return;
+	}
+	int cap = -1;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	cap = s_scene_prep_cache_cap_override.load();
+#endif
+	if (cap < 0) {
+		DSTextureCache *cache = DSTextureCache::get_singleton();
+		if (cache == nullptr) {
+			return;
+		}
+		cap = cache->get_max_entries();
+	}
+	if (cap <= 0 || path_count <= cap) {
+		return;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_scene_prep_cap_warning_count.fetch_add(1);
+#endif
+	const String source = p_scene_path.is_empty()
+			? String("an explicit dependency list")
+			: String("'") + p_scene_path + String("'");
+	UtilityFunctions::push_warning("DSPreloader: scene prewarm for ", source,
+			" resolved ", path_count, " textures, more than texture_cache_max_entries (", cap,
+			"). The cache will evict entries during prewarm; raise dsgd_extension/texture_cache_max_entries or pass an explicit dependency list.");
+}
+
 void DSPreloader::scene_prep_entry(void *p_userdata) {
 	ScenePrepJob *job = static_cast<ScenePrepJob *>(p_userdata);
 	if (job == nullptr) {
@@ -1560,6 +1592,7 @@ void DSPreloader::scene_prep_entry(void *p_userdata) {
 	if (paths.is_empty() && !job->scene_path.is_empty()) {
 		paths = collect_scene_textures_native(job->scene_path);
 	}
+	warn_if_scene_prep_exceeds_cache_cap(job->scene_path, paths);
 	uint64_t tag = 0;
 	if (!paths.is_empty()) {
 		if (job->prefer_gpu) {
@@ -3318,6 +3351,23 @@ int DSPreloader::_debug_get_reap_double_claim_count_for_testing() {
 int DSPreloader::_debug_get_reap_wait_count_for_testing() {
 	// Test-only seam: number of wait_for_task_completion() calls made by reapers.
 	return s_reap_wait_count.load();
+}
+
+int DSPreloader::_debug_get_scene_prep_cap_warning_count_for_testing() {
+	// Test-only seam: number of over-cap scene-prep warnings emitted.
+	return s_scene_prep_cap_warning_count.load();
+}
+
+void DSPreloader::_debug_reset_scene_prep_cap_warning_count_for_testing() {
+	s_scene_prep_cap_warning_count.store(0);
+}
+
+void DSPreloader::_debug_set_scene_prep_cache_cap_override_for_testing(int p_cap) {
+	s_scene_prep_cache_cap_override.store(p_cap);
+}
+
+void DSPreloader::_debug_clear_scene_prep_cache_cap_override_for_testing() {
+	s_scene_prep_cache_cap_override.store(-1);
 }
 #endif
 

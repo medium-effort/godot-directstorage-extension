@@ -198,6 +198,33 @@ func test_scene_index_keeps_extra_scan_dirs_coverage() -> void:
 	assert_true(extra_png in control)
 
 
+func test_resolve_scene_prewarm_dependencies_defaults_to_native() -> void:
+	var scene_path := PROBE_DIR + "resolve_scene.tscn"
+	_write_scene(scene_path, "")
+
+	var loose_png := PROBE_DIR + "loose_sweep.png"
+	var loose_dstex := PROBE_DIR + "loose_sweep.dstex"
+	var payload := PackedByteArray()
+	payload.resize(TEX_W * TEX_H * 4)
+	payload.fill(64)
+	_write_dstex(loose_dstex, payload)
+	_write_import(loose_png, loose_dstex)
+
+	# Empty precollected and scan inputs: forward an empty array so DSRuntime
+	# resolves the native prewarmable set, the same set DSGD uses.
+	var default_deps: PackedStringArray = PreloaderScript.resolve_scene_prewarm_dependencies(scene_path)
+	assert_true(default_deps.is_empty())
+
+	# A precollected set always wins.
+	var precollected := PackedStringArray([loose_png])
+	var forwarded: PackedStringArray = PreloaderScript.resolve_scene_prewarm_dependencies(scene_path, PackedStringArray(), precollected)
+	assert_eq(forwarded, precollected)
+
+	# An explicit scan root opts into the directory sweep.
+	var swept: PackedStringArray = PreloaderScript.resolve_scene_prewarm_dependencies(scene_path, PackedStringArray([PROBE_DIR]))
+	assert_true(loose_png in swept)
+
+
 func test_prewarm_scene_async_and_stage_cancels() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame

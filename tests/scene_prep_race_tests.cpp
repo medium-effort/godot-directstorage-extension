@@ -147,3 +147,70 @@ GDEX_TEST_T(scene_prep_race, single_reaper_claims_each_job_once, TAG_UNIT) {
 	GDEX_SKIP("DEBUG/DEV reaper ownership seam is not compiled in this build.");
 #endif
 }
+
+GDEX_TEST_T(scene_prep_race, scene_prep_warns_once_when_over_cache_cap, TAG_UNIT) {
+	(void)ctx;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	// Force the cap so the guard is testable even when another suite has
+	// deleted the DSTextureCache singleton.
+	godot::DSPreloader::_debug_set_scene_prep_cache_cap_override_for_testing(2);
+	godot::DSPreloader::_debug_reset_scene_prep_cap_warning_count_for_testing();
+	ctx.add_teardown([]() {
+		godot::DSPreloader::_debug_clear_scene_prep_cache_cap_override_for_testing();
+		godot::DSPreloader::_debug_reset_scene_prep_cap_warning_count_for_testing();
+	});
+
+	// One path over the configured cap must warn exactly once. Use synthetic
+	// paths so the guard is exercised without device I/O; the prep task skips
+	// them as unresolvable after the warning.
+	godot::PackedStringArray over_cap;
+	for (int i = 0; i < 3; ++i) {
+		over_cap.push_back(godot::String("res://__dgwk_missing_") +
+				godot::String::num_int64(i) + godot::String(".png"));
+	}
+	godot::DSPreloader::queue_scene_prep(9001, over_cap, 16, false, 0, false);
+
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	bool completed = false;
+	while (std::chrono::steady_clock::now() < deadline) {
+		godot::Array entries = godot::DSPreloader::take_completed_scene_preps();
+		for (int i = 0; i < entries.size(); ++i) {
+			godot::Dictionary entry = entries[i];
+			if (static_cast<int64_t>(entry["scene_tag"]) == 9001) {
+				completed = true;
+			}
+		}
+		if (completed) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	GDEX_EXPECT_TRUE(completed);
+	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_scene_prep_cap_warning_count_for_testing(), 1);
+
+	// A job under the cap must not add another warning.
+	godot::PackedStringArray under_cap;
+	under_cap.push_back("res://__dgwk_missing_under_cap.png");
+	godot::DSPreloader::queue_scene_prep(9002, under_cap, 16, false, 0, false);
+
+	const auto under_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	bool under_completed = false;
+	while (std::chrono::steady_clock::now() < under_deadline) {
+		godot::Array entries = godot::DSPreloader::take_completed_scene_preps();
+		for (int i = 0; i < entries.size(); ++i) {
+			godot::Dictionary entry = entries[i];
+			if (static_cast<int64_t>(entry["scene_tag"]) == 9002) {
+				under_completed = true;
+			}
+		}
+		if (under_completed) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	GDEX_EXPECT_TRUE(under_completed);
+	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_scene_prep_cap_warning_count_for_testing(), 1);
+#else
+	GDEX_SKIP("DEBUG/DEV scene-prep cap warning seam is not compiled in this build.");
+#endif
+}

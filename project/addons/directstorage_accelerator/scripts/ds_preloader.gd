@@ -215,6 +215,11 @@ static func _resolve_dspkg_path() -> String:
 ## when [param extra_scan_dirs] is empty. Otherwise walks
 ## [code]ResourceLoader.get_dependencies()[/code], packaged archive entries, and
 ## directory sweeps.
+##
+## This is the explicit sweep path. [method start_scene_prewarm] uses it only
+## when the caller passes [code]extra_scan_dirs[/code]; the default delegates
+## dependency resolution to [DSRuntime] so both entry points prewarm the same
+## native set.
 static func collect_scene_textures(scene_path: String, extra_scan_dirs: PackedStringArray = PackedStringArray()) -> PackedStringArray:
 	var found: Dictionary = {}
 	var root_scene: String = _resolve_dependency_path(scene_path)
@@ -485,11 +490,28 @@ static func cancel_scene_prewarm(scene_tag: int) -> void:
 		runtime.call("cancel_scene_prewarm", scene_tag)
 
 
+## Resolves the dependency list forwarded to [DSRuntime] for a scene prewarm.
+## Native resolution is the default so [DSPreloader] and [DSGD] prewarm the
+## same set. [param extra_scan_dirs] is an explicit opt-in to the directory
+## sweep in [method collect_scene_textures]; a non-empty
+## [param precollected_deps] always wins.
+static func resolve_scene_prewarm_dependencies(scene_path: String, extra_scan_dirs: PackedStringArray = PackedStringArray(), precollected_deps: PackedStringArray = PackedStringArray()) -> PackedStringArray:
+	if not precollected_deps.is_empty():
+		return precollected_deps
+	if extra_scan_dirs.is_empty():
+		return PackedStringArray()
+	return collect_scene_textures(scene_path, extra_scan_dirs)
+
+
 ## Starts a non-blocking, cancellable two-stage scene prewarm via [DSRuntime]:
 ## Stage 1 streams all scene textures via DirectStorage into [DSTextureCache];
 ## Stage 2 loads the [PackedScene] on a worker thread via
 ## [code]ResourceLoader.load_threaded_request(..., false, CACHE_MODE_REUSE)[/code]
 ## (Q40, Q14) so textures hit the cache with zero CPU fallbacks.
+## When [param precollected_deps] is empty and [param extra_scan_dirs] is empty,
+## [DSRuntime] resolves the native prewarmable set on its worker thread; this is
+## the same set [DSGD] uses. Pass [param extra_scan_dirs] to add a directory
+## sweep.
 ## Returns a positive [code]scene_tag[/code], or [code]0[/code] if [DSRuntime]
 ## is unavailable.
 static func start_scene_prewarm(scene_path: String, extra_scan_dirs: PackedStringArray = PackedStringArray(), chunk_size: int = 16, prefer_gpu: bool = true, max_chunk_bytes: int = 0, precollected_deps: PackedStringArray = PackedStringArray()) -> int:
@@ -497,7 +519,7 @@ static func start_scene_prewarm(scene_path: String, extra_scan_dirs: PackedStrin
 	if runtime == null or not runtime.has_method("start_scene_prewarm"):
 		push_warning(LOG_PREFIX + "DSPreloader: DSRuntime autoload unavailable; start_scene_prewarm aborted.")
 		return 0
-	var deps: PackedStringArray = precollected_deps if not precollected_deps.is_empty() else collect_scene_textures(scene_path, extra_scan_dirs)
+	var deps: PackedStringArray = resolve_scene_prewarm_dependencies(scene_path, extra_scan_dirs, precollected_deps)
 	return int(runtime.call("start_scene_prewarm", scene_path, deps, chunk_size, prefer_gpu, max_chunk_bytes))
 
 
