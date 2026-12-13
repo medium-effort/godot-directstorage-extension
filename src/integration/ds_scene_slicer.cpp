@@ -7,6 +7,8 @@
 
 #include "ds_scene_slicer.h"
 
+#include <godot_cpp/classes/animation_node.hpp>
+#include <godot_cpp/classes/animation_node_state_machine.hpp>
 #include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/canvas_item.hpp>
 #include <godot_cpp/classes/instance_placeholder.hpp>
@@ -41,6 +43,32 @@ bool is_node_class_name(const String &p_class_name) {
 	}
 	StringName sn(p_class_name);
 	return ClassDB::class_exists(sn) && ClassDB::is_parent_class(sn, StringName("Node"));
+}
+
+// Writes one remapped property onto a duplicated resource.
+//
+// AnimationNodeStateMachine exposes each state's node as "states/<name>/node",
+// and that setter is add-only (AnimationNodeStateMachine::add_node), which
+// refuses a name it already holds. Re-applying it to a duplicate therefore
+// fails with "Condition states.has(p_name) is true", and because add_node
+// returns before storing anything the duplicate keeps pointing at the shared
+// original node, so a scene-local animation graph silently stays shared.
+// Route that one shape through replace_node, which is the setter the property
+// was meant to model.
+void set_duplicated_resource_property(const Ref<Resource> &p_resource, const StringName &p_prop_name, const Variant &p_value) {
+	AnimationNodeStateMachine *state_machine = Object::cast_to<AnimationNodeStateMachine>(p_resource.ptr());
+	if (state_machine != nullptr) {
+		const String prop = p_prop_name;
+		if (prop.begins_with("states/") && prop.ends_with("/node") && prop.length() > 12) {
+			const StringName state_name = prop.substr(7, prop.length() - 12);
+			const Ref<AnimationNode> node = p_value;
+			if (node.is_valid() && state_machine->has_node(state_name)) {
+				state_machine->replace_node(state_name, node);
+				return;
+			}
+		}
+	}
+	p_resource->set(p_prop_name, p_value);
 }
 
 } // namespace
@@ -328,7 +356,7 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 				bool sub_changed = false;
 				Variant remapped = _remap_local_resource_impl(sub_val, p_frame, p_depth + 1, sub_changed);
 				if (sub_changed) {
-					dup->set(prop_name, remapped);
+					set_duplicated_resource_property(dup, prop_name, remapped);
 				}
 			}
 
@@ -385,7 +413,7 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			}
 		}
 		for (const auto &kv : changed_props) {
-			dup->set(kv.first, kv.second);
+			set_duplicated_resource_property(dup, kv.first, kv.second);
 		}
 		p_frame.local_resources.emplace(id, dup);
 		p_frame.pending_local_setup.push_back(dup);
