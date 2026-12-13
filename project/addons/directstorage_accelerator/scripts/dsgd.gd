@@ -630,24 +630,47 @@ static func warm_scene_pipelines_async(
 
 ## Full 3-phase frame-budgeted mount (time-sliced instantiation, depth-aware
 ## progressive attach, and optional capped reveal) for a [PackedScene].
-## When [param warm_pso] is [code]true[/code], runs [method warm_scene_pipelines_async]
-## first to pre-compile GPU driver pipelines before mounting.
-## Falls back to synchronous instantiate + [method Node.add_child] when small
-## or unsupported.
+##
+## [param options] carries every tuning knob. [code]null[/code] uses the
+## defaults, which are identical to the historical positional defaults
+## (4000 usec, no staged reveal, depth 4, 2 reveals per tick, no PSO warmup,
+## previous [member SceneTree.current_scene] kept). The object is resolved into
+## a clamped copy on entry, so mutating it while a mount is in flight cannot
+## change the mount that already started.
+##
+## When [member DSMountOptions.warm_pso] is [code]true[/code], runs
+## [method warm_scene_pipelines_async] first to pre-compile GPU driver pipelines
+## before mounting. Falls back to synchronous instantiate + [method Node.add_child]
+## when small or unsupported.
+##
+## When [member DSMountOptions.make_current] is [code]true[/code], the attached
+## root becomes [member SceneTree.current_scene] from its
+## [signal Node.tree_entered] callback, before any [method Node._ready] runs.
+## That is the only usable window: [method Node.add_child] assigns the parent and
+## runs _ready in one call, so setting current_scene after the mount returns is
+## too late for any game code that reads [code]get_tree().current_scene[/code] in
+## _ready. The parent must be [member SceneTree.root]; with another parent the
+## previous current scene is kept and a warning is logged. The previous root is
+## not freed here.
 static func mount_scene_async(
 	parent: Node,
 	packed: PackedScene,
-	budget_usec: int = 4000,
-	staged_reveal: bool = false,
-	max_slice_depth: int = 4,
-	max_reveals_per_tick: int = 2,
-	warm_pso: bool = false
+	options: DSMountOptions = null
+) -> Node:
+	var resolved: DSMountOptions = options.resolved() if options != null else DSMountOptions.new()
+	return await _mount_scene_impl(parent, packed, resolved)
+
+
+static func _mount_scene_impl(
+	parent: Node,
+	packed: PackedScene,
+	options: DSMountOptions
 ) -> Node:
 	if parent == null or packed == null:
 		return null
-	if warm_pso and parent.is_inside_tree():
+	if options.warm_pso and parent.is_inside_tree():
 		var warm_scenes: Array[PackedScene] = [packed]
-		await warm_scene_pipelines_async(parent, warm_scenes, budget_usec, false)
+		await warm_scene_pipelines_async(parent, warm_scenes, options.budget_usec, false)
 		if not is_instance_valid(parent) or not parent.is_inside_tree():
 			return null
 	var tree: SceneTree = _get_scene_tree()
@@ -658,29 +681,46 @@ static func mount_scene_async(
 		or st == null
 		or st.get_node_count() < SLICE_NODE_THRESHOLD
 	):
-		var fallback_root: Node = packed.instantiate()
-		if fallback_root != null:
-			parent.add_child(fallback_root)
-		return fallback_root
+		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
 
 	var slicer: Object = _create_slicer()
 	if slicer == null:
-		var fallback_root: Node = packed.instantiate()
-		if fallback_root != null:
-			parent.add_child(fallback_root)
-		return fallback_root
+		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
 
-	slicer.set("max_slice_depth", max_slice_depth)
-	slicer.set("max_reveals_per_tick", max_reveals_per_tick)
-	if not bool(slicer.call("start", parent, packed, staged_reveal)):
-		var fallback_root: Node = packed.instantiate()
-		if fallback_root != null:
-			parent.add_child(fallback_root)
-		return fallback_root
+	slicer.set("max_slice_depth", options.max_slice_depth)
+	slicer.set("max_reveals_per_tick", options.max_reveals_per_tick)
+	slicer.set("current_scene_on_attach", options.make_current)
+	if not bool(slicer.call("start", parent, packed, options.staged_reveal)):
+		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
 
 	while not bool(slicer.call("is_done")) and int(slicer.call("get_phase")) != 0:
-		if bool(slicer.call("tick", budget_usec)):
+		if bool(slicer.call("tick", options.budget_usec)):
 			break
 		await tree.process_frame
 
 	return slicer.call("get_root") as Node
+
+
+## Attaches a mounted root and, when requested, makes it the current scene from
+## its [signal Node.tree_entered] callback. That callback runs after the node is
+## a child of the tree root but before any [method Node._ready], which is the
+## only window where [member SceneTree.current_scene] can be set in time.
+static func _attach_mounted_root(parent: Node, root: Node, p_make_current: bool) -> Node:
+	if root == null or parent == null:
+		return root
+	if p_make_current:
+		var tree: SceneTree = parent.get_tree()
+		if tree != null and parent == tree.root:
+			root.tree_entered.connect(func() -> void: _assign_current_scene(root), CONNECT_ONE_SHOT)
+		else:
+			push_warning("DSGD: DSMountOptions.make_current requires the SceneTree root as parent; the previous current scene is kept.")
+	parent.add_child(root)
+	return root
+
+
+static func _assign_current_scene(root: Node) -> void:
+	if not is_instance_valid(root):
+		return
+	var tree: SceneTree = root.get_tree()
+	if tree != null and root.get_parent() == tree.root:
+		tree.current_scene = root

@@ -1,0 +1,101 @@
+extends GutTest
+
+## DGWK-FIX-02: DSGD.mount_scene_async must make the mounted root the tree's
+## current_scene before its _ready runs when DSMountOptions.make_current is set,
+## for both the fallback and the sliced path, and keep the previous current
+## scene otherwise.
+
+const PROBE := preload("res://tests/fixtures/scene_current_probe.gd")
+
+var _old_current: Node = null
+var _mounted: Node = null
+
+
+func before_each() -> void:
+	_old_current = get_tree().current_scene
+
+
+func after_each() -> void:
+	if is_instance_valid(_mounted):
+		_mounted.queue_free()
+		_mounted = null
+	_restore_current()
+
+
+func _restore_current() -> void:
+	var tree := get_tree()
+	if is_instance_valid(_old_current) and _old_current.is_inside_tree() and _old_current.get_parent() == tree.root:
+		tree.current_scene = _old_current
+	elif tree.current_scene != _old_current:
+		tree.current_scene = null
+
+
+func _make_scene(child_count: int) -> PackedScene:
+	var root := Node.new()
+	root.name = "ProbeRoot"
+	root.set_script(PROBE)
+	var marker := Node.new()
+	marker.name = "Marker"
+	root.add_child(marker)
+	marker.owner = root
+	for i in child_count:
+		var child := Node.new()
+		child.name = "Child%02d" % i
+		root.add_child(child)
+		child.owner = root
+	var packed := PackedScene.new()
+	assert_eq(packed.pack(root), OK)
+	root.free()
+	return packed
+
+
+func _current_options() -> DSMountOptions:
+	var options := DSMountOptions.new()
+	options.make_current = true
+	return options
+
+
+func test_small_scene_fallback_becomes_current_before_ready() -> void:
+	var packed := _make_scene(0)
+	var options := _current_options()
+	_mounted = await DSGD.mount_scene_async(get_tree().root, packed, options)
+	assert_not_null(_mounted)
+	assert_true(bool(_mounted.get("ready_saw_current")), "_ready must see the mounted root as current_scene")
+	assert_eq(get_tree().current_scene, _mounted)
+	assert_ne(get_tree().current_scene, _old_current, "the previous current scene must no longer be current")
+	assert_true(options.make_current, "the facade must not mutate the caller's options")
+	var probe := Node.new()
+	get_tree().current_scene.add_child(probe)
+	assert_eq(probe.get_parent(), _mounted, "current_scene.add_child must parent into the mounted scene")
+	probe.queue_free()
+
+
+func test_default_options_keep_previous_current() -> void:
+	var packed := _make_scene(0)
+	_mounted = await DSGD.mount_scene_async(get_tree().root, packed)
+	assert_not_null(_mounted)
+	assert_false(bool(_mounted.get("ready_saw_current")))
+	assert_eq(get_tree().current_scene, _old_current)
+
+
+func test_sliced_scene_becomes_current_before_ready() -> void:
+	var packed := _make_scene(40)
+	assert_gt(packed.get_state().get_node_count(), DSGD.SLICE_NODE_THRESHOLD)
+	_mounted = await DSGD.mount_scene_async(get_tree().root, packed, _current_options())
+	assert_not_null(_mounted)
+	assert_true(bool(_mounted.get("ready_saw_current")))
+	assert_eq(get_tree().current_scene, _mounted)
+	assert_ne(get_tree().current_scene, _old_current, "the previous current scene must no longer be current")
+	assert_not_null(_mounted.get_node_or_null("Marker"))
+
+
+func test_wrong_parent_keeps_previous_current() -> void:
+	var packed := _make_scene(0)
+	var holder := Node.new()
+	holder.name = "MountHolder"
+	get_tree().root.add_child(holder)
+	_mounted = await DSGD.mount_scene_async(holder, packed, _current_options())
+	assert_not_null(_mounted)
+	assert_false(bool(_mounted.get("ready_saw_current")))
+	assert_eq(get_tree().current_scene, _old_current)
+	holder.queue_free()

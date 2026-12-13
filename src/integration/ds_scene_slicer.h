@@ -69,6 +69,12 @@ public:
 	void set_slice_instantiate(bool p_enabled);
 	bool get_slice_instantiate() const;
 
+	// When true, a root attached directly under the SceneTree root becomes
+	// current_scene in its tree_entered callback, before any _ready runs. With
+	// any other parent the flag is ignored and a warning is printed.
+	void set_current_scene_on_attach(bool p_enabled);
+	bool get_current_scene_on_attach() const;
+
 	void set_max_slice_depth(int32_t p_depth);
 	int32_t get_max_slice_depth() const;
 
@@ -168,6 +174,7 @@ private:
 	bool staged_reveal = false;
 	bool instantiate_only = false;
 	bool slice_instantiate = true;
+	bool current_scene_on_attach = false;
 	int32_t max_slice_depth = 4;
 	bool slice_scripted_containers = false;
 	int32_t max_reveals_per_tick = 2;
@@ -197,6 +204,7 @@ private:
 	bool _step_instantiate(int64_t p_start_usec, int64_t p_budget);
 	bool _prepare_attach_from_root(Node *p_target_parent, Node *p_root);
 	void _collect_parked_branches(Node *p_parent, int32_t p_depth);
+	void _assign_current_scene_on_enter();
 	void _complete_or_emit_finished();
 };
 

@@ -18,6 +18,10 @@
 			<return type="void" />
 			<description>Frees any unattached root or parked branches and resets the helper to [constant PHASE_IDLE]. If the root was already attached to the target parent, it remains in the tree.</description>
 		</method>
+		<method name="get_current_scene_on_attach" qualifiers="const">
+			<return type="bool" />
+			<description>Returns [code]true[/code] if an attached root under [member SceneTree.root] becomes [member SceneTree.current_scene] in its [signal Node.tree_entered] callback, before any [method Node._ready] runs.</description>
+		</method>
 		<method name="get_instantiate_progress" qualifiers="const">
 			<return type="Vector2i" />
 			<description>Returns [code](instantiated, total)[/code] node counts for [constant PHASE_INSTANTIATING]. Both values are 0 when [member slice_instantiate] is [code]false[/code] or when started via [method start_from_node].</description>
@@ -57,6 +61,11 @@
 		<method name="is_done" qualifiers="const">
 			<return type="bool" />
 			<description>Returns [code]true[/code] when all instantiation, attach, and staged reveal work has completed ([constant PHASE_DONE]).</description>
+		</method>
+		<method name="set_current_scene_on_attach">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>When [code]true[/code], makes the attached root the tree's current scene from its [signal Node.tree_entered] callback, so [method Node._ready] and every child _ready see it. Requires [member SceneTree.root] as the target parent; with another parent the flag is ignored and a warning is printed.</description>
 		</method>
 		<method name="set_max_reveals_per_tick">
 			<return type="void" />
@@ -108,6 +117,9 @@
 		</method>
 	</methods>
 	<members>
+		<member name="current_scene_on_attach" type="bool" setter="set_current_scene_on_attach" getter="get_current_scene_on_attach" default="false">
+			When [code]true[/code], an attached root under [member SceneTree.root] becomes [member SceneTree.current_scene] in its [signal Node.tree_entered] callback, before any [method Node._ready]. With a different parent the flag is ignored and a warning is printed, because the engine only accepts a root child as the current scene.
+		</member>
 		<member name="max_reveals_per_tick" type="int" setter="set_max_reveals_per_tick" getter="get_max_reveals_per_tick" default="2">
 			Maximum number of branches revealed per [method tick] call during [constant PHASE_REVEALING] when [code]staged_reveal[/code] is enabled. Set to [code]0[/code] to uncap count and budget only by [code]budget_usec[/code].
 		</member>

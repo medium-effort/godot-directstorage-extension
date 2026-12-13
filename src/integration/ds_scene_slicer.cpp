@@ -15,13 +15,16 @@
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/scene_tree.hpp>
 #include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/classes/thread.hpp>
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/classes/window.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/core/memory.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/callable.hpp>
+#include <godot_cpp/variant/callable_method_pointer.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
@@ -92,6 +95,10 @@ void DSSceneSlicer::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_slice_instantiate"), &DSSceneSlicer::get_slice_instantiate);
 	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "slice_instantiate"), "set_slice_instantiate", "get_slice_instantiate");
 
+	ClassDB::bind_method(D_METHOD("set_current_scene_on_attach", "enabled"), &DSSceneSlicer::set_current_scene_on_attach);
+	ClassDB::bind_method(D_METHOD("get_current_scene_on_attach"), &DSSceneSlicer::get_current_scene_on_attach);
+	ADD_PROPERTY(PropertyInfo(Variant::BOOL, "current_scene_on_attach"), "set_current_scene_on_attach", "get_current_scene_on_attach");
+
 	ClassDB::bind_method(D_METHOD("set_max_slice_depth", "depth"), &DSSceneSlicer::set_max_slice_depth);
 	ClassDB::bind_method(D_METHOD("get_max_slice_depth"), &DSSceneSlicer::get_max_slice_depth);
 	ADD_PROPERTY(PropertyInfo(Variant::INT, "max_slice_depth"), "set_max_slice_depth", "get_max_slice_depth");
@@ -125,6 +132,14 @@ void DSSceneSlicer::set_slice_instantiate(bool p_enabled) {
 
 bool DSSceneSlicer::get_slice_instantiate() const {
 	return slice_instantiate;
+}
+
+void DSSceneSlicer::set_current_scene_on_attach(bool p_enabled) {
+	current_scene_on_attach = p_enabled;
+}
+
+bool DSSceneSlicer::get_current_scene_on_attach() const {
+	return current_scene_on_attach;
 }
 
 void DSSceneSlicer::set_max_slice_depth(int32_t p_depth) {
@@ -953,6 +968,18 @@ bool DSSceneSlicer::_prepare_attach_from_root(Node *p_target_parent, Node *p_roo
 		_collect_parked_branches(p_root, 1);
 	}
 
+	if (current_scene_on_attach) {
+		SceneTree *tree = p_target_parent->get_tree();
+		if (tree != nullptr && static_cast<Node *>(tree->get_root()) == p_target_parent) {
+			p_root->connect(StringName("tree_entered"),
+					callable_mp(this, &DSSceneSlicer::_assign_current_scene_on_enter),
+					Object::CONNECT_ONE_SHOT);
+		} else {
+			UtilityFunctions::push_warning(
+					"DSSceneSlicer: current_scene_on_attach requires the SceneTree root as parent; the previous current scene is kept.");
+		}
+	}
+
 	p_target_parent->add_child(p_root);
 
 	if (!attach_queue.empty()) {
@@ -967,6 +994,17 @@ bool DSSceneSlicer::_prepare_attach_from_root(Node *p_target_parent, Node *p_roo
 		phase = PHASE_DONE;
 	}
 	return true;
+}
+
+void DSSceneSlicer::_assign_current_scene_on_enter() {
+	Node *root = Object::cast_to<Node>(ObjectDB::get_instance(root_id));
+	if (root == nullptr) {
+		return;
+	}
+	SceneTree *tree = root->get_tree();
+	if (tree != nullptr && static_cast<Node *>(tree->get_root()) == root->get_parent()) {
+		tree->set_current_scene(root);
+	}
 }
 
 void DSSceneSlicer::_complete_or_emit_finished() {
