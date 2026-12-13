@@ -103,8 +103,9 @@ var _prewarm_api_missing_warned: bool = false
 var _native_context: Object = null
 var _has_native_driver: bool = false
 var _has_prewarm_api: bool = false
-## Cached primary autoload node for secondary alias nodes.
-var _primary_runtime: Node = null
+## True when another node already owns /root/DSRuntime, so this instance is a
+## compatibility alias: it must not initialize, listen or pump.
+var _secondary_instance: bool = false
 var _reload_signals_connected: bool = false
 ## Active DSSceneSlicer instances driven across frames by `_process()`.
 var _active_slicers: Array[Dictionary] = []
@@ -623,9 +624,27 @@ func _ensure_profiler_probed() -> void:
 	_has_frame_window_stats = _profiler.has_method("get_frame_window_stats")
 
 
+## True while this node is the node the scene tree resolves as /root/DSRuntime.
+##
+## The duplicate guard used to compare the node name, so a copy that also
+## carried the name "DSRuntime" passed as primary and ran a second coordinator
+## (own _process pump, own boot report, own GDExtensionManager listeners).
+## Comparing the node identity makes any second instance an alias, whatever its
+## name.
+func _is_primary_runtime() -> bool:
+	var loop: MainLoop = Engine.get_main_loop()
+	if not (loop is SceneTree):
+		return true
+	var root: Window = (loop as SceneTree).root
+	if root == null:
+		return true
+	var primary: Node = root.get_node_or_null("DSRuntime")
+	return primary == null or primary == self
+
+
 func _enter_tree() -> void:
 	# Provide an in-tree alias for legacy scripts querying /root/DSBatchManager:
-	if name == "DSRuntime":
+	if _is_primary_runtime():
 		var loop: MainLoop = Engine.get_main_loop()
 		if loop is SceneTree:
 			var root: Window = (loop as SceneTree).root
@@ -639,17 +658,13 @@ func _enter_tree() -> void:
 ## Initializes [DSContext] and reports the selected backend when the autoload
 ## enters the scene tree.
 func _ready() -> void:
+	_secondary_instance = not _is_primary_runtime()
+	if _secondary_instance:
+		# A secondary instance owns nothing: no initialization, no watchdog, no
+		# GDExtensionManager or scene-tree listeners, and no per-frame pump.
+		set_process(false)
+		return
 	_connect_non_dsgd_lightmap_warning()
-	# If this is a secondary alias node while DSRuntime is active, skip duplicate
-	# init and do not attach a second set of GDExtensionManager listeners.
-	if name != "DSRuntime":
-		var loop: MainLoop = Engine.get_main_loop()
-		if loop is SceneTree:
-			var root: Window = (loop as SceneTree).root
-			if root and root.has_node("DSRuntime"):
-				var primary: Node = root.get_node_or_null("DSRuntime")
-				if primary != null and primary != self:
-					return
 
 	# Invalidate every native cache when the editor reloads the extension.
 	var mgr: Object = Engine.get_singleton("GDExtensionManager")
@@ -945,15 +960,10 @@ func _is_non_interactive() -> bool:
 ## the sync loader queue (`flush_batch` / `flush_batch_async` are NEVER
 ## called here) and never blocks (`wait_for_completion` is NEVER called).
 func _process(delta: float) -> void:
-	# If this is a secondary alias node while DSRuntime is active, skip duplicate process
-	if name != "DSRuntime":
-		if _primary_runtime == null or not is_instance_valid(_primary_runtime):
-			var loop: MainLoop = Engine.get_main_loop()
-			if loop is SceneTree:
-				var root: Window = (loop as SceneTree).root
-				_primary_runtime = root.get_node_or_null("DSRuntime") if root != null else null
-		if _primary_runtime != null and _primary_runtime != self:
-			return
+	# Defensive: _ready disables processing on a secondary instance, but the
+	# coordinator must never pump twice even if something re-enables it.
+	if _secondary_instance:
+		return
 
 	var ctx: Object = _native_context_for_frame()
 	if ctx == null or not ctx.is_initialized():
@@ -985,7 +995,6 @@ func _refresh_native_bindings() -> void:
 	_native_context = null
 	_has_native_driver = false
 	_has_prewarm_api = false
-	_primary_runtime = null
 	if not ClassDB.class_exists("DSContext"):
 		return
 	var ctx: Object = Engine.get_singleton("DSContext")

@@ -585,3 +585,17 @@ func test_non_dsgd_lightmap_warning_records_ctexarray_once() -> void:
 	warned = runtime.get("_non_dsgd_lightmap_warned")
 	assert_eq(warned.size(), 1, "warning is one-shot per lightmap data")
 
+
+## #0398: the duplicate guard must compare node identity, not the node name. A
+## copy carrying the name "DSRuntime" used to pass as primary and run a second
+## coordinator (own per-frame pump, own listeners, own boot report).
+func test_duplicate_named_dsruntime_is_not_primary() -> void:
+	var duplicate: Node = Node.new()
+	duplicate.name = "DSRuntime"
+	duplicate.set_script(load("res://addons/directstorage_accelerator/scripts/ds_runtime.gd"))
+	add_child_autofree(duplicate)
+	await get_tree().process_frame
+	assert_true(bool(duplicate.get("_secondary_instance")), "a second DSRuntime-named node must classify itself as secondary")
+	assert_false(duplicate.is_processing(), "a secondary instance must not pump the stream queue")
+
+
