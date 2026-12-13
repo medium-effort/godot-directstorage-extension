@@ -4,6 +4,7 @@
 #include "gdextest/registry.h"
 #include "integration/ds_pso_warmer.h"
 
+#include <godot_cpp/classes/array_mesh.hpp>
 #include <godot_cpp/classes/box_mesh.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/display_server.hpp>
@@ -575,6 +576,81 @@ GDEX_TEST_T(pso_warmer, minimal_voxel_gi_does_not_crash_scan, gdextest::TAG_UNIT
 	GDEX_ASSERT_TRUE(warmer->start_scan_only(scenes));
 	GDEX_EXPECT_TRUE(warmer->tick(0));
 	GDEX_EXPECT_EQ(static_cast<int64_t>(warmer->get_permutation_count()), static_cast<int64_t>(1));
+}
+
+GDEX_TEST_T(pso_warmer, array_mesh_preserves_uv2_in_surface_scan, gdextest::TAG_UNIT) {
+	(void)ctx;
+
+	auto make_quad_mesh = [](bool p_include_uv2) {
+		Array arrays;
+		arrays.resize(Mesh::ARRAY_MAX);
+
+		PackedVector3Array verts;
+		verts.push_back(Vector3(0.0f, 0.0f, 0.0f));
+		verts.push_back(Vector3(1.0f, 0.0f, 0.0f));
+		verts.push_back(Vector3(0.0f, 1.0f, 0.0f));
+		arrays[Mesh::ARRAY_VERTEX] = verts;
+
+		PackedVector3Array normals;
+		normals.push_back(Vector3(0.0f, 0.0f, 1.0f));
+		normals.push_back(Vector3(0.0f, 0.0f, 1.0f));
+		normals.push_back(Vector3(0.0f, 0.0f, 1.0f));
+		arrays[Mesh::ARRAY_NORMAL] = normals;
+
+		PackedVector2Array uvs;
+		uvs.push_back(Vector2(0.0f, 0.0f));
+		uvs.push_back(Vector2(1.0f, 0.0f));
+		uvs.push_back(Vector2(0.0f, 1.0f));
+		arrays[Mesh::ARRAY_TEX_UV] = uvs;
+
+		if (p_include_uv2) {
+			arrays[Mesh::ARRAY_TEX_UV2] = uvs;
+		}
+
+		Ref<ArrayMesh> mesh;
+		mesh.instantiate();
+		mesh->add_surface_from_arrays(Mesh::PRIMITIVE_TRIANGLES, arrays);
+		return mesh;
+	};
+
+	Ref<ArrayMesh> mesh_uv1 = make_quad_mesh(false);
+	Ref<ArrayMesh> mesh_uv2 = make_quad_mesh(true);
+	GDEX_ASSERT_EQ(static_cast<uint64_t>(mesh_uv1->surface_get_format(0)) & Mesh::ARRAY_FORMAT_TEX_UV2, 0ULL);
+	GDEX_ASSERT_NE(static_cast<uint64_t>(mesh_uv2->surface_get_format(0)) & Mesh::ARRAY_FORMAT_TEX_UV2, 0ULL);
+
+	Ref<StandardMaterial3D> shared_mat;
+	shared_mat.instantiate();
+
+	Node3D *root_node = memnew(Node3D);
+	root_node->set_name("Uv2ScanRoot");
+
+	MeshInstance3D *mi_uv1 = memnew(MeshInstance3D);
+	mi_uv1->set_name("MeshUv1");
+	mi_uv1->set_mesh(mesh_uv1);
+	mi_uv1->set_material_override(shared_mat);
+	root_node->add_child(mi_uv1);
+	mi_uv1->set_owner(root_node);
+
+	MeshInstance3D *mi_uv2 = memnew(MeshInstance3D);
+	mi_uv2->set_name("MeshUv2");
+	mi_uv2->set_mesh(mesh_uv2);
+	mi_uv2->set_material_override(shared_mat);
+	root_node->add_child(mi_uv2);
+	mi_uv2->set_owner(root_node);
+
+	Ref<PackedScene> packed;
+	packed.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(packed->pack(root_node)), static_cast<int64_t>(OK));
+	memdelete(root_node);
+
+	TypedArray<PackedScene> scenes;
+	scenes.push_back(packed);
+
+	Ref<DSPsoWarmer> warmer;
+	warmer.instantiate();
+	GDEX_ASSERT_TRUE(warmer->start_scan_only(scenes));
+	GDEX_EXPECT_TRUE(warmer->tick(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(warmer->get_permutation_count()), static_cast<int64_t>(2));
 }
 
 } // namespace

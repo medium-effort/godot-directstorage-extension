@@ -61,7 +61,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
 namespace godot {
@@ -79,8 +78,12 @@ constexpr uint64_t kTrackedFormatMask =
 		Mesh::ARRAY_FORMAT_TEX_UV2;
 
 bool warm_trace_enabled() {
-	const char *value = std::getenv("DSGD_PSO_WARM_TRACE");
-	return value != nullptr && std::string(value) == "1";
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	OS *os = OS::get_singleton();
+	return os != nullptr && os->get_environment("DSGD_PSO_WARM_TRACE") == "1";
+#else
+	return false;
+#endif
 }
 
 } // namespace
@@ -529,14 +532,14 @@ const std::vector<DSPsoWarmer::MeshSurfaceInfo> &DSPsoWarmer::_get_mesh_surface_
 		info.has_shadow_mesh = has_shadow_mesh;
 		info.material = p_mesh->surface_get_material(s);
 
-		uint64_t rid_fmt = 0;
-		if (rs != nullptr && mesh_rid.is_valid()) {
-			Dictionary surf_dict = rs->mesh_get_surface(mesh_rid, s);
-			rid_fmt = static_cast<uint64_t>(int64_t(surf_dict.get("format", 0)));
-		}
 		// ArrayMesh exposes the authoritative vertex layout, including UV2. The
 		// RID dictionary is only a fallback for Mesh types that do not expose it.
 		const uint64_t array_fmt = am != nullptr ? static_cast<uint64_t>(am->surface_get_format(s)) : 0ULL;
+		uint64_t rid_fmt = 0;
+		if ((array_fmt == 0 || trace) && rs != nullptr && mesh_rid.is_valid()) {
+			Dictionary surf_dict = rs->mesh_get_surface(mesh_rid, s);
+			rid_fmt = static_cast<uint64_t>(int64_t(surf_dict.get("format", 0)));
+		}
 		uint64_t raw_fmt = array_fmt != 0 ? array_fmt : rid_fmt;
 
 		if (raw_fmt != 0) {
