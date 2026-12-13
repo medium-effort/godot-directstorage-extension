@@ -108,7 +108,7 @@ func _assert_local_graph(p_root: Node, p_source: Resource) -> void:
 func test_sliced_instantiate_keeps_scene_local_state_machine_per_instance() -> void:
 	var world := _build_world()
 	var state: SceneState = world.get_state()
-	assert_gte(DSGD._count_state_nodes_bounded(state, 4096), DSGD.SLICE_NODE_THRESHOLD, "fixture must take the sliced path")
+	assert_gte(state.get_node_count(), DSGD.SLICE_NODE_THRESHOLD, "fixture must take the sliced path")
 	var root: Node = await DSGD.instantiate_packed_scene_async(world, PackedScene.GEN_EDIT_STATE_DISABLED, SLICE_BUDGET_USEC)
 	assert_not_null(root, "sliced instantiate must return a root")
 	_assert_local_graph(root, load(SM_PATH))
