@@ -15,6 +15,7 @@
 #include <godot_cpp/classes/material.hpp>
 #include <godot_cpp/classes/node3d.hpp>
 #include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/script.hpp>
 #include <godot_cpp/classes/thread.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
@@ -190,37 +191,91 @@ int64_t DSSceneSlicer::_count_scene_nodes(const Ref<SceneState> &p_state, int p_
 	return total_nodes;
 }
 
-bool DSSceneSlicer::_is_node_path_property(Node *p_node, const StringName &p_prop_name, const Variant &p_val) {
+DSSceneSlicer::NodePropertyCache *DSSceneSlicer::_get_node_property_cache(Node *p_node) {
+	NodePropertyCacheKey key;
+	key.node_class = StringName(p_node->get_class());
+	const Variant script_var = p_node->get_script();
+	if (script_var.get_type() == Variant::OBJECT) {
+		Object *script_obj = script_var;
+		if (script_obj != nullptr) {
+			key.script_id = script_obj->get_instance_id();
+			Script *script = Object::cast_to<Script>(script_obj);
+			if (script != nullptr) {
+				auto dynamic_it = script_dynamic_property_cache.find(key.script_id);
+				bool is_dynamic = false;
+				if (dynamic_it != script_dynamic_property_cache.end()) {
+					is_dynamic = dynamic_it->second;
+				} else {
+					const TypedArray<Dictionary> methods = script->get_script_method_list();
+					for (int64_t i = 0; i < methods.size(); ++i) {
+						const Dictionary method = methods[i];
+						const StringName method_name = method.get("name", StringName());
+						if (method_name == StringName("_get_property_list") || method_name == StringName("_validate_property")) {
+							is_dynamic = true;
+							break;
+						}
+					}
+					script_dynamic_property_cache.emplace(key.script_id, is_dynamic);
+				}
+				if (is_dynamic) {
+					return nullptr;
+				}
+			}
+		}
+	}
+	return &node_property_caches[key];
+}
+
+bool DSSceneSlicer::_is_node_path_property(Node *p_node, const StringName &p_prop_name, const Variant &p_val, NodePropertyLookup &p_lookup) {
 	const Variant::Type vt = p_val.get_type();
 	if (vt != Variant::NODE_PATH && vt != Variant::ARRAY && vt != Variant::DICTIONARY) {
 		return false;
 	}
+	// Object::get_property_list() exposes metadata as "metadata/<key>" with the
+	// value's own type and never a node conversion hint. SceneState applies
+	// metadata after this check runs, so it is not in the list yet either.
+	if (String(p_prop_name).begins_with("metadata/")) {
+		return false;
+	}
+	if (!p_lookup.resolved) {
+		p_lookup.cache = _get_node_property_cache(p_node);
+		p_lookup.resolved = true;
+	}
+	NodePropertyCache *p_cache = p_lookup.cache;
+	PropertyTestKey key;
+	key.name = p_prop_name;
+	key.value_type = vt;
+	if (p_cache != nullptr) {
+		auto cached = p_cache->node_path_results.find(key);
+		if (cached != p_cache->node_path_results.end()) {
+			return cached->second;
+		}
+	}
 	TypedArray<Dictionary> prop_list = p_node->get_property_list();
 	const int64_t count = prop_list.size();
+	bool found = false;
+	bool result = false;
 	for (int64_t i = 0; i < count; ++i) {
 		Dictionary d = prop_list[i];
 		if (StringName(d["name"]) != p_prop_name) {
 			continue;
 		}
+		found = true;
 		const int prop_type = d["type"];
 		const int hint = d["hint"];
 		const String hint_str = d["hint_string"];
 		if (vt == Variant::NODE_PATH) {
-			return prop_type == Variant::OBJECT && (hint == PROPERTY_HINT_NODE_TYPE || is_node_class_name(hint_str));
-		}
-		if (vt == Variant::ARRAY && prop_type == Variant::ARRAY) {
+			result = prop_type == Variant::OBJECT && (hint == PROPERTY_HINT_NODE_TYPE || is_node_class_name(hint_str));
+		} else if (vt == Variant::ARRAY && prop_type == Variant::ARRAY) {
 			if (hint == PROPERTY_HINT_ARRAY_TYPE && is_node_class_name(hint_str)) {
-				return true;
-			}
-			if (hint == PROPERTY_HINT_TYPE_STRING) {
+				result = true;
+			} else if (hint == PROPERTY_HINT_TYPE_STRING) {
 				const int colon = hint_str.find(":");
 				if (colon >= 0 && is_node_class_name(hint_str.substr(colon + 1))) {
-					return true;
+					result = true;
 				}
 			}
-			return false;
-		}
-		if (vt == Variant::DICTIONARY && prop_type == Variant::DICTIONARY) {
+		} else if (vt == Variant::DICTIONARY && prop_type == Variant::DICTIONARY) {
 			if (hint == PROPERTY_HINT_DICTIONARY_TYPE || hint == PROPERTY_HINT_TYPE_STRING) {
 				PackedStringArray parts = hint_str.split(";");
 				for (int64_t p = 0; p < parts.size(); ++p) {
@@ -230,15 +285,21 @@ bool DSSceneSlicer::_is_node_path_property(Node *p_node, const StringName &p_pro
 						elem = elem.substr(colon + 1);
 					}
 					if (is_node_class_name(elem)) {
-						return true;
+						result = true;
+						break;
 					}
 				}
 			}
-			return false;
 		}
-		return false;
+		break;
 	}
-	return false;
+	// Only cache properties that actually resolved against the node's list;
+	// dynamic properties may not exist yet on an earlier instance and must be
+	// re-queried rather than remembered as absent.
+	if (found && p_cache != nullptr) {
+		p_cache->node_path_results.emplace(key, result);
+	}
+	return result;
 }
 
 Variant DSSceneSlicer::_remap_local_resource(const Variant &p_value, InstFrame &p_frame, int p_depth) {
@@ -262,14 +323,14 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 			r_changed = true;
 			return it->second;
 		}
-		if (p_frame.non_local_resources.count(id) > 0) {
+		if (non_local_resources.count(id) > 0) {
 			return p_value;
 		}
 		if (p_frame.visiting_resources.count(id) > 0) {
 			return p_value;
 		}
 		if (res->is_class("PackedScene") || res->is_class("Script")) {
-			p_frame.non_local_resources.insert(id);
+			non_local_resources.insert(id);
 			return p_value;
 		}
 		if (!res->is_local_to_scene()) {
@@ -284,7 +345,7 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 					res->is_class("Shape2D") ||
 					res->is_class("AudioStream") ||
 					res->is_class("Font")) {
-				p_frame.non_local_resources.insert(id);
+				non_local_resources.insert(id);
 				return p_value;
 			}
 		}
@@ -399,7 +460,7 @@ Variant DSSceneSlicer::_remap_local_resource_impl(const Variant &p_value, InstFr
 		}
 
 		if (changed_props.empty() && changed_surfaces.empty()) {
-			p_frame.non_local_resources.insert(id);
+			non_local_resources.insert(id);
 			return p_value;
 		}
 
@@ -647,12 +708,16 @@ bool DSSceneSlicer::_step_instantiate(int64_t p_start_usec, int64_t p_budget) {
 				}
 
 				const int32_t prop_count = frame.state->get_node_property_count(i);
+				NodePropertyLookup node_property_lookup;
 				for (int32_t j = 0; j < prop_count; ++j) {
 					StringName prop_name = frame.state->get_node_property_name(i, j);
 					Variant prop_val = frame.state->get_node_property_value(i, j);
 					if (prop_name == StringName("script")) {
 						node->set_script(prop_val);
-					} else if (_is_node_path_property(node, prop_name, prop_val)) {
+						// Script properties are part of the node's property list; resolve
+						// the class+script cache against the attached script on next use.
+						node_property_lookup = NodePropertyLookup();
+					} else if (_is_node_path_property(node, prop_name, prop_val, node_property_lookup)) {
 						InstFrame::DeferredNodePath dnp;
 						dnp.base_id = node->get_instance_id();
 						dnp.property = prop_name;
@@ -1068,6 +1133,9 @@ void DSSceneSlicer::cancel() {
 	inst_stack.clear();
 	inst_done = 0;
 	inst_total = 0;
+	node_property_caches.clear();
+	script_dynamic_property_cache.clear();
+	non_local_resources.clear();
 	attach_queue.clear();
 	attach_cursor = 0;
 	reveal_queue.clear();

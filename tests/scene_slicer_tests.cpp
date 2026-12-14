@@ -591,6 +591,61 @@ GDEX_TEST_T(scene_slicer, scripted_root_preserves_children_on_attach_by_default,
 	GDEX_EXPECT_EQ(static_cast<int64_t>(mounted_root2->get_child_count()), static_cast<int64_t>(4));
 }
 
+GDEX_TEST_T(scene_slicer, scripted_node_reference_property_is_deferred, gdextest::TAG_UNIT) {
+	Node *parent = create_attached_parent(ctx, "SlicerScriptedTargetParent");
+	GDEX_ASSERT_TRUE(parent != nullptr);
+
+	const String script_path = "user://gdextest_slicer_target_script.gd";
+	ctx.add_teardown([script_path]() {
+		ProjectSettings *ps = ProjectSettings::get_singleton();
+		String abs_path = ps != nullptr ? ps->globalize_path(script_path) : script_path;
+		if (FileAccess::file_exists(abs_path)) {
+			DirAccess::remove_absolute(abs_path);
+		}
+	});
+	{
+		Ref<FileAccess> f = FileAccess::open(script_path, FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(f.is_valid());
+		f->store_string(
+				"@tool\n"
+				"extends Node3D\n"
+				"@export var target: Node3D\n");
+		f->close();
+	}
+	Ref<GDScript> script = ResourceLoader::get_singleton()->load(script_path, "GDScript", ResourceLoader::CACHE_MODE_REPLACE);
+	GDEX_ASSERT_TRUE(script.is_valid());
+	GDEX_ASSERT_EQ(static_cast<int64_t>(script->reload()), static_cast<int64_t>(OK));
+
+	Node3D *src = memnew(Node3D);
+	src->set_name("ScriptedTargetRoot");
+	src->set_script(script);
+	Node3D *target = memnew(Node3D);
+	target->set_name("Target");
+	src->add_child(target);
+	target->set_owner(src);
+	src->set("target", target);
+	GDEX_ASSERT_TRUE(Object::cast_to<Node>(src->get("target")) == target);
+	Ref<PackedScene> packed;
+	packed.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(packed->pack(src)), static_cast<int64_t>(OK));
+	memdelete(src);
+
+	Ref<DSSceneSlicer> slicer;
+	slicer.instantiate();
+	GDEX_ASSERT_TRUE(slicer->start(parent, packed, false));
+	int ticks = 0;
+	while (!slicer->tick(1) && ticks < 100) {
+		ticks++;
+	}
+	GDEX_EXPECT_TRUE(slicer->is_done());
+	Node *mounted_root = slicer->get_root();
+	GDEX_ASSERT_TRUE(mounted_root != nullptr);
+	Node *resolved = Object::cast_to<Node>(mounted_root->get("target"));
+	Node *target_node = mounted_root->get_node_or_null(NodePath("Target"));
+	GDEX_ASSERT_TRUE(target_node != nullptr);
+	GDEX_EXPECT_TRUE(resolved == target_node);
+}
+
 GDEX_TEST_T(scene_slicer, remaps_nested_local_to_scene_in_non_local_resource, gdextest::TAG_UNIT) {
 	Ref<StandardMaterial3D> local_mat;
 	local_mat.instantiate();
@@ -698,6 +753,124 @@ GDEX_TEST_T(scene_slicer, remaps_nested_local_to_scene_in_non_local_resource, gd
 	// Non-local mesh with non-local material remains shared across instances.
 	GDEX_EXPECT_TRUE(out_s1->get_mesh().ptr() == out_s2->get_mesh().ptr());
 	GDEX_EXPECT_TRUE(out_s1->get_mesh().ptr() == shared_mesh.ptr());
+}
+
+GDEX_TEST_T(scene_slicer, remaps_nested_local_resources_per_subscene_instance, gdextest::TAG_UNIT) {
+	const String leaf_path = "user://gdextest_slicer_nested_leaf.tscn";
+	const String main_path = "user://gdextest_slicer_nested_main.tscn";
+	ctx.add_teardown([leaf_path, main_path]() {
+		ProjectSettings *ps = ProjectSettings::get_singleton();
+		for (const String &p : { leaf_path, main_path }) {
+			String abs_path = ps != nullptr ? ps->globalize_path(p) : p;
+			if (FileAccess::file_exists(abs_path)) {
+				DirAccess::remove_absolute(abs_path);
+			}
+		}
+	});
+
+	Ref<StandardMaterial3D> local_mat;
+	local_mat.instantiate();
+	local_mat->set_local_to_scene(true);
+	local_mat->set_albedo(Color(0.25f, 0.35f, 0.45f, 1.0f));
+
+	Ref<BoxMesh> local_mesh;
+	local_mesh.instantiate();
+	local_mesh->set_local_to_scene(false);
+	local_mesh->set_material(local_mat);
+
+	Ref<BoxMesh> shared_mesh;
+	shared_mesh.instantiate();
+	shared_mesh->set_local_to_scene(false);
+
+	Node3D *leaf = memnew(Node3D);
+	leaf->set_name("Leaf");
+	MeshInstance3D *mesh_local = memnew(MeshInstance3D);
+	mesh_local->set_name("MeshLocal");
+	mesh_local->set_mesh(local_mesh);
+	leaf->add_child(mesh_local);
+	mesh_local->set_owner(leaf);
+	MeshInstance3D *mesh_shared = memnew(MeshInstance3D);
+	mesh_shared->set_name("MeshShared");
+	mesh_shared->set_mesh(shared_mesh);
+	leaf->add_child(mesh_shared);
+	mesh_shared->set_owner(leaf);
+
+	Ref<PackedScene> leaf_packed;
+	leaf_packed.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(leaf_packed->pack(leaf)), static_cast<int64_t>(OK));
+	memdelete(leaf);
+	GDEX_ASSERT_EQ(static_cast<int64_t>(ResourceSaver::get_singleton()->save(leaf_packed, leaf_path)), static_cast<int64_t>(OK));
+	Ref<PackedScene> leaf_loaded = ResourceLoader::get_singleton()->load(leaf_path, "PackedScene", ResourceLoader::CACHE_MODE_REPLACE);
+	GDEX_ASSERT_TRUE(leaf_loaded.is_valid());
+
+	Node3D *main_root = memnew(Node3D);
+	main_root->set_name("Main");
+	for (int i = 0; i < 2; ++i) {
+		Node *inst = leaf_loaded->instantiate();
+		GDEX_ASSERT_TRUE(inst != nullptr);
+		inst->set_name(i == 0 ? "LeafA" : "LeafB");
+		main_root->add_child(inst);
+		inst->set_owner(main_root);
+	}
+	Ref<PackedScene> main_packed;
+	main_packed.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(main_packed->pack(main_root)), static_cast<int64_t>(OK));
+	memdelete(main_root);
+	GDEX_ASSERT_EQ(static_cast<int64_t>(ResourceSaver::get_singleton()->save(main_packed, main_path)), static_cast<int64_t>(OK));
+	Ref<PackedScene> main_loaded = ResourceLoader::get_singleton()->load(main_path, "PackedScene", ResourceLoader::CACHE_MODE_REPLACE);
+	GDEX_ASSERT_TRUE(main_loaded.is_valid());
+
+	Node *native_root = main_loaded->instantiate();
+	GDEX_ASSERT_TRUE(native_root != nullptr);
+	MeshInstance3D *native_shared = Object::cast_to<MeshInstance3D>(native_root->get_node_or_null(NodePath("LeafA/MeshShared")));
+	GDEX_ASSERT_TRUE(native_shared != nullptr);
+	Ref<BoxMesh> expected_shared = native_shared->get_mesh();
+	GDEX_ASSERT_TRUE(expected_shared.is_valid());
+	memdelete(native_root);
+
+	Ref<DSSceneSlicer> slicer;
+	slicer.instantiate();
+	GDEX_ASSERT_TRUE(slicer->start_instantiate_only(main_loaded));
+	int ticks = 0;
+	while (!slicer->tick(1) && ticks < 200) {
+		ticks++;
+	}
+	GDEX_EXPECT_TRUE(slicer->is_done());
+	Node *root = slicer->take_root();
+	GDEX_ASSERT_TRUE(root != nullptr);
+	uint64_t root_id = root->get_instance_id();
+	ctx.add_teardown([root_id]() {
+		Node *n = Object::cast_to<Node>(ObjectDB::get_instance(root_id));
+		if (n != nullptr) {
+			memdelete(n);
+		}
+	});
+
+	MeshInstance3D *local_a = Object::cast_to<MeshInstance3D>(root->get_node_or_null(NodePath("LeafA/MeshLocal")));
+	MeshInstance3D *local_b = Object::cast_to<MeshInstance3D>(root->get_node_or_null(NodePath("LeafB/MeshLocal")));
+	MeshInstance3D *shared_a = Object::cast_to<MeshInstance3D>(root->get_node_or_null(NodePath("LeafA/MeshShared")));
+	MeshInstance3D *shared_b = Object::cast_to<MeshInstance3D>(root->get_node_or_null(NodePath("LeafB/MeshShared")));
+	GDEX_ASSERT_TRUE(local_a != nullptr && local_b != nullptr && shared_a != nullptr && shared_b != nullptr);
+
+	Ref<BoxMesh> local_mesh_a = local_a->get_mesh();
+	Ref<BoxMesh> local_mesh_b = local_b->get_mesh();
+	GDEX_ASSERT_TRUE(local_mesh_a.is_valid() && local_mesh_b.is_valid());
+	GDEX_EXPECT_TRUE(local_mesh_a.ptr() != local_mesh.ptr());
+	GDEX_EXPECT_TRUE(local_mesh_b.ptr() != local_mesh.ptr());
+	GDEX_EXPECT_TRUE(local_mesh_a.ptr() != local_mesh_b.ptr());
+	Ref<StandardMaterial3D> mat_a = local_mesh_a->get_material();
+	Ref<StandardMaterial3D> mat_b = local_mesh_b->get_material();
+	GDEX_ASSERT_TRUE(mat_a.is_valid() && mat_b.is_valid());
+	GDEX_EXPECT_TRUE(mat_a.ptr() != local_mat.ptr());
+	GDEX_EXPECT_TRUE(mat_b.ptr() != local_mat.ptr());
+	GDEX_EXPECT_TRUE(mat_a.ptr() != mat_b.ptr());
+	mat_a->set_albedo(Color(1.0f, 0.0f, 0.0f, 1.0f));
+	GDEX_EXPECT_TRUE(mat_b->get_albedo().is_equal_approx(Color(0.25f, 0.35f, 0.45f, 1.0f)));
+
+	// A non-local mesh with no local descendants is cached across instanced
+	// sub-scene frames and stays the same shared resource native instantiate uses.
+	GDEX_EXPECT_TRUE(shared_a->get_mesh().ptr() == expected_shared.ptr());
+	GDEX_EXPECT_TRUE(shared_b->get_mesh().ptr() == expected_shared.ptr());
 }
 
 GDEX_TEST_T(scene_slicer, multi_level_editable_children_overrides, gdextest::TAG_UNIT) {

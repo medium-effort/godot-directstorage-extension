@@ -82,6 +82,47 @@ protected:
 	static void _bind_methods();
 
 private:
+	struct PropertyTestKey {
+		StringName name;
+		Variant::Type value_type = Variant::NIL;
+
+		bool operator==(const PropertyTestKey &p_other) const {
+			return value_type == p_other.value_type && name == p_other.name;
+		}
+	};
+
+	struct PropertyTestKeyHash {
+		size_t operator()(const PropertyTestKey &p_key) const {
+			return static_cast<size_t>(p_key.name.hash()) ^ (static_cast<size_t>(p_key.value_type) * 2654435761u);
+		}
+	};
+
+	struct NodePropertyCacheKey {
+		StringName node_class;
+		uint64_t script_id = 0;
+
+		bool operator==(const NodePropertyCacheKey &p_other) const {
+			return script_id == p_other.script_id && node_class == p_other.node_class;
+		}
+	};
+
+	struct NodePropertyCacheKeyHash {
+		size_t operator()(const NodePropertyCacheKey &p_key) const {
+			size_t hash = static_cast<size_t>(p_key.node_class.hash());
+			hash ^= static_cast<size_t>(p_key.script_id) + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+			return hash;
+		}
+	};
+
+	struct NodePropertyCache {
+		std::unordered_map<PropertyTestKey, bool, PropertyTestKeyHash> node_path_results;
+	};
+
+	struct NodePropertyLookup {
+		NodePropertyCache *cache = nullptr;
+		bool resolved = false;
+	};
+
 	struct InstFrame {
 		struct DeferredNodePath {
 			uint64_t base_id = 0;
@@ -102,7 +143,6 @@ private:
 		bool local_setup_done = false;
 		std::vector<uint64_t> created_nodes;
 		std::unordered_map<uint64_t, Ref<Resource>> local_resources;
-		std::unordered_set<uint64_t> non_local_resources;
 		std::unordered_set<uint64_t> visiting_resources;
 		std::vector<DeferredNodePath> deferred_node_paths;
 		std::vector<Ref<Resource>> pending_local_setup;
@@ -136,6 +176,10 @@ private:
 	int64_t inst_done = 0;
 	int64_t inst_total = 0;
 
+	std::unordered_map<NodePropertyCacheKey, NodePropertyCache, NodePropertyCacheKeyHash> node_property_caches;
+	std::unordered_map<uint64_t, bool> script_dynamic_property_cache;
+	std::unordered_set<uint64_t> non_local_resources;
+
 	std::vector<ParkedEntry> attach_queue;
 	size_t attach_cursor = 0;
 
@@ -145,7 +189,8 @@ private:
 	static bool _get_node_visible(Node *p_node, bool &r_visible);
 	static void _set_node_visible(Node *p_node, bool p_visible);
 	static int64_t _count_scene_nodes(const Ref<SceneState> &p_state, int p_depth = 0);
-	static bool _is_node_path_property(Node *p_node, const StringName &p_prop_name, const Variant &p_val);
+	NodePropertyCache *_get_node_property_cache(Node *p_node);
+	bool _is_node_path_property(Node *p_node, const StringName &p_prop_name, const Variant &p_val, NodePropertyLookup &p_lookup);
 
 	Variant _remap_local_resource(const Variant &p_value, InstFrame &p_frame, int p_depth = 0);
 	Variant _remap_local_resource_impl(const Variant &p_value, InstFrame &p_frame, int p_depth, bool &r_changed);
