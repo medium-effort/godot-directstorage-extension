@@ -79,6 +79,18 @@ If a runtime DLL is missing from `addons/directstorage_accelerator/bin/<arch>/`,
 
 For the license reminder and the export preset's runtime validation, the runtime counts as installed only when both `dstorage.dll` and `dstoragecore.dll` are present. They load as a pair, so a half install is treated as not installed rather than as a usable but incomplete runtime.
 
+### Addon packaging tools: local snapshots vs. release packages
+
+Two tools produce addon copies, and they serve different audiences:
+
+- **`tools/build_addon_versions.py` (local integration snapshots).** Exports a self-contained addon copy to `build/addon_versions/<label>/` (git-ignored) for testing from a primary checkout, an existing worktree, or a git ref. It is a developer convenience, **not** a redistributable release artifact. The snapshot keeps any installed DirectStorage runtime DLLs under `bin/` and `bin/build_manifest.json` so it runs on a machine without re-running the runtime installer, and prints which runtime files it kept. It strips symbols (`*.pdb`, `*.ilk`, `*.exp`, `*.lib`), runtime installer bookkeeping (`.versions/`, `.runtime.json`, `.pending.json`, `.migration_backup/`, package metadata), and other non-runtime artifacts. Every exported `dsgd` library is checked for the `dspkg-key-id=none` tag and a keyed binary is refused; manifest provenance (`last_commit`, `source_id`, `last_built_at`, `binary_sources_clean`) is rewritten from the resolved commit instead of preserving stale manifest values.
+  - `--install-dir <addon-folder>` optionally mirrors the finished snapshot into a target addon folder (for example `<game>/addons/directstorage_accelerator`) after export or a cache hit, replacing stale files in that folder. It refuses an existing non-empty folder that has no `plugin.cfg` to avoid overwriting a wrong directory, and `--dry-run` does not touch it.
+  - `--only-debug` prints a warning: the `.gdextension` manifest still declares the release library (`dsgd_64.dll`), so that snapshot is editor-only and will not load in a game runtime. Use the default `both` target (or `--only-release` with a debug DLL) to exercise a game runtime.
+  - `--only-release` passes `-SkipVerify` when `dsgd_64.debug.dll` is absent. A green release snapshot therefore does **not** prove GDScript validation ran.
+- **`tools/pack_addon.py` (release packages).** Builds the redistributable ZIPs used by release CI: `dist/dsgd-<version>.zip` (`--target github`) and `dist/asset-store/dsgd-<version>-asset-store.zip` (`--target asset-store`). It packs only canonical binaries into `bin/`, rejects installer state, symbols, and forbidden paths, verifies every binary is keyless, and re-opens the finished zip to audit its layout and manifest. Use this tool, not a snapshot directory, for anything distributed to users or the Asset Store.
+  - `--target asset-store` additionally strips the `[dependencies]` manifest section and `.gitignore` so the archive meets store bundling rules (see [Runtime DLL deployment](#runtime-dll-deployment)).
+  - Release packaging tests are `python tools/test_pack_addon.py` (also run by release CI).
+
 ---
 
 ## Common Export Choices

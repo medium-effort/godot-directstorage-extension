@@ -86,6 +86,7 @@ project/demo_generated/
 # ==============================================================================
 build/gdextest/
 build/release_smoke/
+/build/addon_versions/
 # gdextest test libraries. libdirectstorage_tests* = pre-dsgd leftovers, kept
 # ignored so a stale artifact never resurfaces as untracked.
 bin/libdsgd_tests*

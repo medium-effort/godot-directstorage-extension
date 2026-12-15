@@ -11,6 +11,12 @@ Output directory resolution order:
   1. --out-dir CLI argument
   2. DSGD_ADDON_VERSIONS_DIR environment variable (or .env)
   3. <repo_root>/build/addon_versions
+
+The output is a local integration snapshot, not a redistributable release
+artifact: it may keep installed runtime DLLs and bin/build_manifest.json, but it
+strips symbols and installer bookkeeping, verifies shipped binaries are
+keyless, and rewrites manifest provenance. Use tools/pack_addon.py for release
+ZIPs; a --only-debug snapshot is editor-only and warns at startup.
 """
 
 from __future__ import annotations
@@ -36,6 +42,32 @@ ADDON_REL = Path("project") / "addons" / "directstorage_accelerator"
 
 sys.path.insert(0, str(TOOLS_DIR))
 from godot_path import resolve_powershell  # noqa: E402
+import pack_addon  # noqa: E402
+
+SNAPSHOT_IGNORE_PATTERNS = (
+    "__pycache__",
+    "*.pdb",
+    "*.ilk",
+    "*.exp",
+    "*.lib",
+    ".versions",
+    ".runtime.json",
+    ".pending.json",
+    ".migration_backup",
+    "*.nupkg",
+    "*.nuspec",
+    "*.old",
+    "Thumbs.db",
+    ".DS_Store",
+    "packages.config",
+)
+
+DEBUG_ONLY_SNAPSHOT_WARNING = (
+    "[versions] WARNING: --only-debug produces an editor-only snapshot. The .gdextension manifest "
+    "still declares the release library (dsgd_64.dll), so a game runtime cannot load this snapshot. "
+    "Use the default both target (or --only-release with a debug DLL) to exercise a game runtime, "
+    "and use tools/pack_addon.py for redistributable release archives."
+)
 
 
 @dataclasses.dataclass
@@ -497,12 +529,11 @@ def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_cle
         rel_entry["exists"] = True
         rel_entry["sha256"] = rel_sha
         rel_entry["is_dev_build"] = False
-        rel_entry.setdefault("last_commit", commit)
-        rel_entry.setdefault("source_id", commit[:12])
-        rel_entry.setdefault("last_built_at", now.isoformat())
-        rel_entry.setdefault("last_built_unix", int(now.timestamp()))
-        if "binary_sources_clean" not in rel_entry:
-            rel_entry["binary_sources_clean"] = is_clean
+        rel_entry["last_commit"] = commit
+        rel_entry["source_id"] = commit[:12]
+        rel_entry["last_built_at"] = now.isoformat()
+        rel_entry["last_built_unix"] = int(now.timestamp())
+        rel_entry["binary_sources_clean"] = is_clean
         primary_sha = rel_sha
     else:
         targets.pop("dsgd_64.dll", None)
@@ -513,12 +544,11 @@ def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_cle
         dbg_entry["exists"] = True
         dbg_entry["sha256"] = dbg_sha
         dbg_entry.setdefault("is_dev_build", False)
-        dbg_entry.setdefault("last_commit", commit)
-        dbg_entry.setdefault("source_id", commit[:12])
-        dbg_entry.setdefault("last_built_at", now.isoformat())
-        dbg_entry.setdefault("last_built_unix", int(now.timestamp()))
-        if "binary_sources_clean" not in dbg_entry:
-            dbg_entry["binary_sources_clean"] = is_clean
+        dbg_entry["last_commit"] = commit
+        dbg_entry["source_id"] = commit[:12]
+        dbg_entry["last_built_at"] = now.isoformat()
+        dbg_entry["last_built_unix"] = int(now.timestamp())
+        dbg_entry["binary_sources_clean"] = is_clean
         if not primary_sha:
             primary_sha = dbg_sha
     else:
@@ -561,6 +591,96 @@ def _replace_dir_with_retries(staging_dir: Path, final_dir: Path) -> None:
         raise last_err or exc
 
 
+def _verify_snapshot_binaries(snapshot_dir: Path) -> None:
+    bin_dir = snapshot_dir / "bin"
+    if not bin_dir.is_dir():
+        return
+    canonical = set(pack_addon.CANONICAL_BINARIES)
+    for candidate in sorted(bin_dir.rglob("*")):
+        if not candidate.is_file():
+            continue
+        if candidate.name in canonical:
+            pack_addon.verify_keyless_binary(candidate)
+        elif candidate.suffix.lower() in (".dll", ".so", ".dylib"):
+            if pack_addon.KEYED_TAG_RE.search(candidate.read_bytes()):
+                raise RuntimeError(
+                    f"Binary contains a baked encryption key tag (refusing to export snapshot): {candidate}"
+                )
+
+
+def _describe_snapshot_payload(snapshot_dir: Path) -> str:
+    runtime_files = sorted(
+        path.relative_to(snapshot_dir).as_posix()
+        for path in snapshot_dir.rglob("dstorage*.dll")
+        if path.is_file()
+    )
+    kept: list[str] = []
+    if runtime_files:
+        kept.append("runtime DLLs (" + ", ".join(runtime_files) + ")")
+    if (snapshot_dir / "bin" / "build_manifest.json").is_file():
+        kept.append("bin/build_manifest.json")
+    return "; ".join(kept) if kept else "no runtime DLLs or build_manifest.json"
+
+
+def _warn_debug_only_snapshot(build_target: str) -> None:
+    if build_target == "debug":
+        print(DEBUG_ONLY_SNAPSHOT_WARNING, file=sys.stderr)
+
+
+def _mirror_snapshot_to_install_dir(snapshot_dir: Path, install_dir: str) -> Path:
+    snapshot = snapshot_dir.resolve()
+    if not snapshot.is_dir():
+        raise FileNotFoundError(f"Snapshot directory missing: {snapshot}")
+    target = Path(install_dir).expanduser()
+    if not target.is_absolute():
+        target = (Path.cwd() / target).resolve()
+    else:
+        target = target.resolve()
+    if target == snapshot:
+        raise ValueError(f"Install directory must not be the snapshot directory itself: {target}")
+    if target.exists() and not target.is_dir():
+        raise FileNotFoundError(f"Install directory is not a directory: {target}")
+    if target.is_dir() and any(target.iterdir()) and not (target / "plugin.cfg").is_file():
+        raise ValueError(
+            f"Refusing to mirror snapshot into a non-addon directory (missing plugin.cfg): {target}"
+        )
+
+    target.mkdir(parents=True, exist_ok=True)
+
+    def _sync_tree(source_dir: Path, target_dir: Path) -> None:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        wanted = {entry.name for entry in source_dir.iterdir()}
+        for existing in list(target_dir.iterdir()):
+            if existing.name in wanted:
+                continue
+            if existing.is_dir() and not existing.is_symlink():
+                _rmtree_force(existing)
+            else:
+                existing.unlink()
+        for src in sorted(source_dir.iterdir()):
+            dst = target_dir / src.name
+            if src.is_dir():
+                if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+                    dst.unlink()
+                _sync_tree(src, dst)
+            else:
+                if dst.is_symlink():
+                    dst.unlink()
+                elif dst.is_dir():
+                    _rmtree_force(dst)
+                shutil.copy2(src, dst)
+
+    _sync_tree(snapshot, target)
+    return target
+
+
+def _install_snapshot(snapshot_dir: Path, install_dir: str) -> None:
+    if not install_dir.strip():
+        return
+    target = _mirror_snapshot_to_install_dir(snapshot_dir, install_dir)
+    print(f"[versions] INSTALLED {snapshot_dir.name} -> {target}")
+
+
 def _export_snapshot(source_dir: Path, out_root: Path, label: str, commit: str, fingerprint: str, is_clean: bool, build_target: str) -> str:
     addon_src = source_dir / ADDON_REL
     if not addon_src.is_dir():
@@ -571,16 +691,25 @@ def _export_snapshot(source_dir: Path, out_root: Path, label: str, commit: str, 
     final_dir = out_root / label
     _rmtree_force(staging_dir)
 
-    ignore_patterns = ["__pycache__", "*.pdb", "*.ilk", "*.exp", "*.lib"]
+    ignore_patterns = list(SNAPSHOT_IGNORE_PATTERNS)
     if build_target == "release":
         ignore_patterns.append("dsgd_64.debug.dll")
     elif build_target == "debug":
         ignore_patterns.append("dsgd_64.dll")
 
-    shutil.copytree(addon_src, staging_dir, ignore=shutil.ignore_patterns(*ignore_patterns))
-    primary_sha = _normalize_manifest(staging_dir, commit, fingerprint, is_clean, build_target)
+    try:
+        shutil.copytree(addon_src, staging_dir, ignore=shutil.ignore_patterns(*ignore_patterns))
+        _verify_snapshot_binaries(staging_dir)
+        primary_sha = _normalize_manifest(staging_dir, commit, fingerprint, is_clean, build_target)
+        _replace_dir_with_retries(staging_dir, final_dir)
+    except Exception:
+        _rmtree_force(staging_dir)
+        raise
 
-    _replace_dir_with_retries(staging_dir, final_dir)
+    print(
+        f"[versions] SNAPSHOT  {label}: local integration snapshot, not a redistributable release artifact "
+        f"(use tools/pack_addon.py for release zips). Kept {_describe_snapshot_payload(final_dir)}."
+    )
     return primary_sha
 
 
@@ -590,6 +719,7 @@ def _process_version(
     ps_exe: str,
     args: argparse.Namespace,
 ) -> BuildResult:
+    _warn_debug_only_snapshot(spec.build_target)
     created_temp_wt = False
     work_dir = spec.source_dir
 
@@ -605,10 +735,16 @@ def _process_version(
         fingerprint = _compute_source_fingerprint(work_dir, commit, is_clean)
 
     final_dir = out_root / spec.label
+    install_dir = getattr(args, "install_dir", "")
     if not args.force:
         cached, cached_sha = _is_snapshot_cached(final_dir, commit, fingerprint, is_clean, spec.build_target)
         if cached:
             print(f"[versions] CACHED  {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) -> {final_dir}")
+            print(
+                f"[versions] SNAPSHOT  {spec.label}: local integration snapshot, not a redistributable release artifact "
+                f"(use tools/pack_addon.py for release zips). Kept {_describe_snapshot_payload(final_dir)}."
+            )
+            _install_snapshot(final_dir, install_dir)
             return BuildResult(spec.label, spec.mode, commit, cached_sha, "cached")
 
     if args.dry_run:
@@ -617,7 +753,8 @@ def _process_version(
         if work_dir is not None and not args.force and not args.run_tests:
             build_fresh, fresh_detail = _is_workdir_build_fresh(work_dir, spec.build_target)
             fresh_note = f", build_fresh={build_fresh} ({fresh_detail})"
-        print(f"[versions] DRY-RUN {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}, clean={is_clean}{fresh_note}) from {src_desc} -> {final_dir}")
+        install_note = f", would_install -> {install_dir}" if install_dir.strip() else ""
+        print(f"[versions] DRY-RUN {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}, clean={is_clean}{fresh_note}{install_note}) from {src_desc} -> {final_dir}")
         return BuildResult(spec.label, spec.mode, commit, "", "dry-run")
 
     try:
@@ -641,12 +778,14 @@ def _process_version(
             print(f"[versions] FRESH   {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) - skipping build, exporting from {work_dir}")
             sha = _export_snapshot(work_dir, out_root, spec.label, commit, fingerprint, is_clean, spec.build_target)
             print(f"[versions] EXPORTED {spec.label} ({commit[:10]}, sha256={sha[:12]}...) -> {final_dir}")
+            _install_snapshot(final_dir, install_dir)
             return BuildResult(spec.label, spec.mode, commit, sha, "exported")
 
         print(f"[versions] Building {spec.label} ({spec.mode}, {spec.build_target}, {commit[:10]}) in {work_dir}...")
         _build_in_dir(ps_exe, work_dir, spec.build_target, args.remote, args.run_tests, args.skip_verify)
         sha = _export_snapshot(work_dir, out_root, spec.label, commit, fingerprint, is_clean, spec.build_target)
         print(f"[versions] BUILT   {spec.label} ({commit[:10]}, sha256={sha[:12]}...) -> {final_dir}")
+        _install_snapshot(final_dir, install_dir)
         return BuildResult(spec.label, spec.mode, commit, sha, "built")
     finally:
         if created_temp_wt and work_dir is not None and args.cleanup_temp_worktrees:
@@ -670,9 +809,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-v", "--version", action="append", default=[], help="Version spec: 'label=target' or 'target' (target is a directory like '.' / '.worktrees/foo' or a git ref).")
     ap.add_argument("--queue", default="", help="Path to JSON queue file listing version specs.")
     ap.add_argument("--out-dir", default="", help="Output directory for snapshots (or set DSGD_ADDON_VERSIONS_DIR; defaults to build/addon_versions).")
+    ap.add_argument("--install-dir", default="", help="Optional addon destination folder to mirror the finished snapshot into after export or cache hit (for example <game>/addons/directstorage_accelerator). Replaces stale files there; refuses a non-empty folder without plugin.cfg; ignored by --dry-run.")
     target_group = ap.add_mutually_exclusive_group()
     target_group.add_argument("--only-release", action="store_true", help="Build/export only template_release (dsgd_64.dll) instead of both.")
-    target_group.add_argument("--only-debug", action="store_true", help="Build/export only template_debug (dsgd_64.debug.dll) instead of both.")
+    target_group.add_argument("--only-debug", action="store_true", help="Build/export only template_debug (dsgd_64.debug.dll) instead of both. Editor-only: warns that the manifest still declares the release library.")
     ap.add_argument("--force", action="store_true", help="Rebuild even if a matching cached snapshot exists.")
     ap.add_argument("--remote", action="store_true", help="Pass -Remote instead of -Local to build_remote.ps1.")
     ap.add_argument("--run-tests", action="store_true", help="Run native gdextest suite per built version.")
