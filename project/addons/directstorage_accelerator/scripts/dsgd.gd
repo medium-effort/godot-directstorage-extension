@@ -19,6 +19,11 @@ const LOAD_TASK_SCRIPT := preload("res://addons/directstorage_accelerator/script
 ## Minimum node count before time-sliced instantiation or attachment engages.
 const SLICE_NODE_THRESHOLD: int = 32
 
+## Maximum instanced-sub-scene nesting depth walked by
+## [method _count_state_nodes_bounded]; mirrors [code]kMaxSceneNestingDepth[/code]
+## in [DSSceneSlicer] so the gate and the slicer agree on where descending stops.
+const SLICE_NESTING_DEPTH_LIMIT: int = 32
+
 ## Active scene prewarms keyed by resource path:
 ## path -> { "scene_tag": int, "runtime": Node }
 static var _active_scene_loads: Dictionary = {}
@@ -186,6 +191,37 @@ static func _count_nodes_bounded(node: Node, limit: int) -> int:
 		for i in child_count:
 			stack.append(cur.get_child(i))
 	return count
+
+
+## Counts the nodes a [PackedScene] actually instantiates, following instanced
+## sub-scenes down the [code]node_instance[/code] chain the same way
+## [DSSceneSlicer] does.
+##
+## [method SceneState.get_node_count] reports each instanced sub-scene as a
+## single node, so a thin root whose content lives in heavy instanced sub-scenes
+## looks small to the slice threshold even though instantiating it is the
+## expensive part. Bounded by [param limit] (plus at most one nesting level) and
+## by [constant SLICE_NESTING_DEPTH_LIMIT], so a pathological scene cannot stall
+## the caller.
+static func _count_state_nodes_bounded(state: SceneState, limit: int, depth: int = 0) -> int:
+	if state == null or limit <= 0:
+		return 0
+	var total: int = state.get_node_count()
+	if depth + 1 >= SLICE_NESTING_DEPTH_LIMIT:
+		return total
+	for i in range(state.get_node_count()):
+		if total >= limit:
+			break
+		if state.is_node_instance_placeholder(i):
+			continue
+		var sub_packed: PackedScene = state.get_node_instance(i)
+		if sub_packed == null:
+			continue
+		var sub_state: SceneState = sub_packed.get_state()
+		if sub_state == null or sub_state.get_node_count() <= 0:
+			continue
+		total += _count_state_nodes_bounded(sub_state, limit - total, depth + 1)
+	return total
 
 
 static func _get_runtime() -> Node:
@@ -447,7 +483,8 @@ static func load_async(
 
 ## Low-level time-sliced async version of [method PackedScene.instantiate] backed
 ## by [DSSceneSlicer]. Falls back to synchronous [method PackedScene.instantiate]
-## for small scenes (< 32 nodes), non-disabled edit states, or missing SceneTree.
+## for small scenes (< 32 nodes counted through instanced sub-scenes),
+## non-disabled edit states, or missing SceneTree.
 ##
 ## Most callers should prefer [method mount_scene_async], which handles parent
 ## lifecycle cleanup automatically. Because this method has no parent owner and
@@ -467,7 +504,7 @@ static func instantiate_packed_scene_async(
 		edit_state != PackedScene.GEN_EDIT_STATE_DISABLED
 		or tree == null
 		or st == null
-		or st.get_node_count() < SLICE_NODE_THRESHOLD
+		or _count_state_nodes_bounded(st, SLICE_NODE_THRESHOLD) < SLICE_NODE_THRESHOLD
 	):
 		return packed.instantiate(edit_state)
 
@@ -684,7 +721,7 @@ static func _mount_scene_impl(
 		tree == null
 		or not parent.is_inside_tree()
 		or st == null
-		or st.get_node_count() < SLICE_NODE_THRESHOLD
+		or _count_state_nodes_bounded(st, SLICE_NODE_THRESHOLD) < SLICE_NODE_THRESHOLD
 	):
 		return _mount_fallback(parent, packed, tree, previous_current, options)
 
