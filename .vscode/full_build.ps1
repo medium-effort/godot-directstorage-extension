@@ -121,7 +121,10 @@ if (-not $SkipGut) {
         exit 1
     }
     $gutSw = [System.Diagnostics.Stopwatch]::StartNew()
-    & python $gutRunner
+    $gutArgs = @($gutRunner)
+    # run_gut.py is Python argparse: it accepts --verbose / -v, not PowerShell's -Verbose.
+    if ($Verbose) { $gutArgs += "--verbose" }
+    & python @gutArgs
     $gutExit = $LASTEXITCODE
     $gutSw.Stop()
     if ($gutExit -ne 0) {

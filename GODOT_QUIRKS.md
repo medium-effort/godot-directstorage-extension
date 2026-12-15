@@ -1,6 +1,6 @@
 # Godot Architectural Quirks, Edge Cases & Real-World Lessons
 
-Last updated: 11 December 2026
+Last updated: 12 December 2026
 
 Sourced from Godot 4.7 docs and Godot 4.8 source code.
 
@@ -1890,4 +1890,30 @@ Godot Forward+ hashes `vertex_format_id`, `framebuffer_format_id`, `cull_mode`, 
 Never ship an offscreen synthetic-mesh PSO warmer as a stutter fix; matching vertex format, environment or World3D does not guarantee the real first draw reuses the pipeline, and the mount can still build its own key.
 
 Mask the swap with a transition or loading beat instead; gameplay after the swap is already clean. Do not ship `--pso-warm-zone-b` as a stutter fix. If the flag is kept for diagnostics, move the warm before `runner._begin_frame_recording()` so its own frames do not pollute `streaming_frames` and the B2 bucket (issue #0043). Full evidence: `dsgd-benchmark/.agents/bug_report/might_be_fixed/pso_warmer_never_hits_swap_stall_2026-12-10.md`. Related: Q85, Q16.
+
+## 92. Editor Builds Skip All Project-Setting Overrides
+
+### The Engine Reality
+`ProjectSettings::setup(p_path, p_main_pack, p_upwards, p_ignore_override)` wraps every `override.cfg` and `application/config/project_settings_override` load in `#ifdef OVERRIDE_ENABLED`, and each block additionally requires `!p_ignore_override` (4.7.3 `core/config/project_settings.cpp:689-705, 746-761, 870-882`; 4.8 `:710-719, 765-775, 886-898`). `Main::setup` passes `editor` as that flag, so an editor build ignores every override, while an exported debug or release template applies them (4.7.3 `main/main.cpp:2107`; 4.8 `main/main.cpp:2091`). `OVERRIDE_ENABLED` is on by default (`SConstruct` `disable_overrides=False`, 4.7.3 `:271` + `:1098-1099`, 4.8 `:286` + `:1118-1119`), and nothing in either tree disables it for export templates.
+
+### The Trap / Symptom
+A DOGWALK benchmark leg set `dsgd_extension/prewarm_resolution` through `override.cfg` and saw no change in an editor-hosted run. The same failure was attributed to "release templates ignore the `user://project_overrides.cfg` override", which the source does not support: both files sit behind the same define, so if the define were absent the executable-side file could not have worked either. The editor-side miss is the `p_ignore_override = editor` rule above, plus one extra placement detail: when a pack is passed explicitly (`--main-pack`), the override is read beside the **pack** (`project_settings.cpp:700` in 4.7.3), not beside the executable.
+
+### The Rule
+Never verify `override.cfg` or `application/config/project_settings_override` in an editor or editor-hosted run, including `--headless --editor` and the gdextest editor host; `Main::setup` passes `editor` as `p_ignore_override`, so both are skipped, while an exported debug or release template applies them.
+
+Test overrides from a template export, and in editor-hosted tests set the key through `ProjectSettings` directly (Q49). An override probe that does nothing under an editor proves nothing about a template. Related: Q49, Q93.
+
+## 93. One Unquoted Value Silently Aborts the Rest of override.cfg
+
+### The Engine Reality
+`ProjectSettings::_load_settings_text()` feeds the file through `VariantParser::parse_tag_assign_eof()`. A bare identifier is not a `String`, so `_parse_value()` fails with `Unexpected identifier '<id>'` (4.7.3 `core/variant/variant_parser.cpp:1620`; 4.8 `:1521`). The parse loop then `ERR_FAIL_COND_V_MSG`s at the first error (4.7.3 `core/config/project_settings.cpp:978`; 4.8 `:994`), so parsing stops at that line: keys already parsed are applied, every later line is dropped, and the caller ignores the return value (`setup()` 4.7.3 `:878` / 4.8 `:894`; the executable-side load 4.7.3 `:756` / 4.8 `:771`).
+
+### The Trap / Symptom
+DOGWALK wrote `[dsgd_extension]` plus `prewarm_resolution=index` beside the executable. The leg stayed on the default tier, and a numeric cache-cap key written after it also did nothing, which made the failure look like "the file is not read at all". Quoting the value produced `prewarm_source=index`, 0 fallbacks, 193 cached. Booleans are unaffected: `dsgd_extension/protected=false` parses because `false` is a keyword, which is why `project/tests/gates/export_contract/run_export_contract.ps1:1181` writes it bare. A debug template prints `Error parsing '<path>' at line N: Unexpected identifier 'index'`; a release GUI binary prints to stderr that Windows discards, so the miss is silent there.
+
+### The Rule
+Always quote string values in `override.cfg` and `application/config/project_settings_override` (`prewarm_resolution="index"`); a bare identifier is `Unexpected identifier`, which aborts parsing of the remaining file, and `ProjectSettings::setup()` discards the returned error.
+
+Leave numbers and booleans bare. Treat one parse error as "the rest of the file is gone" instead of "the key is wrong", write the file with a quoting writer, and assert the resolved value at runtime (for prewarm tiers, `DSTextureCache.get_last_prewarm_source()`), never the file text. Related: Q92, Q49.
 

@@ -52,7 +52,7 @@ def banner(success, stage_failed="", build=None, test=None, sync=None, total=Non
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--verbose", "-v", action="store_true")
     ap.add_argument("--filter", default="")
     ap.add_argument("--skip-verify", action="store_true")
     ap.add_argument("--skip-gut", action="store_true")
@@ -126,7 +126,10 @@ def main():
             banner(False, "GDScript GUT Suite", build_td, test_td, total_td)
             return 1
         gut_start = _t.monotonic()
-        r = subprocess.run([sys.executable, str(gut_runner)])
+        gut_args = [sys.executable, str(gut_runner)]
+        if args.verbose:
+            gut_args.append("--verbose")
+        r = subprocess.run(gut_args)
         gut_elapsed = _t.monotonic() - gut_start
         gut_td = __import__("datetime").timedelta(seconds=gut_elapsed)
         if r.returncode != 0:

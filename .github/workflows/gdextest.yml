@@ -440,7 +440,9 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python tools/run_gut.py --godot "$GODOT" --junit-file gut-4.7.2-results.xml 2>&1 | tee gut.log
+          # --verbose keeps the full GUT log in gut.log for the failure-summary
+          # extractor (run_gut.py is quiet by default).
+          python tools/run_gut.py --verbose --godot "$GODOT" --junit-file gut-4.7.2-results.xml 2>&1 | tee gut.log
         env:
           GODOT: ${{ env.GODOT }}
 
@@ -454,7 +456,8 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python tools/run_gut.py --godot "$GODOT_48" --junit-file gut-4.8-results.xml 2>&1 | tee gut-4.8.log
+          # Same full-log contract as the pinned 4.7.2 pass, for gut-4.8.log.
+          python tools/run_gut.py --verbose --godot "$GODOT_48" --junit-file gut-4.8-results.xml 2>&1 | tee gut-4.8.log
         env:
           GODOT_48: ${{ env.GODOT_48 }}
 
