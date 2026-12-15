@@ -205,6 +205,9 @@ static func build_data(node: Node = null) -> Dictionary:
 		"slice_stats": slice_stats,
 		"gpu_loads": int(cap.get("loader_gpu_loads", 0)),
 		"cache_hits": int(cap.get("loader_cache_hits", 0)),
+		"loader_hits": int(cap.get("loader_cache_hits", 0)),
+		"double_loads": int(cap.get("loader_double_loads", 0)),
+		"prewarm_origin_served": -1,
 		"cpu_fallback_total": fallback_total,
 		"cpu_fallbacks": fallbacks,
 		"has_error": has_error,
@@ -270,9 +273,10 @@ static func build_compact_report(node: Node = null) -> String:
 		]
 	lines.append(frame_text)
 
-	lines.append("Loads: %d GPU | %d hits | %d fallback" % [
+	lines.append("Loads: %d GPU | %d hits | %d double | %d fallback" % [
 		int(summary.get("gpu_loads", 0)),
-		int(summary.get("cache_hits", 0)),
+		int(summary.get("loader_hits", summary.get("cache_hits", 0))),
+		int(summary.get("double_loads", 0)),
 		int(summary.get("cpu_fallback_total", 0)),
 	])
 
@@ -427,7 +431,10 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 	else:
 		if not report.is_empty():
 			_add(lines, "loader_gpu_loads: %s" % str(report.get("loader_gpu_loads", 0)))
+			_add(lines, "loader_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_cache_hits: %s" % str(report.get("loader_cache_hits", 0)))
+			_add(lines, "loader_double_loads: %s" % str(report.get("loader_double_loads", 0)))
+			_add(lines, "loader_prewarm_origin_served: unavailable (Godot ResourceCache hits bypass loader callbacks; use loader_hits and loader_double_loads)")
 			_add(lines, "loader_cpu_fallbacks: %s" % str(report.get("loader_cpu_fallbacks", {})))
 			var fallbacks: Variant = report.get("loader_cpu_fallbacks", {})
 			if fallbacks is Dictionary:

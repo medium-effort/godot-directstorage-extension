@@ -49,6 +49,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -61,6 +62,37 @@ std::vector<DSPreloader::ScenePrepJob *> DSPreloader::scene_prep_jobs;
 std::vector<DSPreloader::CompletedScenePrep> DSPreloader::completed_scene_preps;
 static std::mutex s_scene_deps_mutex;
 static std::unordered_map<std::string, PackedStringArray> s_scene_deps_cache;
+// Paths submitted to any prewarm batch in the current session (cleared by
+// shutdown()). Used to distinguish a prewarm reuse from a duplicate disk load.
+// Bounded FIFO so a long-running game cannot grow this set indefinitely.
+static std::mutex s_prewarmed_paths_mutex;
+static HashMap<String, int> s_prewarmed_paths;
+static std::deque<String> s_prewarmed_path_order;
+static constexpr int MAX_PREWARMED_PATHS = 4096;
+
+static void ds_mark_texture_prewarmed(const String &p_path) {
+	if (p_path.is_empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(s_prewarmed_paths_mutex);
+	if (!s_prewarmed_paths.has(p_path)) {
+		if (s_prewarmed_paths.size() >= MAX_PREWARMED_PATHS && !s_prewarmed_path_order.empty()) {
+			const String oldest = s_prewarmed_path_order.front();
+			s_prewarmed_path_order.pop_front();
+			s_prewarmed_paths.erase(oldest);
+		}
+		s_prewarmed_path_order.push_back(p_path);
+	}
+	s_prewarmed_paths[p_path] = 1;
+}
+
+bool DSPreloader::was_texture_prewarmed(const String &p_path) {
+	if (p_path.is_empty()) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(s_prewarmed_paths_mutex);
+	return s_prewarmed_paths.has(p_path);
+}
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
@@ -1358,6 +1390,10 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 				r_skipped_cached++;
 				continue;
 			}
+		}
+		ds_mark_texture_prewarmed(payload.engine_path);
+		if (payload.payload_key != payload.engine_path) {
+			ds_mark_texture_prewarmed(payload.payload_key);
 		}
 		r_payloads.push_back(payload);
 	}
@@ -3976,6 +4012,11 @@ void DSPreloader::shutdown() {
 		// generation (called outside the pending-lock scope above; order stays
 		// archive_mutex -> mutex, matching rescan_archive()).
 		invalidate_header_cache();
+	}
+	{
+		std::lock_guard<std::mutex> lock(s_prewarmed_paths_mutex);
+		s_prewarmed_paths.clear();
+		s_prewarmed_path_order.clear();
 	}
 	// Released after BOTH mutexes are gone: release_owned_rid() takes the
 	// backend's batch_mutex through is_resource_in_flight() and may post a

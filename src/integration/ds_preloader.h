@@ -295,6 +295,11 @@ public:
 	// Check if a texture path (engine path or payload key) is currently in-flight in the prewarm stream.
 	static bool is_texture_pending(const String &p_path);
 
+	// True when this texture path (engine path or payload key) was submitted to a
+	// prewarm batch during the current session. Used to count duplicate disk reads
+	// when the loader later falls through its cache/pending fast path.
+	static bool was_texture_prewarmed(const String &p_path);
+
 	// Await completion of a pending texture in-flight in the prewarm stream (e.g. from ResourceLoader worker threads).
 	// On render thread, pumps completions immediately to avoid deadlocks. On worker threads, waits on condition variable.
 	static Ref<Texture> await_pending_texture(const String &p_path, uint32_t p_timeout_ms = 3000);

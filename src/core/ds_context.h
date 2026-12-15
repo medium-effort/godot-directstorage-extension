@@ -86,6 +86,7 @@ private:
 	// on whichever thread performs the load (main, worker, render).
 	std::atomic<uint64_t> loader_gpu_loads{ 0 };
 	std::atomic<uint64_t> loader_cache_hits{ 0 };
+	std::atomic<uint64_t> loader_double_loads{ 0 };
 	std::array<std::atomic<uint64_t>, LOADER_FALLBACK_COUNT> loader_fallbacks{};
 	std::atomic<bool> loader_thread_fallback_warned{ false };
 
@@ -352,14 +353,18 @@ public:
 	// scene load rather than absolute values, since other loads move them too.
 	void note_loader_gpu_load();
 	void note_loader_cache_hit();
+	// A texture path that was prewarmed in this session fell through the cache /
+	// pending-awaited fast path and was read again by the loader.
+	void note_loader_double_load();
 	// One `push_warning` per process (outside the editor) when the reason is a
 	// thread-affinity fallback (worker thread or Separate render thread): that is
 	// the only fallback a user can act on, and every other reason stays at print_verbose.
 	void note_loader_cpu_fallback(LoaderFallback p_reason, const String &p_path = String());
 	// Snapshot of the same counters without the GPU/adapter queries
-	// get_capability_report() performs. Keys: loader_gpu_loads, loader_cache_hits,
-	// loader_cpu_fallbacks (reason -> count). Not bound to script: the capability
-	// report carries the same values for GDScript consumers.
+	// get_capability_report() performs. Keys: loader_gpu_loads, loader_cache_hits
+	// (alias loader_hits), loader_double_loads, loader_cpu_fallbacks
+	// (reason -> count). Not bound to script: the capability report carries the
+	// same values for GDScript consumers.
 	Dictionary get_loader_stats() const;
 	// Installed-runtime identity and feature probes without the GPU queries in
 	// get_capability_report(). Returns {} off Windows.

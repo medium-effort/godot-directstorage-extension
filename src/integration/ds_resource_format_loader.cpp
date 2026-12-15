@@ -509,6 +509,12 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		bool p_is_layered,
 		bool p_gdeflate_prevalidated) const {
 	(void)p_is_srgb;
+	if (DSContext *ds_ctx = DSContext::get_singleton()) {
+		if (DSPreloader::was_texture_prewarmed(p_cache_key) ||
+				(!p_original_cache_key.is_empty() && DSPreloader::was_texture_prewarmed(p_original_cache_key))) {
+			ds_ctx->note_loader_double_load();
+		}
+	}
 	// An explicit 2D_ARRAY marker is authoritative even at one layer.
 	if (p_is_layered || p_array_layers > 1) {
 		return _load_layered_texture_payload(p_file_path, p_offset, p_compressed_size, p_original_size,

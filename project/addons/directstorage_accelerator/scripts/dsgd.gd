@@ -73,25 +73,90 @@ class _ScenePrewarmBridge extends RefCounted:
 	var path: String = ""
 	var active_loads: Dictionary = {}
 	var _self_ref: RefCounted = null
+	var _timeout_ms: int = 0
+	var _last_alive_msec: int = 0
+	var _last_fingerprint: Dictionary = {}
+	var _tree: SceneTree = null
 
-	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_active_loads: Dictionary) -> void:
+	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_active_loads: Dictionary, p_timeout_ms: int = 0) -> void:
 		task = p_task
 		runtime = p_runtime
 		scene_tag = p_tag
 		path = p_path
 		active_loads = p_active_loads
+		_timeout_ms = maxi(0, p_timeout_ms)
 		_self_ref = self
 		runtime.connect("scene_prewarm_progress", _on_progress)
 		runtime.connect("scene_prewarm_finished", _on_finished)
 		task._set_cancel_callback(_on_cancel)
+		if _timeout_ms > 0:
+			var loop: MainLoop = Engine.get_main_loop()
+			if loop is SceneTree:
+				_tree = loop as SceneTree
+				_last_alive_msec = Time.get_ticks_msec()
+				_last_fingerprint = _liveness_fingerprint()
+				_tree.process_frame.connect(_on_process_frame)
 
 	func _cleanup() -> void:
+		if _tree != null and _tree.process_frame.is_connected(_on_process_frame):
+			_tree.process_frame.disconnect(_on_process_frame)
+		_tree = null
 		if runtime != null and is_instance_valid(runtime):
 			if runtime.is_connected("scene_prewarm_progress", _on_progress):
 				runtime.disconnect("scene_prewarm_progress", _on_progress)
 			if runtime.is_connected("scene_prewarm_finished", _on_finished):
 				runtime.disconnect("scene_prewarm_finished", _on_finished)
 		_self_ref = null
+
+	func _liveness_fingerprint() -> Dictionary:
+		var runtime_stage := ""
+		var runtime_progress := 0.0
+		var runtime_tex_tag := 0
+		if runtime != null and is_instance_valid(runtime):
+			var st: Dictionary = runtime.call("get_scene_prewarm_state", scene_tag)
+			runtime_stage = String(st.get("stage", ""))
+			runtime_progress = float(st.get("progress", 0.0))
+			runtime_tex_tag = int(st.get("tex_tag", 0))
+		var tex_progress: Vector2i = Vector2i.ZERO
+		var pending := 0
+		var unbuilt := 0
+		if runtime_tex_tag > 0:
+			tex_progress = PRELOADER_SCRIPT.get_prewarm_progress(runtime_tex_tag)
+			var tex_state: Dictionary = PRELOADER_SCRIPT.get_prewarm_state(runtime_tex_tag)
+			pending = int(tex_state.get("pending", 0))
+			unbuilt = int(tex_state.get("unbuilt", 0))
+		return {
+			"stage": runtime_stage,
+			"progress": runtime_progress,
+			"tex_tag": runtime_tex_tag,
+			"tex_done": tex_progress.x,
+			"tex_total": tex_progress.y,
+			"pending": pending,
+			"unbuilt": unbuilt,
+		}
+
+	func _cancel_underlying() -> void:
+		if runtime != null and is_instance_valid(runtime):
+			runtime.call("cancel_scene_prewarm", scene_tag)
+		active_loads.erase(path)
+
+	func _on_process_frame() -> void:
+		if task == null or task.is_done():
+			return
+		var now: int = Time.get_ticks_msec()
+		var fingerprint: Dictionary = _liveness_fingerprint()
+		if fingerprint != _last_fingerprint:
+			_last_fingerprint = fingerprint
+			_last_alive_msec = now
+			return
+		if now - _last_alive_msec < _timeout_ms:
+			return
+		var stage_name: String = String(task.get_stage())
+		push_warning("DSGD.request_load: timed out after %d ms without progress for scene '%s' (stage=%s); cancelling the request." % [_timeout_ms, path, stage_name])
+		_cancel_underlying()
+		_cleanup()
+		if task != null:
+			task._complete(null, LOAD_TASK_SCRIPT.Failure.TIMEOUT, "timed out after %d ms without progress for scene '%s' (stage=%s)" % [_timeout_ms, path, stage_name])
 
 	func _on_progress(tag: int, stage: String, ratio: float) -> void:
 		if tag != scene_tag or task == null:
@@ -105,12 +170,14 @@ class _ScenePrewarmBridge extends RefCounted:
 			runtime.call("take_scene_prewarm_result", scene_tag)
 		active_loads.erase(path)
 		_cleanup()
-		task._complete(packed)
+		if packed != null:
+			task._complete(packed)
+		else:
+			var failure: int = LOAD_TASK_SCRIPT.Failure.NOT_FOUND if not ResourceLoader.exists(path) else LOAD_TASK_SCRIPT.Failure.LOAD_FAILED
+			task._complete(null, failure, "scene prewarm produced no PackedScene for '%s'" % path)
 
 	func _on_cancel() -> void:
-		if runtime != null and is_instance_valid(runtime):
-			runtime.call("cancel_scene_prewarm", scene_tag)
-		active_loads.erase(path)
+		_cancel_underlying()
 		_cleanup()
 		if task != null:
 			task._complete(null)
@@ -133,20 +200,35 @@ class _TexturePrewarmBridge extends RefCounted:
 	var type_hint: String = ""
 	var active_loads: Dictionary = {}
 	var _self_ref: RefCounted = null
+	var _timeout_ms: int = 0
+	var _last_alive_msec: int = 0
+	var _last_fingerprint: Dictionary = {}
+	var _tree: SceneTree = null
 
-	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_type_hint: String, p_active_loads: Dictionary) -> void:
+	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int, p_path: String, p_type_hint: String, p_active_loads: Dictionary, p_timeout_ms: int = 0) -> void:
 		task = p_task
 		runtime = p_runtime
 		tex_tag = p_tag
 		path = p_path
 		type_hint = p_type_hint
 		active_loads = p_active_loads
+		_timeout_ms = maxi(0, p_timeout_ms)
 		_self_ref = self
 		runtime.connect("prewarm_progress", _on_progress)
 		runtime.connect("prewarm_finished", _on_finished)
 		task._set_cancel_callback(_on_cancel)
+		if _timeout_ms > 0:
+			var loop: MainLoop = Engine.get_main_loop()
+			if loop is SceneTree:
+				_tree = loop as SceneTree
+				_last_alive_msec = Time.get_ticks_msec()
+				_last_fingerprint = _liveness_fingerprint()
+				_tree.process_frame.connect(_on_process_frame)
 
 	func _cleanup() -> void:
+		if _tree != null and _tree.process_frame.is_connected(_on_process_frame):
+			_tree.process_frame.disconnect(_on_process_frame)
+		_tree = null
 		if runtime != null and is_instance_valid(runtime):
 			if runtime.is_connected("prewarm_progress", _on_progress):
 				runtime.disconnect("prewarm_progress", _on_progress)
@@ -154,6 +236,43 @@ class _TexturePrewarmBridge extends RefCounted:
 				runtime.disconnect("prewarm_finished", _on_finished)
 			runtime.call("untrack_prewarm", tex_tag)
 		_self_ref = null
+
+	func _liveness_fingerprint() -> Dictionary:
+		var progress: Vector2i = PRELOADER_SCRIPT.get_prewarm_progress(tex_tag)
+		var pending := 0
+		var unbuilt := 0
+		var st: Dictionary = PRELOADER_SCRIPT.get_prewarm_state(tex_tag)
+		pending = int(st.get("pending", 0))
+		unbuilt = int(st.get("unbuilt", 0))
+		return {
+			"done": progress.x,
+			"total": progress.y,
+			"pending": pending,
+			"unbuilt": unbuilt,
+			"stage": String(task.get_stage()) if task != null else "",
+		}
+
+	func _cancel_underlying() -> void:
+		PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
+		active_loads.erase(path)
+
+	func _on_process_frame() -> void:
+		if task == null or task.is_done():
+			return
+		var now: int = Time.get_ticks_msec()
+		var fingerprint: Dictionary = _liveness_fingerprint()
+		if fingerprint != _last_fingerprint:
+			_last_fingerprint = fingerprint
+			_last_alive_msec = now
+			return
+		if now - _last_alive_msec < _timeout_ms:
+			return
+		var stage_name: String = String(task.get_stage())
+		push_warning("DSGD.request_load: timed out after %d ms without progress for texture '%s' (stage=%s); cancelling the request." % [_timeout_ms, path, stage_name])
+		_cancel_underlying()
+		_cleanup()
+		if task != null:
+			task._complete(null, LOAD_TASK_SCRIPT.Failure.TIMEOUT, "timed out after %d ms without progress for texture '%s' (stage=%s)" % [_timeout_ms, path, stage_name])
 
 	func _on_progress(tag: int, done: int, total: int) -> void:
 		if tag != tex_tag or task == null:
@@ -167,11 +286,14 @@ class _TexturePrewarmBridge extends RefCounted:
 		active_loads.erase(path)
 		_cleanup()
 		var res: Resource = ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REUSE)
-		task._complete(res)
+		if res != null:
+			task._complete(res)
+		else:
+			var failure: int = LOAD_TASK_SCRIPT.Failure.NOT_FOUND if not ResourceLoader.exists(path) else LOAD_TASK_SCRIPT.Failure.LOAD_FAILED
+			task._complete(null, failure, "ResourceLoader.load returned null after prewarm for '%s'" % path)
 
 	func _on_cancel() -> void:
-		PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
-		active_loads.erase(path)
+		_cancel_underlying()
 		_cleanup()
 		if task != null:
 			task._complete(null)
@@ -247,8 +369,16 @@ static func _create_pso_warmer() -> Object:
 	return ClassDB.instantiate(&"DSPsoWarmer")
 
 
-static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: SceneTree) -> void:
+static func _classify_missing(path: String) -> int:
+	if not ResourceLoader.exists(path):
+		return LOAD_TASK_SCRIPT.Failure.NOT_FOUND
+	return LOAD_TASK_SCRIPT.Failure.LOAD_FAILED
+
+
+static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: SceneTree, timeout_ms: int = 0) -> void:
 	var prog: Array = [0.0]
+	var last_alive_msec: int = Time.get_ticks_msec()
+	var last_progress: float = -1.0
 	while not task.is_done():
 		var status: ResourceLoader.ThreadLoadStatus = ResourceLoader.load_threaded_get_status(path, prog)
 		if task.is_cancelled():
@@ -263,13 +393,27 @@ static func _poll_vanilla_threaded_load(task: RefCounted, path: String, tree: Sc
 		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS:
 			var p: float = float(prog[0]) if not prog.is_empty() else 0.0
 			task._set_progress("loading", p)
+			if timeout_ms > 0:
+				var now: int = Time.get_ticks_msec()
+				if p > last_progress + 0.0001:
+					last_progress = p
+					last_alive_msec = now
+				elif now - last_alive_msec >= timeout_ms:
+					var stage_name: String = String(task.get_stage())
+					push_warning("DSGD.request_load: timed out after %d ms without progress for '%s' (stage=%s)." % [timeout_ms, path, stage_name])
+					task._complete(null, LOAD_TASK_SCRIPT.Failure.TIMEOUT, "timed out after %d ms without progress for '%s' (stage=%s)" % [timeout_ms, path, stage_name])
+					return
 			await tree.process_frame
 		elif status == ResourceLoader.THREAD_LOAD_LOADED:
 			var res: Resource = ResourceLoader.load_threaded_get(path)
-			task._complete(res)
+			if res != null:
+				task._complete(res)
+			else:
+				task._complete(null, _classify_missing(path), "load_threaded_get returned null for '%s'" % path)
 			return
 		else:
-			task._complete(null)
+			var failure: int = LOAD_TASK_SCRIPT.Failure.NOT_FOUND if status == ResourceLoader.THREAD_LOAD_INVALID_RESOURCE else _classify_missing(path)
+			task._complete(null, failure, "threaded load finished with status %d for '%s'" % [int(status), path])
 			return
 
 
@@ -408,22 +552,39 @@ static func cancel_load(path: String) -> void:
 
 
 ## Starts an asynchronous load and returns a [DSLoadTask] handle with
-## [signal DSLoadTask.progress], [signal DSLoadTask.finished], and [method DSLoadTask.cancel].
+## [signal DSLoadTask.progress], [signal DSLoadTask.finished],
+## [signal DSLoadTask.failed], and [method DSLoadTask.cancel].
+##
+## [param timeout_ms] is opt-in and defaults to [code]0[/code] (disabled). When
+## greater than zero, a load that makes no observable liveness progress for that
+## many milliseconds is cancelled (or abandoned for the vanilla threaded path)
+## and finishes with [code]null[/code] plus a non-empty [method DSLoadTask.get_error].
 static func request_load(
 	path: String,
 	type_hint: String = "",
-	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE
+	cache_mode: ResourceLoader.CacheMode = ResourceLoader.CACHE_MODE_REUSE,
+	timeout_ms: int = 0
 ) -> LOAD_TASK_SCRIPT:
 	var task: LOAD_TASK_SCRIPT = LOAD_TASK_SCRIPT.new(path)
+	var resolved_timeout: int = maxi(0, timeout_ms)
 	task._set_prefer_gpu(_debug_prefer_gpu)
 	var tree: SceneTree = _get_scene_tree()
 	if tree == null:
-		task._complete(ResourceLoader.load(path, type_hint, cache_mode))
+		var sync_res: Resource = ResourceLoader.load(path, type_hint, cache_mode)
+		if sync_res != null:
+			task._complete(sync_res)
+		else:
+			task._complete(null, _classify_missing(path), "ResourceLoader.load returned null for '%s' (no SceneTree)" % path)
 		return task
 
 	var err: Error = load_threaded_request(path, type_hint, false, cache_mode)
 	if err != OK:
-		task._complete(null)
+		var failure: int = LOAD_TASK_SCRIPT.Failure.LOAD_FAILED
+		if err == ERR_FILE_NOT_FOUND or err == ERR_CANT_OPEN:
+			failure = LOAD_TASK_SCRIPT.Failure.NOT_FOUND
+		elif err == ERR_UNCONFIGURED or err == ERR_UNAVAILABLE:
+			failure = LOAD_TASK_SCRIPT.Failure.UNAVAILABLE
+		task._complete(null, failure, "load_threaded_request failed with error %d for '%s'" % [int(err), path])
 		return task
 
 	if _active_scene_loads.has(path):
@@ -432,7 +593,7 @@ static func request_load(
 		var scene_tag: int = int(entry.get("scene_tag", 0))
 		if runtime != null and is_instance_valid(runtime) and scene_tag > 0:
 			var bridge := _ScenePrewarmBridge.new()
-			bridge.start_listening(task, runtime, scene_tag, path, _active_scene_loads)
+			bridge.start_listening(task, runtime, scene_tag, path, _active_scene_loads, resolved_timeout)
 			return task
 
 	if _active_texture_loads.has(path):
@@ -443,13 +604,17 @@ static func request_load(
 			if PRELOADER_SCRIPT.is_prewarm_complete(tex_tag):
 				_active_texture_loads.erase(path)
 				t_runtime.call("untrack_prewarm", tex_tag)
-				task._complete(ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REUSE))
+				var cached_res: Resource = ResourceLoader.load(path, type_hint, ResourceLoader.CACHE_MODE_REUSE)
+				if cached_res != null:
+					task._complete(cached_res)
+				else:
+					task._complete(null, _classify_missing(path), "ResourceLoader.load returned null after completed prewarm for '%s'" % path)
 				return task
 			var t_bridge := _TexturePrewarmBridge.new()
-			t_bridge.start_listening(task, t_runtime, tex_tag, path, type_hint, _active_texture_loads)
+			t_bridge.start_listening(task, t_runtime, tex_tag, path, type_hint, _active_texture_loads, resolved_timeout)
 			return task
 
-	_poll_vanilla_threaded_load(task, path, tree)
+	_poll_vanilla_threaded_load(task, path, tree, resolved_timeout)
 	return task
 
 

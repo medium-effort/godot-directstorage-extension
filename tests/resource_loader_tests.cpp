@@ -1107,6 +1107,70 @@ GDEX_TEST_T(loader, load_outcome_counters_track_each_load, TAG_INTEGRATION) {
 	remove_user_file(dstex_path);
 }
 
+GDEX_TEST_T(loader, double_load_counter_tracks_prewarmed_reread, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+
+	const char *prewarmed_path = "user://gdextest_loader_double_load_prewarmed.dstex";
+	const char *control_path = "user://gdextest_loader_double_load_control.dstex";
+	if (!write_npot_v3_dstex(prewarmed_path) || !write_npot_v3_dstex(control_path)) {
+		GDEX_ABORT_TEST("DSTex fixture write failed");
+	}
+	ctx.add_teardown([prewarmed_path]() { remove_user_file(prewarmed_path); });
+	ctx.add_teardown([control_path]() { remove_user_file(control_path); });
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	auto double_loads = [ds]() -> int64_t {
+		return static_cast<int64_t>(ds->get_loader_stats()["loader_double_loads"]);
+	};
+
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(prewarmed_path));
+	const uint64_t tag = godot::DSPreloader::prewarm_async(paths);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+		ds->wait_for_completion(2000);
+		ds->collect_completed_results();
+	});
+	GDEX_ASSERT_TRUE(godot::DSPreloader::was_texture_prewarmed(godot::String(prewarmed_path)));
+
+	// CACHE_MODE_IGNORE bypasses the cache by design, so the loader must read the
+	// prewarmed path again. That duplicate load is what the counter records.
+	const int64_t before = double_loads();
+	godot::Ref<godot::Texture2D> duplicate(
+			loader->_load(godot::String(prewarmed_path), godot::String(""), false,
+					godot::ResourceFormatLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(duplicate.is_valid());
+	GDEX_EXPECT_EQ(double_loads() - before, static_cast<int64_t>(1));
+
+	// Control: a path never submitted to prewarm does not increment the counter.
+	const int64_t control_before = double_loads();
+	godot::Ref<godot::Texture2D> control(
+			loader->_load(godot::String(control_path), godot::String(""), false,
+					godot::ResourceFormatLoader::CACHE_MODE_IGNORE));
+	GDEX_ASSERT_TRUE(control.is_valid());
+	GDEX_EXPECT_EQ(double_loads(), control_before);
+}
+
 GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 	godot::DSContext *ds = godot::DSContext::get_singleton();
 	if (ds == nullptr) {

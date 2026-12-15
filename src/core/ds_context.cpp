@@ -705,6 +705,10 @@ void DSContext::note_loader_cache_hit() {
 	loader_cache_hits.fetch_add(1, std::memory_order_relaxed);
 }
 
+void DSContext::note_loader_double_load() {
+	loader_double_loads.fetch_add(1, std::memory_order_relaxed);
+}
+
 void DSContext::note_loader_cpu_fallback(LoaderFallback p_reason, const String &p_path) {
 	if (p_reason < 0 || p_reason >= LOADER_FALLBACK_COUNT) {
 		return;
@@ -745,8 +749,11 @@ Dictionary DSContext::get_loader_stats() const {
 			fallback_counts[ds_loader_fallback_name(i)] = static_cast<int64_t>(count);
 		}
 	}
+	const int64_t cache_hits = static_cast<int64_t>(loader_cache_hits.load(std::memory_order_relaxed));
 	stats["loader_gpu_loads"] = static_cast<int64_t>(loader_gpu_loads.load(std::memory_order_relaxed));
-	stats["loader_cache_hits"] = static_cast<int64_t>(loader_cache_hits.load(std::memory_order_relaxed));
+	stats["loader_hits"] = cache_hits;
+	stats["loader_cache_hits"] = cache_hits;
+	stats["loader_double_loads"] = static_cast<int64_t>(loader_double_loads.load(std::memory_order_relaxed));
 	stats["loader_cpu_fallbacks"] = fallback_counts;
 	return stats;
 }
@@ -812,7 +819,9 @@ Dictionary DSContext::get_capability_report() const {
 	// load used it. These counters answer the second question.
 	Dictionary loader_stats = get_loader_stats();
 	report["loader_gpu_loads"] = loader_stats["loader_gpu_loads"];
+	report["loader_hits"] = loader_stats["loader_hits"];
 	report["loader_cache_hits"] = loader_stats["loader_cache_hits"];
+	report["loader_double_loads"] = loader_stats["loader_double_loads"];
 	report["loader_cpu_fallbacks"] = loader_stats["loader_cpu_fallbacks"];
 	// Expose the backend's render-thread handoff telemetry when it has any.
 	// A backend without rendezvous (fallback, or Win32 on a single-thread model)

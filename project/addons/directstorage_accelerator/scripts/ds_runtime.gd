@@ -71,6 +71,8 @@ enum _ScenePrewarmStage {
 	STAGE_CANCELLING_SCENE_LOAD,
 }
 const SCENE_PROGRESS_EPSILON: float = 0.005
+## Bounded retention for finalized scene-prewarm timing records.
+const MAX_COMPLETED_SCENE_PREWARM_RECORDS: int = 64
 
 ## Tags under progress watch: tag (int) -> last emitted Vector2i(done, total).
 var _tracked_tags: Dictionary = {}
@@ -83,8 +85,10 @@ var _finished_tags: Dictionary = {}
 var _scene_prewarms: Dictionary = {}
 ## Completed PackedScene results waiting for take_scene_prewarm_result().
 var _scene_prewarm_results: Dictionary = {}
-## Finished/cancelled scene prewarm tags.
+## Finished/cancelled scene prewarm records: scene_tag -> record (bounded to
+## the last MAX_COMPLETED_SCENE_PREWARM_RECORDS tags).
 var _scene_prewarm_done: Dictionary = {}
+var _scene_prewarm_done_order: Array[int] = []
 var _next_scene_tag: int = 1
 ## True while DSProfiler has a frame-time window open for the current load.
 var _frame_window_open: bool = false
@@ -293,6 +297,7 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 			if resolved_chunk_bytes <= 0 and _background_pacing:
 				resolved_chunk_bytes = gpu_bg_default_chunk_bytes
 			prep_task_id = int(ctx.queue_scene_prep(scene_tag, deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu, scene_path))
+	var now_msec: int = Time.get_ticks_msec()
 	_scene_prewarms[scene_tag] = {
 		"scene_path": scene_path,
 		"tex_tag": 0,
@@ -302,6 +307,11 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 		"last_stage": "",
 		"last_progress": -1.0,
 		"cancelled": false,
+		"created_msec": now_msec,
+		"textures_started_msec": now_msec,
+		"textures_done_msec": -1,
+		"scene_started_msec": -1,
+		"scene_done_msec": -1,
 	}
 	return scene_tag
 
@@ -332,7 +342,40 @@ func is_scene_prewarm_complete(scene_tag: int) -> bool:
 	return not _scene_prewarms.has(scene_tag)
 
 
-## Returns a snapshot dictionary for `scene_tag`.
+func _compute_scene_prewarm_timings(entry: Dictionary, now_msec: int) -> Dictionary:
+	var created_msec: int = int(entry.get("created_msec", now_msec))
+	var textures_started_msec: int = int(entry.get("textures_started_msec", created_msec))
+	var textures_done_msec: int = int(entry.get("textures_done_msec", -1))
+	var scene_started_msec: int = int(entry.get("scene_started_msec", -1))
+	var scene_done_msec: int = int(entry.get("scene_done_msec", -1))
+	var queued_ms: float = float(maxi(0, textures_started_msec - created_msec))
+	var textures_ms: float = float(maxi(0, (textures_done_msec if textures_done_msec >= 0 else now_msec) - textures_started_msec))
+	var scene_ms: float = 0.0
+	if scene_started_msec >= 0:
+		var scene_end: int = scene_done_msec if scene_done_msec >= 0 else now_msec
+		scene_ms = float(maxi(0, scene_end - scene_started_msec))
+	return {
+		"queued_ms": queued_ms,
+		"textures_ms": textures_ms,
+		"scene_ms": scene_ms,
+		"mount_ms": 0.0,
+	}
+
+
+func _remember_completed_scene_prewarm(scene_tag: int, record: Dictionary) -> void:
+	if not _scene_prewarm_done.has(scene_tag):
+		_scene_prewarm_done_order.append(scene_tag)
+	_scene_prewarm_done[scene_tag] = record
+	while _scene_prewarm_done_order.size() > MAX_COMPLETED_SCENE_PREWARM_RECORDS:
+		var oldest: int = _scene_prewarm_done_order.pop_front()
+		if oldest != scene_tag:
+			_scene_prewarm_done.erase(oldest)
+
+
+## Returns a snapshot dictionary for `scene_tag`. Active and finalized entries
+## include a `timings` dictionary with queued_ms, textures_ms, scene_ms, and
+## mount_ms; finalized records survive for the last
+## MAX_COMPLETED_SCENE_PREWARM_RECORDS tags.
 func get_scene_prewarm_state(scene_tag: int) -> Dictionary:
 	if _scene_prewarms.has(scene_tag):
 		var entry: Dictionary = _scene_prewarms[scene_tag]
@@ -344,15 +387,24 @@ func get_scene_prewarm_state(scene_tag: int) -> Dictionary:
 			"cancelled": bool(entry["cancelled"]),
 			"tex_tag": int(entry["tex_tag"]),
 			"scene_path": String(entry["scene_path"]),
+			"timings": _compute_scene_prewarm_timings(entry, Time.get_ticks_msec()),
 		}
+	var record: Dictionary = _scene_prewarm_done.get(scene_tag, {})
+	var timings: Dictionary = record.get("timings", {
+		"queued_ms": 0.0,
+		"textures_ms": 0.0,
+		"scene_ms": 0.0,
+		"mount_ms": 0.0,
+	})
 	return {
 		"active": false,
 		"complete": true,
-		"stage": "done" if _scene_prewarm_done.has(scene_tag) else "",
-		"progress": 1.0 if _scene_prewarm_results.has(scene_tag) else 0.0,
-		"cancelled": false,
-		"tex_tag": 0,
-		"scene_path": "",
+		"stage": "done" if not record.is_empty() else "",
+		"progress": 1.0 if bool(record.get("complete", false)) else 0.0,
+		"cancelled": bool(record.get("cancelled", false)),
+		"tex_tag": int(record.get("tex_tag", 0)),
+		"scene_path": String(record.get("scene_path", "")),
+		"timings": timings,
 	}
 
 
@@ -1077,9 +1129,34 @@ func _emit_scene_prewarm_progress(scene_tag: int, entry: Dictionary, stage_name:
 
 
 func _finish_scene_prewarm(scene_tag: int, scene_path: String, packed: PackedScene) -> void:
+	var now_msec: int = Time.get_ticks_msec()
+	var entry: Dictionary = _scene_prewarms.get(scene_tag, {})
+	var timings: Dictionary = _compute_scene_prewarm_timings(entry, now_msec)
+	var raw_textures_done: int = int(entry.get("textures_done_msec", -1))
+	if raw_textures_done < 0:
+		raw_textures_done = now_msec
+	var raw_scene_started: int = int(entry.get("scene_started_msec", -1))
+	if raw_scene_started < 0:
+		raw_scene_started = now_msec
+	var record: Dictionary = {
+		"scene_path": scene_path,
+		"complete": packed != null,
+		"cancelled": bool(entry.get("cancelled", false)),
+		"tex_tag": int(entry.get("tex_tag", 0)),
+		"timings": timings,
+		"queued_ms": float(timings.get("queued_ms", 0.0)),
+		"textures_ms": float(timings.get("textures_ms", 0.0)),
+		"scene_ms": float(timings.get("scene_ms", 0.0)),
+		"mount_ms": float(timings.get("mount_ms", 0.0)),
+		"created_msec": int(entry.get("created_msec", now_msec)),
+		"textures_started_msec": int(entry.get("textures_started_msec", now_msec)),
+		"textures_done_msec": raw_textures_done,
+		"scene_started_msec": raw_scene_started,
+		"scene_done_msec": now_msec,
+	}
 	if packed != null:
 		_scene_prewarm_results[scene_tag] = packed
-	_scene_prewarm_done[scene_tag] = true
+	_remember_completed_scene_prewarm(scene_tag, record)
 	_scene_prewarms.erase(scene_tag)
 	scene_prewarm_finished.emit(scene_tag, scene_path, packed)
 
@@ -1142,6 +1219,9 @@ func _poll_scene_prewarms() -> void:
 					push_warning(LOG_PREFIX + "DSRuntime: load_threaded_request failed for '", scene_path, "' (err=", err, ").")
 					_finish_scene_prewarm(scene_tag, scene_path, null)
 					continue
+				var scene_transition_msec: int = Time.get_ticks_msec()
+				entry["textures_done_msec"] = scene_transition_msec
+				entry["scene_started_msec"] = scene_transition_msec
 				entry["stage"] = _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD
 				entry["stage_name"] = "scene"
 				_emit_scene_prewarm_progress(scene_tag, entry, "scene", 0.5)
