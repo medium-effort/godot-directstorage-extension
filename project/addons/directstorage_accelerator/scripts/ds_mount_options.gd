@@ -37,6 +37,12 @@ var warm_pso: bool = false
 ## the previous current scene is kept and a warning is logged.
 var make_current: bool = false
 
+## Free the previous [member SceneTree.current_scene] after the mounted root
+## has become current. Requires [member make_current]; when [member make_current]
+## is false the flag is ignored and a warning is logged. The previous scene is
+## queued for deletion with [method Node.queue_free] at the end of the frame.
+var free_previous_scene: bool = false
+
 
 ## Returns an independent copy of these options.
 func clone() -> DSMountOptions:
@@ -47,6 +53,7 @@ func clone() -> DSMountOptions:
 	copy.max_reveals_per_tick = max_reveals_per_tick
 	copy.warm_pso = warm_pso
 	copy.make_current = make_current
+	copy.free_previous_scene = free_previous_scene
 	return copy
 
 
@@ -64,11 +71,12 @@ func resolved() -> DSMountOptions:
 
 ## Returns a one-line summary for logs, traces, and benchmark reports.
 func describe() -> String:
-	return "budget_usec=%d staged_reveal=%s depth=%d reveals=%d warm_pso=%s make_current=%s" % [
+	return "budget_usec=%d staged_reveal=%s depth=%d reveals=%d warm_pso=%s make_current=%s free_previous_scene=%s" % [
 		budget_usec,
 		str(staged_reveal),
 		max_slice_depth,
 		max_reveals_per_tick,
 		str(warm_pso),
 		str(make_current),
+		str(free_previous_scene),
 	]

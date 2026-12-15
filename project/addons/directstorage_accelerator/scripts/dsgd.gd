@@ -650,8 +650,10 @@ static func warm_scene_pipelines_async(
 ## runs _ready in one call, so setting current_scene after the mount returns is
 ## too late for any game code that reads [code]get_tree().current_scene[/code] in
 ## _ready. The parent must be [member SceneTree.root]; with another parent the
-## previous current scene is kept and a warning is logged. The previous root is
-## not freed here.
+## previous current scene is kept and a warning is logged. By default the
+## previous current scene is left in the tree and the caller owns its removal;
+## set [member DSMountOptions.free_previous_scene] to queue_free it once the
+## mounted root has become current.
 static func mount_scene_async(
 	parent: Node,
 	packed: PackedScene,
@@ -668,12 +670,15 @@ static func _mount_scene_impl(
 ) -> Node:
 	if parent == null or packed == null:
 		return null
+	if options.free_previous_scene and not options.make_current:
+		push_warning("DSGD: DSMountOptions.free_previous_scene requires make_current; the previous current scene is kept.")
 	if options.warm_pso and parent.is_inside_tree():
 		var warm_scenes: Array[PackedScene] = [packed]
 		await warm_scene_pipelines_async(parent, warm_scenes, options.budget_usec, false)
 		if not is_instance_valid(parent) or not parent.is_inside_tree():
 			return null
 	var tree: SceneTree = _get_scene_tree()
+	var previous_current: Node = _previous_current_scene_for_mount(parent, tree, options)
 	var st: SceneState = packed.get_state()
 	if (
 		tree == null
@@ -681,24 +686,67 @@ static func _mount_scene_impl(
 		or st == null
 		or st.get_node_count() < SLICE_NODE_THRESHOLD
 	):
-		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
+		return _mount_fallback(parent, packed, tree, previous_current, options)
 
 	var slicer: Object = _create_slicer()
 	if slicer == null:
-		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
+		return _mount_fallback(parent, packed, tree, previous_current, options)
 
 	slicer.set("max_slice_depth", options.max_slice_depth)
 	slicer.set("max_reveals_per_tick", options.max_reveals_per_tick)
 	slicer.set("current_scene_on_attach", options.make_current)
 	if not bool(slicer.call("start", parent, packed, options.staged_reveal)):
-		return _attach_mounted_root(parent, packed.instantiate(), options.make_current)
+		return _mount_fallback(parent, packed, tree, previous_current, options)
 
 	while not bool(slicer.call("is_done")) and int(slicer.call("get_phase")) != 0:
 		if bool(slicer.call("tick", options.budget_usec)):
 			break
 		await tree.process_frame
 
-	return slicer.call("get_root") as Node
+	var mounted_root: Node = slicer.call("get_root") as Node
+	_free_previous_scene_if_replaced(tree, previous_current, mounted_root, options)
+	return mounted_root
+
+
+## Attaches the synchronous fallback root and applies free_previous_scene.
+static func _mount_fallback(
+	parent: Node,
+	packed: PackedScene,
+	tree: SceneTree,
+	previous_current: Node,
+	options: DSMountOptions
+) -> Node:
+	var fallback_root: Node = _attach_mounted_root(parent, packed.instantiate(), options.make_current)
+	_free_previous_scene_if_replaced(tree, previous_current, fallback_root, options)
+	return fallback_root
+
+
+## Captures the scene that must be freed after a successful replacement mount.
+static func _previous_current_scene_for_mount(parent: Node, tree: SceneTree, options: DSMountOptions) -> Node:
+	if not options.make_current or not options.free_previous_scene:
+		return null
+	if tree == null or parent != tree.root:
+		return null
+	return tree.current_scene
+
+
+## Queues the captured previous current scene for deletion once the mounted root
+## is current, when DSMountOptions.free_previous_scene requested it.
+static func _free_previous_scene_if_replaced(
+	tree: SceneTree,
+	previous: Node,
+	mounted: Node,
+	options: DSMountOptions
+) -> void:
+	if previous == null or mounted == null:
+		return
+	if not options.make_current or not options.free_previous_scene:
+		return
+	if tree == null or tree.current_scene != mounted:
+		return
+	if not is_instance_valid(previous) or previous == mounted:
+		return
+	previous.queue_free()
 
 
 ## Attaches a mounted root and, when requested, makes it the current scene from
