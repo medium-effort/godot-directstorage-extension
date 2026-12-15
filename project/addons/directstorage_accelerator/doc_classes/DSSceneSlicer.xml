@@ -65,7 +65,7 @@
 		<method name="set_current_scene_on_attach">
 			<return type="void" />
 			<param index="0" name="enabled" type="bool" />
-			<description>When [code]true[/code], makes the attached root the tree's current scene from its [signal Node.tree_entered] callback, so [method Node._ready] and every child _ready see it. Requires [member SceneTree.root] as the target parent; with another parent the flag is ignored and a warning is printed.</description>
+			<description>When [code]true[/code], makes the attached root the tree's current scene from its [signal Node.tree_entered] callback, so [method Node._ready] and every child _ready see it. Requires [member SceneTree.root] as the target parent; with another parent the flag is ignored and a warning is printed. The previous current scene is left in the tree and is not freed.</description>
 		</method>
 		<method name="set_max_reveals_per_tick">
 			<return type="void" />
@@ -118,7 +118,7 @@
 	</methods>
 	<members>
 		<member name="current_scene_on_attach" type="bool" setter="set_current_scene_on_attach" getter="get_current_scene_on_attach" default="false">
-			When [code]true[/code], an attached root under [member SceneTree.root] becomes [member SceneTree.current_scene] in its [signal Node.tree_entered] callback, before any [method Node._ready]. With a different parent the flag is ignored and a warning is printed, because the engine only accepts a root child as the current scene.
+			When [code]true[/code], an attached root under [member SceneTree.root] becomes [member SceneTree.current_scene] in its [signal Node.tree_entered] callback, before any [method Node._ready]. With a different parent the flag is ignored and a warning is printed, because the engine only accepts a root child as the current scene. The previous current scene is left in the tree and is not freed.
 		</member>
 		<member name="max_reveals_per_tick" type="int" setter="set_max_reveals_per_tick" getter="get_max_reveals_per_tick" default="2">
 			Maximum number of branches revealed per [method tick] call during [constant PHASE_REVEALING] when [code]staged_reveal[/code] is enabled. Set to [code]0[/code] to uncap count and budget only by [code]budget_usec[/code].
