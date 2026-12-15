@@ -40,6 +40,10 @@ extends RefCounted
 ## Log prefix used by [DSPreloader] diagnostic and warning messages.
 const LOG_PREFIX: String = "[dsgd Extension] "
 
+## Local derived cache for runtime-captured first-touch prewarm boot sets.
+const PREWARM_BOOT_MANIFEST_PATH: String = "res://.godot/dsgd/prewarm_boot.json"
+static var _capture_cache: Object = null
+
 ## Texture extensions accepted by the native preloader
 ## (mirrors [code]DSPreloader::is_engine_source_path[/code]).
 ## [code].exr[/code] is included for layered LightmapGI atlases;
@@ -501,6 +505,107 @@ static func resolve_scene_prewarm_dependencies(scene_path: String, extra_scan_di
 	if extra_scan_dirs.is_empty():
 		return PackedStringArray()
 	return collect_scene_textures(scene_path, extra_scan_dirs)
+
+
+## Returns the resolved per-scene sequence split: [code]{paths, boot_count, source}[/code].
+## Empty when the extension has no sequence metadata for the scene.
+static func get_scene_prewarm_boot_info(scene_path: String) -> Dictionary:
+	if scene_path.is_empty() or not ClassDB.class_exists("DSTextureCache"):
+		return {}
+	var cache: Object = Engine.get_singleton("DSTextureCache")
+	if cache == null or not cache.has_method("get_scene_prewarm_boot_info"):
+		return {}
+	var info: Variant = cache.call("get_scene_prewarm_boot_info", scene_path)
+	return info if info is Dictionary else {}
+
+
+## Arms the opt-in first-touch loader capture for [param frames] frames.
+static func start_prewarm_boot_capture(frames: int = 2) -> bool:
+	if not ClassDB.class_exists("DSTextureCache"):
+		return false
+	var cache: Object = Engine.get_singleton("DSTextureCache")
+	if cache == null or not cache.has_method("begin_prewarm_capture"):
+		return false
+	_capture_cache = cache
+	cache.call("begin_prewarm_capture", maxi(1, frames))
+	return true
+
+
+## Advances the capture frame window. Called once per frame by DSRuntime.
+static func tick_prewarm_boot_capture() -> void:
+	if _capture_cache == null or not is_instance_valid(_capture_cache):
+		_capture_cache = null
+		return
+	if not _capture_cache.has_method("advance_prewarm_capture_frame"):
+		_capture_cache = null
+		return
+	if _capture_cache.has_method("is_prewarm_capture_active") and not bool(_capture_cache.call("is_prewarm_capture_active")):
+		_capture_cache = null
+		return
+	_capture_cache.call("advance_prewarm_capture_frame")
+
+
+## Stops the capture, returns [code]{paths, first_frames, frames}[/code], and
+## merges the scene entry into [param manifest_path] when [param scene_path] is set.
+static func take_prewarm_boot_capture(scene_path: String = "", manifest_path: String = PREWARM_BOOT_MANIFEST_PATH) -> Dictionary:
+	if not ClassDB.class_exists("DSTextureCache"):
+		return {}
+	var cache: Object = _capture_cache if _capture_cache != null and is_instance_valid(_capture_cache) else Engine.get_singleton("DSTextureCache")
+	_capture_cache = null
+	if cache == null or not cache.has_method("take_prewarm_capture"):
+		return {}
+	var result: Dictionary = cache.call("take_prewarm_capture")
+	if not scene_path.is_empty() and not manifest_path.is_empty():
+		var entries: Array = []
+		var paths: PackedStringArray = result.get("paths", PackedStringArray())
+		var first_frames: PackedInt32Array = result.get("first_frames", PackedInt32Array())
+		for i in range(paths.size()):
+			entries.append({
+				"path": paths[i],
+				"first_frame": int(first_frames[i]) if i < first_frames.size() else 0,
+			})
+		var err: Error = _merge_prewarm_boot_manifest(manifest_path, scene_path, int(result.get("frames", 0)), entries)
+		result["manifest_path"] = manifest_path
+		result["manifest_error"] = err
+	return result
+
+
+static func _scene_file_sha256(scene_path: String) -> String:
+	if scene_path.is_empty() or not FileAccess.file_exists(scene_path):
+		return ""
+	return FileAccess.get_sha256(scene_path)
+
+
+static func _merge_prewarm_boot_manifest(manifest_path: String, scene_path: String, frames: int, entries: Array) -> Error:
+	var data: Dictionary = {"schema": 1, "scenes": {}}
+	if FileAccess.file_exists(manifest_path):
+		var existing := FileAccess.get_file_as_string(manifest_path)
+		var parsed: Variant = JSON.parse_string(existing)
+		if parsed is Dictionary and int(parsed.get("schema", 0)) == 1 and parsed.get("scenes", null) is Dictionary:
+			data = parsed
+		else:
+			push_warning(LOG_PREFIX + "DSPreloader: ignoring invalid prewarm boot manifest '" + manifest_path + "'; rebuilding.")
+	var scenes: Dictionary = data.get("scenes", {})
+	scenes[scene_path] = {
+		"scene_hash": _scene_file_sha256(scene_path),
+		"frames": frames,
+		"entries": entries,
+	}
+	data["scenes"] = scenes
+	var dir_path: String = manifest_path.get_base_dir()
+	if not DirAccess.dir_exists_absolute(ProjectSettings.globalize_path(dir_path)):
+		var mk := DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(dir_path))
+		if mk != OK and mk != ERR_ALREADY_EXISTS:
+			push_warning(LOG_PREFIX + "DSPreloader: cannot create prewarm boot manifest directory '" + dir_path + "' (" + error_string(mk) + ").")
+			return mk
+	var file := FileAccess.open(manifest_path, FileAccess.WRITE)
+	if file == null:
+		var err := FileAccess.get_open_error()
+		push_warning(LOG_PREFIX + "DSPreloader: cannot write prewarm boot manifest '" + manifest_path + "' (" + error_string(err) + ").")
+		return err
+	file.store_string(JSON.stringify(data, "  ", true) + "\n")
+	file.close()
+	return OK
 
 
 ## Starts a non-blocking, cancellable two-stage scene prewarm via [DSRuntime]:

@@ -195,6 +195,28 @@
 			<param index="3" name="alias_path" type="String" default="&quot;&quot;" />
 			<description>Stores [param texture] under [param path] (optionally registering [param alias_path] as a shared secondary key without consuming extra capacity) and marks it as recently used if caching is enabled and [param cache_mode] is not ignored. Null textures are ignored. Returns [code]true[/code] when the cache took ownership of [param texture], and [code]false[/code] when nothing was stored (caching disabled, ignored [param cache_mode], null or invalid texture, or empty path). On [code]false[/code], a caller that created a [Texture2DRD] still owns the underlying [RenderingDevice] texture and must free it; an [ImageTexture] frees its own [RenderingServer] RID when the reference drops, so it needs no cleanup.</description>
 		</method>
+		<method name="get_scene_prewarm_boot_info">
+			<return type="Dictionary" />
+			<param index="0" name="scene_path" type="String" />
+			<description>Returns the resolved prewarm split for [param scene_path] as [code]{paths, boot_count, source}[/code], or an empty dictionary when no sequence metadata applies. Paths are filtered the same way as the native resolver.</description>
+		</method>
+		<method name="begin_prewarm_capture">
+			<return type="void" />
+			<param index="0" name="frames" type="int" default="2" />
+			<description>Arms the opt-in loader first-touch capture for [param frames] frames, resetting any previous capture state.</description>
+		</method>
+		<method name="advance_prewarm_capture_frame">
+			<return type="void" />
+			<description>Advances the active capture to the next frame window; stops the capture after the configured frame count.</description>
+		</method>
+		<method name="is_prewarm_capture_active">
+			<return type="bool" />
+			<description>Returns whether a prewarm capture window is currently recording loader texture touches.</description>
+		</method>
+		<method name="take_prewarm_capture">
+			<return type="Dictionary" />
+			<description>Stops the capture and returns [code]{paths, first_frames, frames, active}[/code], clearing the recorder state.</description>
+		</method>
 	</methods>
 	<members>
 		<member name="enabled" type="bool" setter="set_enabled" getter="is_enabled" default="true">

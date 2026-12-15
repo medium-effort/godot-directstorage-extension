@@ -1507,6 +1507,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 }
 
 Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_original_path, bool p_use_sub_threads, int32_t p_cache_mode) const {
+	DSPreloader::record_prewarm_capture_path(p_path);
 	if (p_cache_mode == ResourceFormatLoader::CACHE_MODE_REUSE) {
 		DSTextureCache *cache = DSTextureCache::get_singleton();
 		// A REUSE hit skips decompression entirely, so it is neither a GPU load nor

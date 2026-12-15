@@ -10,6 +10,13 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 ## [Unreleased]
 
+### Added
+
+- Per-scene prewarm sequence records in the v5 `.dspkg` header, `DSPkg.set_prewarm_sequence()` / `has_prewarm_sequence(s)` / `get_prewarm_sequence()`, the `dsgd_extension/prewarm_resolution` runtime selector, and `DSTextureCache.get_last_prewarm_source()` / `get_scene_prewarm_boot_info()` diagnostics.
+- Two-phase boot-prefix scene prewarm: `DSRuntime.start_scene_prewarm()` prewarms the sequence's boot prefix before the threaded scene load and streams the tail without blocking completion.
+- Export boot-prefix sources: manual `dsgd_extension/prewarm_boot_set`, export option `dsgd_extension/prewarm_boot_manifest` (or the local `.godot/dsgd/prewarm_boot.json` capture cache), the `dsgd_extension/prewarm_boot_source` selector, and a scene-state heuristic capped by `dsgd_extension/prewarm_boot_max_textures`.
+- Opt-in loader first-touch capture via `DSPreloader.start_prewarm_boot_capture()` / `take_prewarm_boot_capture()`.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

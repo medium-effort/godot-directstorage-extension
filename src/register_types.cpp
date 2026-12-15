@@ -120,6 +120,11 @@ static void register_directstorage_project_settings() {
 	// Single-layer lightmaps load on the CPU path; skipping disk compression
 	// avoids the dominant load cost at the price of a larger .dstex.
 	register_setting(dsgd_settings::key("skip_compression_on_single_layer_lightmap"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
+	// Prewarm sequence resolution and boot-prefix metadata controls.
+	register_setting(dsgd_settings::key("prewarm_resolution"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,sequence,index,crawl");
+	register_setting(dsgd_settings::key("prewarm_boot_source"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,capture,heuristic,manual,off");
+	register_setting(dsgd_settings::key("prewarm_boot_max_textures"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,1024,1");
+	register_setting(dsgd_settings::key("prewarm_boot_set"), Variant::DICTIONARY, Dictionary(), PROPERTY_HINT_NONE, "");
 }
 
 void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_level) {

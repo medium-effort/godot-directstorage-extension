@@ -61,6 +61,8 @@ const OPTION_TEXTURE_RECOMPRESS_LEVEL: StringName = &"dsgd_extension/texture_rec
 const OPTION_INCLUDE_DSGD_LICENSE_FILE: StringName = &"dsgd_extension/include_dsgd_license_file"
 const OPTION_INCLUDE_DIRECTSTORAGE_LICENSE_FILE: StringName = &"dsgd_extension/include_directstorage_license_file"
 const OPTION_MERGE_LICENSE_FILES: StringName = &"dsgd_extension/merge_license_files"
+const OPTION_PREWARM_BOOT_MANIFEST: StringName = &"dsgd_extension/prewarm_boot_manifest"
+const DEFAULT_PREWARM_BOOT_MANIFEST: String = "res://.godot/dsgd/prewarm_boot.json"
 ## Retired key. Read only as a fallback when a preset was never migrated.
 const OPTION_LEGACY_INCLUDE_THIRD_PARTY_NOTICES: StringName = &"dsgd_extension/include_third_party_notices"
 
@@ -156,6 +158,7 @@ var _merge_license_files: bool = true
 var _archive_key: PackedByteArray = PackedByteArray()
 var _archive_id: int = 0
 var _archive_name: String = "textures.dspkg"
+var _prewarm_boot_manifest_path: String = ""
 
 ## Returns the stable export plugin name shown to Godot.
 func _get_name() -> String:
@@ -263,6 +266,16 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 			},
 			"default_value": true,
 		},
+		{
+			"option": {
+				"name": OPTION_PREWARM_BOOT_MANIFEST,
+				"type": TYPE_STRING,
+				"hint": PROPERTY_HINT_FILE,
+				"hint_string": "*.json",
+				"usage": PROPERTY_USAGE_DEFAULT
+			},
+			"default_value": "",
+		},
 	]
 	if _is_windows_platform(platform):
 		options.append_array([
@@ -293,6 +306,19 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 ## the dialog can explain an interaction. Keep it to combinations that actually
 ## change the result.
 func _get_export_option_warning(platform: EditorExportPlatform, option: String) -> String:
+	if option == String(OPTION_PREWARM_BOOT_MANIFEST):
+		var manifest_value: Variant = get_option(OPTION_PREWARM_BOOT_MANIFEST)
+		var manifest_path: String = "" if manifest_value == null else String(manifest_value).strip_edges()
+		if manifest_path.is_empty():
+			return ""
+		if not manifest_path.begins_with("res://"):
+			return "Prewarm boot manifest must be a res:// path."
+		if not FileAccess.file_exists(manifest_path):
+			return "Prewarm boot manifest not found: %s" % manifest_path
+		var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+		if not (parsed is Dictionary) or int(parsed.get("schema", 0)) != 1 or not (parsed.get("scenes", null) is Dictionary):
+			return "Prewarm boot manifest is invalid (expected schema 1 with a scenes dictionary)."
+		return ""
 	if not _is_windows_platform(platform):
 		return ""
 	var include_dsgd := _option_bool(OPTION_INCLUDE_DSGD_LICENSE_FILE, true)
@@ -364,6 +390,8 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 	_include_dsgd_license_file = _option_bool(OPTION_INCLUDE_DSGD_LICENSE_FILE, true)
 	_include_directstorage_license_file = _option_bool(OPTION_INCLUDE_DIRECTSTORAGE_LICENSE_FILE, true) if _is_windows_export else false
 	_merge_license_files = _option_bool(OPTION_MERGE_LICENSE_FILES, true) if _is_windows_export else false
+	var manifest_value: Variant = get_option(OPTION_PREWARM_BOOT_MANIFEST)
+	_prewarm_boot_manifest_path = "" if manifest_value == null else String(manifest_value).strip_edges()
 
 	_archive_entries.clear()
 	_exported_scenes.clear()
@@ -1540,9 +1568,12 @@ func _populate_scene_dependencies() -> void:
 		return
 	var boot_set_value: Variant = ProjectSettings.get_setting("dsgd_extension/prewarm_boot_set", {})
 	var boot_set: Dictionary = boot_set_value if boot_set_value is Dictionary else {}
+	var boot_source: String = String(ProjectSettings.get_setting("dsgd_extension/prewarm_boot_source", "auto")).strip_edges().to_lower()
+	var manifest_scenes: Dictionary = _load_prewarm_boot_manifest(boot_source)
 	var can_sequence: bool = _dspkg.has_method("set_prewarm_sequence")
 	var indexed_count: int = 0
 	var sequence_count: int = 0
+	var sequence_sources: Dictionary = {}
 	for scene_path in _exported_scenes:
 		var deps := _collect_scene_archive_deps(scene_path)
 		if deps.is_empty():
@@ -1550,26 +1581,166 @@ func _populate_scene_dependencies() -> void:
 		if _dspkg.call("set_scene_dependencies", scene_path, deps) == OK:
 			indexed_count += 1
 		if can_sequence:
-			var sequence := _build_prewarm_sequence(scene_path, deps, boot_set)
-			if _dspkg.call("set_prewarm_sequence", scene_path, sequence["paths"], int(sequence["boot_count"])) == OK:
+			var boot := _resolve_prewarm_boot(scene_path, deps, boot_set, manifest_scenes, boot_source, sequence_sources)
+			var sequence := _build_prewarm_sequence(scene_path, deps, boot)
+			if int(sequence["boot_count"]) > 0 and _dspkg.call("set_prewarm_sequence", scene_path, sequence["paths"], int(sequence["boot_count"])) == OK:
 				sequence_count += 1
 	if indexed_count > 0:
 		print(LOG_PREFIX + "Indexed texture dependencies for ", indexed_count, " exported scene(s).")
 	if sequence_count > 0:
-		print(LOG_PREFIX + "Wrote prewarm sequences for ", sequence_count, " exported scene(s).")
+		print(LOG_PREFIX + "Wrote prewarm sequences for ", sequence_count, " exported scene(s): ",
+				Dictionary(sequence_sources))
 
 
-## Builds one scene's ordered prewarm list. The boot set comes from
-## dsgd_extension/prewarm_boot_set: a Dictionary of scene path -> texture paths.
+## Loads the configured prewarm boot manifest once per export. The export option
+## points at a tracked/custom JSON; otherwise the local capture cache is used.
+func _load_prewarm_boot_manifest(boot_source: String) -> Dictionary:
+	if boot_source == "off" or boot_source == "manual" or boot_source == "heuristic":
+		return {}
+	var explicit_path: String = _prewarm_boot_manifest_path
+	var manifest_path: String = explicit_path if not explicit_path.is_empty() else DEFAULT_PREWARM_BOOT_MANIFEST
+	if manifest_path.is_empty() or not FileAccess.file_exists(manifest_path):
+		if not explicit_path.is_empty():
+			push_warning(LOG_PREFIX + "Prewarm boot manifest not found: " + explicit_path + "; falling back to the heuristic or no split.")
+		return {}
+	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+	if not (parsed is Dictionary) or int(parsed.get("schema", 0)) != 1:
+		push_warning(LOG_PREFIX + "Prewarm boot manifest is invalid (expected schema 1): " + manifest_path)
+		return {}
+	var scenes_value: Variant = parsed.get("scenes", {})
+	if not (scenes_value is Dictionary):
+		push_warning(LOG_PREFIX + "Prewarm boot manifest has no scenes dictionary: " + manifest_path)
+		return {}
+	return scenes_value
+
+
+static func _coerce_boot_paths(raw: Variant) -> PackedStringArray:
+	if raw is PackedStringArray:
+		return raw
+	if raw is Array:
+		return PackedStringArray(raw)
+	return PackedStringArray()
+
+
+static func _resolve_prewarm_boot(scene_path: String, deps: PackedStringArray, boot_set: Dictionary, manifest_scenes: Dictionary, boot_source: String, r_sources: Dictionary) -> PackedStringArray:
+	var manual: PackedStringArray = _coerce_boot_paths(boot_set.get(scene_path, PackedStringArray()))
+	if not manual.is_empty():
+		r_sources["manual"] = int(r_sources.get("manual", 0)) + 1
+		return manual
+	if boot_source == "off" or boot_source == "manual":
+		return PackedStringArray()
+	if manifest_scenes.has(scene_path):
+		var entry: Variant = manifest_scenes.get(scene_path)
+		if entry is Dictionary:
+			var entry_dict: Dictionary = entry
+			var stored_hash: String = String(entry_dict.get("scene_hash", ""))
+			var expected_hash: String = FileAccess.get_sha256(scene_path) if FileAccess.file_exists(scene_path) else ""
+			if not stored_hash.is_empty() and not expected_hash.is_empty() and stored_hash != expected_hash:
+				push_warning(LOG_PREFIX + "Prewarm boot capture for '" + scene_path + "' is stale (scene changed since capture); ignoring it.")
+			else:
+				var boot := PackedStringArray()
+				if entry_dict.get("entries", null) is Array:
+					for item in entry_dict.get("entries", []):
+						if item is Dictionary and item.has("path"):
+							boot.append(String(item["path"]))
+				elif entry_dict.get("paths", null) is Array or entry_dict.get("paths", null) is PackedStringArray:
+					boot = _coerce_boot_paths(entry_dict.get("paths"))
+				if not boot.is_empty():
+					r_sources["manifest"] = int(r_sources.get("manifest", 0)) + 1
+					return boot
+	if boot_source == "capture":
+		return PackedStringArray()
+	var heuristic := _heuristic_boot_paths(scene_path, deps)
+	if not heuristic.is_empty():
+		r_sources["heuristic"] = int(r_sources.get("heuristic", 0)) + 1
+	return heuristic
+
+
+## Export-time fallback for the first-frame boot set: walks the scene state
+## without executing scripts, skips hidden nodes, and prioritizes visible nodes
+## by depth and direct property references. Approximate by design; override with
+## a captured manifest or dsgd_extension/prewarm_boot_set.
+static func _heuristic_boot_paths(scene_path: String, deps: PackedStringArray) -> PackedStringArray:
+	if deps.is_empty():
+		return PackedStringArray()
+	var dep_set: Dictionary = {}
+	for p in deps:
+		dep_set[p] = true
+	var packed: PackedScene = ResourceLoader.load(scene_path, "PackedScene", ResourceLoader.CACHE_MODE_REUSE) as PackedScene
+	if packed == null:
+		return PackedStringArray()
+	var state: Variant = packed.get_state()
+	if state == null:
+		return PackedStringArray()
+	var found: Dictionary = {}
+	var hidden_paths: Array[String] = []
+	for node_index in state.get_node_count():
+		var node_path: String = String(state.get_node_path(node_index))
+		var hidden := false
+		for hidden_path in hidden_paths:
+			if node_path == hidden_path or node_path.begins_with(hidden_path + "/"):
+				hidden = true
+				break
+		if hidden:
+			continue
+		var node_hidden := false
+		var depth: int = node_path.count("/")
+		var visited: Dictionary = {}
+		for property_index in state.get_node_property_count(node_index):
+			var property_name: String = String(state.get_node_property_name(node_index, property_index))
+			var value: Variant = state.get_node_property_value(node_index, property_index)
+			if property_name == "visible" and value is bool and not bool(value):
+				node_hidden = true
+				break
+			_collect_texture_paths(value, dep_set, found, depth * 16, visited, 0)
+		if node_hidden:
+			hidden_paths.append(node_path)
+	if found.is_empty():
+		return PackedStringArray()
+	var max_textures: int = int(ProjectSettings.get_setting("dsgd_extension/prewarm_boot_max_textures", 0))
+	var ranked: Array = []
+	for path in found.keys():
+		ranked.append({"path": String(path), "score": int(found[path])})
+	ranked.sort_custom(func(a, b):
+		if int(a["score"]) != int(b["score"]):
+			return int(a["score"]) < int(b["score"])
+		return String(a["path"]) < String(b["path"])
+	)
+	if max_textures > 0 and ranked.size() > max_textures:
+		ranked.resize(max_textures)
+	var out := PackedStringArray()
+	for item in ranked:
+		out.append(String(item["path"]))
+	return out
+
+
+static func _collect_texture_paths(value: Variant, dep_set: Dictionary, found: Dictionary, score: int, visited: Dictionary, depth: int) -> void:
+	if value == null or depth > 4:
+		return
+	if value is Texture:
+		var texture_path: String = String((value as Texture).resource_path)
+		if dep_set.has(texture_path) and (not found.has(texture_path) or score < int(found[texture_path])):
+			found[texture_path] = score
+		return
+	if value is Resource:
+		var res: Resource = value as Resource
+		if res is Script or res is PackedScene:
+			return
+		var instance_id: int = res.get_instance_id()
+		if visited.has(instance_id):
+			return
+		visited[instance_id] = true
+		for property in res.get_property_list():
+			var property_name: StringName = property.get("name", &"")
+			if property_name == &"script":
+				continue
+			_collect_texture_paths(res.get(property_name), dep_set, found, score, visited, depth + 1)
+
+
+## Builds one scene's ordered prewarm list from a validated boot prefix.
 ## Missing entries are skipped, then the remaining dependencies follow in their
-## sorted archive order. An absent setting leaves boot_count at 0.
-func _build_prewarm_sequence(scene_path: String, deps: PackedStringArray, boot_set: Dictionary) -> Dictionary:
-	var raw_boot: Variant = boot_set.get(scene_path, PackedStringArray())
-	var boot: PackedStringArray
-	if raw_boot is PackedStringArray:
-		boot = raw_boot
-	elif raw_boot is Array:
-		boot = PackedStringArray(raw_boot)
+## sorted archive order. An empty boot prefix leaves boot_count at 0.
+static func _build_prewarm_sequence(scene_path: String, deps: PackedStringArray, boot: PackedStringArray) -> Dictionary:
 	if boot.is_empty():
 		return {"paths": deps, "boot_count": 0}
 	var dep_set: Dictionary = {}

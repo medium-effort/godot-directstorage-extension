@@ -287,16 +287,18 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 		return 0
 	var scene_tag: int = _next_scene_tag
 	_next_scene_tag += 1
+	var effective_deps: PackedStringArray = deps
+	var tail_paths := PackedStringArray()
+	var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
 	var prep_task_id: int = -1
-	if (not deps.is_empty() or not scene_path.is_empty()) and PRELOADER_SCRIPT.is_stream_prewarm_available():
+	if (not effective_deps.is_empty() or not scene_path.is_empty()) and PRELOADER_SCRIPT.is_stream_prewarm_available():
 		var ctx: Object = _native_context_for_frame()
 		if ctx != null and ctx.is_initialized() and _has_native_driver:
-			var use_gpu: bool = prefer_gpu and PRELOADER_SCRIPT.is_gpu_prewarm_available()
 			var use_paced_cpu: bool = (not use_gpu) and _background_pacing
 			var resolved_chunk_bytes: int = max_chunk_bytes
 			if resolved_chunk_bytes <= 0 and _background_pacing:
 				resolved_chunk_bytes = gpu_bg_default_chunk_bytes
-			prep_task_id = int(ctx.queue_scene_prep(scene_tag, deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu, scene_path))
+			prep_task_id = int(ctx.queue_scene_prep(scene_tag, effective_deps, chunk_size, use_gpu, resolved_chunk_bytes, use_paced_cpu, scene_path))
 	var now_msec: int = Time.get_ticks_msec()
 	_scene_prewarms[scene_tag] = {
 		"scene_path": scene_path,
@@ -312,6 +314,13 @@ func start_scene_prewarm(scene_path: String, deps: PackedStringArray, chunk_size
 		"textures_done_msec": -1,
 		"scene_started_msec": -1,
 		"scene_done_msec": -1,
+		"tail_paths": tail_paths,
+		"tail_tag": 0,
+		"tail_started": false,
+		"chunk_size": chunk_size,
+		"prefer_gpu": prefer_gpu,
+		"max_chunk_bytes": max_chunk_bytes,
+		"use_gpu": use_gpu,
 	}
 	return scene_tag
 
@@ -324,6 +333,9 @@ func cancel_scene_prewarm(scene_tag: int) -> void:
 		return
 	var entry: Dictionary = _scene_prewarms[scene_tag]
 	entry["cancelled"] = true
+	var tail_tag: int = int(entry.get("tail_tag", 0))
+	if tail_tag > 0:
+		PRELOADER_SCRIPT.cancel_prewarm(tail_tag)
 	var stage: int = int(entry["stage"])
 	if stage == _ScenePrewarmStage.STAGE_TEXTURE_PREWARM:
 		var tex_tag: int = int(entry["tex_tag"])
@@ -1016,6 +1028,7 @@ func _process(delta: float) -> void:
 	# coordinator must never pump twice even if something re-enables it.
 	if _secondary_instance:
 		return
+	PRELOADER_SCRIPT.tick_prewarm_boot_capture()
 
 	var ctx: Object = _native_context_for_frame()
 	if ctx == null or not ctx.is_initialized():
@@ -1179,10 +1192,37 @@ func _harvest_scene_prewarm_prep() -> void:
 		entry["prep_task_id"] = -1
 		var resolved_tag: int = int(delta.get("tex_tag", 0))
 		entry["tex_tag"] = resolved_tag
+		var delta_tail: Variant = delta.get("tail_paths", null)
+		if delta_tail is PackedStringArray or delta_tail is Array:
+			entry["tail_paths"] = PackedStringArray(delta_tail)
 		if resolved_tag > 0:
 			track_prewarm(resolved_tag)
 			if bool(entry["cancelled"]):
 				PRELOADER_SCRIPT.cancel_prewarm(resolved_tag)
+
+
+## Starts the streamed tail of a boot-split scene prewarm without gating the
+## scene_prewarm_finished signal. Called once when Stage 2 begins.
+func _start_scene_prewarm_tail(scene_tag: int, entry: Dictionary) -> void:
+	if bool(entry.get("tail_started", false)):
+		return
+	entry["tail_started"] = true
+	var tail: PackedStringArray = entry.get("tail_paths", PackedStringArray())
+	if tail.is_empty():
+		return
+	var chunk_size: int = int(entry.get("chunk_size", 16))
+	var prefer_gpu: bool = bool(entry.get("prefer_gpu", true))
+	var max_chunk_bytes: int = int(entry.get("max_chunk_bytes", 0))
+	var tag: int = 0
+	if bool(entry.get("use_gpu", false)):
+		tag = PRELOADER_SCRIPT.prewarm_gpu_async(tail, chunk_size, prefer_gpu, max_chunk_bytes)
+	else:
+		tag = PRELOADER_SCRIPT.prewarm_async(tail)
+	entry["tail_tag"] = tag
+	if tag > 0:
+		track_prewarm(tag)
+		if bool(entry.get("cancelled", false)):
+			PRELOADER_SCRIPT.cancel_prewarm(tag)
 
 
 ## Advances active scene prewarms: Stage 1 (DirectStorage texture prewarm)
@@ -1225,6 +1265,7 @@ func _poll_scene_prewarms() -> void:
 				entry["stage"] = _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD
 				entry["stage_name"] = "scene"
 				_emit_scene_prewarm_progress(scene_tag, entry, "scene", 0.5)
+				_start_scene_prewarm_tail(scene_tag, entry)
 				stage = _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD
 		if stage == _ScenePrewarmStage.STAGE_THREADED_SCENE_LOAD:
 			var progress_arr: Array = []

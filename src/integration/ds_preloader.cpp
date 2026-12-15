@@ -94,7 +94,19 @@ bool DSPreloader::was_texture_prewarmed(const String &p_path) {
 	return s_prewarmed_paths.has(p_path);
 }
 
+static std::unordered_map<std::string, int32_t> s_scene_boot_counts;
 static std::atomic<bool> s_prewarm_source_logged{ false };
+
+struct PrewarmCaptureState {
+	std::mutex mutex;
+	bool active = false;
+	int32_t max_frames = 0;
+	int32_t current_frame = 0;
+	std::vector<std::string> paths;
+	std::vector<int32_t> first_frames;
+	std::unordered_set<std::string> seen;
+};
+static PrewarmCaptureState s_prewarm_capture;
 
 // Tier used by the most recent collect_scene_textures_native() resolution.
 // Atomic so the diagnostic getter stays safe when called from the main thread
@@ -1522,14 +1534,16 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 	// crawl = always crawl.
 	String resolution_mode;
 	const PrewarmResolution resolution = get_prewarm_resolution(resolution_mode);
-	auto publish = [&](const PackedStringArray &p_out, PrewarmSource p_source) {
+	auto publish = [&](const PackedStringArray &p_out, PrewarmSource p_source, int32_t p_boot_count) {
 		s_last_prewarm_source.store(static_cast<int>(p_source));
 		{
 			std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
 			if (s_scene_deps_cache.size() >= 256) {
 				s_scene_deps_cache.clear();
+				s_scene_boot_counts.clear();
 			}
 			s_scene_deps_cache[cache_key] = p_out;
+			s_scene_boot_counts[cache_key] = p_boot_count;
 		}
 		if (!s_prewarm_source_logged.exchange(true)) {
 			UtilityFunctions::print("DSPreloader: prewarm source=", prewarm_source_name(p_source),
@@ -1568,7 +1582,9 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 				resolution != PrewarmResolution::Index && archive->has_prewarm_sequence(root_scene)) {
 			const Dictionary sequence = archive->get_prewarm_sequence(root_scene);
 			const PackedStringArray sequence_paths = (PackedStringArray)sequence.get("paths", PackedStringArray());
+			const int64_t raw_boot_count = static_cast<int64_t>(sequence.get("boot_count", 0));
 			PackedStringArray filtered;
+			int32_t filtered_boot_count = 0;
 			std::unordered_set<std::string> seen;
 			for (int64_t i = 0; i < sequence_paths.size(); ++i) {
 				const String &dep_path = sequence_paths[i];
@@ -1584,10 +1600,13 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 				const std::string dep_key(dep_path.utf8().get_data());
 				if (seen.insert(dep_key).second) {
 					filtered.push_back(dep_path);
+					if (i < raw_boot_count) {
+						++filtered_boot_count;
+					}
 				}
 			}
 			if (!filtered.is_empty()) {
-				publish(filtered, PrewarmSource::Sequence);
+				publish(filtered, PrewarmSource::Sequence, filtered_boot_count);
 				return filtered;
 			}
 		}
@@ -1623,7 +1642,7 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 					for (size_t i = 0; i < indexed_list.size(); ++i) {
 						out.set(static_cast<int64_t>(i), indexed_list[i]);
 					}
-					publish(out, PrewarmSource::Index);
+					publish(out, PrewarmSource::Index, 0);
 					return out;
 				}
 			}
@@ -1683,7 +1702,35 @@ PackedStringArray DSPreloader::collect_scene_textures_native(const String &p_sce
 		out.set(static_cast<int64_t>(i), found_list[i]);
 	}
 
-	publish(out, PrewarmSource::Crawl);
+	publish(out, PrewarmSource::Crawl, 0);
+	return out;
+}
+
+Dictionary DSPreloader::get_scene_prewarm_boot_info(const String &p_scene_path) {
+	Dictionary out;
+	const String root_scene = resolve_dependency_path_native(p_scene_path);
+	if (root_scene.is_empty()) {
+		return out;
+	}
+	const PackedStringArray paths = collect_scene_textures_native(root_scene);
+	const std::string cache_key(root_scene.utf8().get_data());
+	int32_t boot_count = 0;
+	{
+		std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
+		auto it = s_scene_boot_counts.find(cache_key);
+		if (it != s_scene_boot_counts.end()) {
+			boot_count = it->second;
+		}
+	}
+	if (boot_count < 0) {
+		boot_count = 0;
+	}
+	if (boot_count > paths.size()) {
+		boot_count = paths.size();
+	}
+	out["paths"] = paths;
+	out["boot_count"] = boot_count;
+	out["source"] = get_last_prewarm_source();
 	return out;
 }
 
@@ -1691,9 +1738,76 @@ String DSPreloader::get_last_prewarm_source() {
 	return String(prewarm_source_name(static_cast<PrewarmSource>(s_last_prewarm_source.load())));
 }
 
+void DSPreloader::begin_prewarm_capture(int p_frames) {
+	std::lock_guard<std::mutex> lock(s_prewarm_capture.mutex);
+	s_prewarm_capture.active = true;
+	s_prewarm_capture.max_frames = std::max<int32_t>(1, p_frames);
+	s_prewarm_capture.current_frame = 0;
+	s_prewarm_capture.paths.clear();
+	s_prewarm_capture.first_frames.clear();
+	s_prewarm_capture.seen.clear();
+}
+
+void DSPreloader::advance_prewarm_capture_frame() {
+	std::lock_guard<std::mutex> lock(s_prewarm_capture.mutex);
+	if (!s_prewarm_capture.active) {
+		return;
+	}
+	if (s_prewarm_capture.current_frame + 1 >= s_prewarm_capture.max_frames) {
+		s_prewarm_capture.active = false;
+		return;
+	}
+	++s_prewarm_capture.current_frame;
+}
+
+void DSPreloader::record_prewarm_capture_path(const String &p_path) {
+	if (p_path.is_empty()) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(s_prewarm_capture.mutex);
+	if (!s_prewarm_capture.active) {
+		return;
+	}
+	const std::string key(p_path.utf8().get_data());
+	if (s_prewarm_capture.seen.insert(key).second) {
+		s_prewarm_capture.paths.push_back(key);
+		s_prewarm_capture.first_frames.push_back(s_prewarm_capture.current_frame);
+	}
+}
+
+bool DSPreloader::is_prewarm_capture_active() {
+	std::lock_guard<std::mutex> lock(s_prewarm_capture.mutex);
+	return s_prewarm_capture.active;
+}
+
+Dictionary DSPreloader::take_prewarm_capture_result() {
+	std::lock_guard<std::mutex> lock(s_prewarm_capture.mutex);
+	Dictionary out;
+	PackedStringArray paths;
+	PackedInt32Array frames;
+	paths.resize(static_cast<int64_t>(s_prewarm_capture.paths.size()));
+	frames.resize(static_cast<int64_t>(s_prewarm_capture.first_frames.size()));
+	for (size_t i = 0; i < s_prewarm_capture.paths.size(); ++i) {
+		paths.set(static_cast<int64_t>(i), String(s_prewarm_capture.paths[i].c_str()));
+		frames.set(static_cast<int64_t>(i), s_prewarm_capture.first_frames[i]);
+	}
+	out["paths"] = paths;
+	out["first_frames"] = frames;
+	out["frames"] = s_prewarm_capture.max_frames;
+	out["active"] = s_prewarm_capture.active;
+	s_prewarm_capture.active = false;
+	s_prewarm_capture.max_frames = 0;
+	s_prewarm_capture.current_frame = 0;
+	s_prewarm_capture.paths.clear();
+	s_prewarm_capture.first_frames.clear();
+	s_prewarm_capture.seen.clear();
+	return out;
+}
+
 void DSPreloader::clear_scene_deps_cache() {
 	std::lock_guard<std::mutex> lock(s_scene_deps_mutex);
 	s_scene_deps_cache.clear();
+	s_scene_boot_counts.clear();
 }
 
 void DSPreloader::warn_if_scene_prep_exceeds_cache_cap(const String &p_scene_path, const PackedStringArray &p_paths) {
@@ -1732,10 +1846,28 @@ void DSPreloader::scene_prep_entry(void *p_userdata) {
 		return;
 	}
 	PackedStringArray paths = job->paths;
+	PackedStringArray tail_paths;
 	if (paths.is_empty() && !job->scene_path.is_empty()) {
-		paths = collect_scene_textures_native(job->scene_path);
+		const Dictionary info = get_scene_prewarm_boot_info(job->scene_path);
+		PackedStringArray full_paths = (PackedStringArray)info.get("paths", PackedStringArray());
+		warn_if_scene_prep_exceeds_cache_cap(job->scene_path, full_paths);
+		const int64_t boot_count = static_cast<int64_t>(info.get("boot_count", 0));
+		if (boot_count > 0 && boot_count < full_paths.size()) {
+			PackedStringArray boot_paths;
+			for (int64_t i = 0; i < full_paths.size(); ++i) {
+				if (i < boot_count) {
+					boot_paths.push_back(full_paths[i]);
+				} else {
+					tail_paths.push_back(full_paths[i]);
+				}
+			}
+			paths = boot_paths;
+		} else {
+			paths = full_paths;
+		}
+	} else {
+		warn_if_scene_prep_exceeds_cache_cap(job->scene_path, paths);
 	}
-	warn_if_scene_prep_exceeds_cache_cap(job->scene_path, paths);
 	uint64_t tag = 0;
 	if (!paths.is_empty()) {
 		if (job->prefer_gpu) {
@@ -1751,6 +1883,7 @@ void DSPreloader::scene_prep_entry(void *p_userdata) {
 		std::lock_guard<std::mutex> lock(scene_prep_mutex);
 		cancel = job->cancelled;
 		job->tex_tag = tag;
+		job->tail_paths = tail_paths;
 	}
 	if (cancel && tag != 0) {
 		DSContext *ctx = DSContext::get_singleton();
@@ -1849,6 +1982,7 @@ void DSPreloader::reap_scene_prep_tasks() {
 		CompletedScenePrep result;
 		result.scene_tag = job->scene_tag;
 		result.tex_tag = job->tex_tag;
+		result.tail_paths = job->tail_paths;
 		completed_scene_preps.push_back(result);
 		delete job;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -1870,6 +2004,7 @@ Array DSPreloader::take_completed_scene_preps() {
 		Dictionary entry;
 		entry["scene_tag"] = completed_scene_preps[i].scene_tag;
 		entry["tex_tag"] = completed_scene_preps[i].tex_tag;
+		entry["tail_paths"] = completed_scene_preps[i].tail_paths;
 		out.push_back(entry);
 	}
 	completed_scene_preps.clear();

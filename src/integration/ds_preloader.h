@@ -183,11 +183,24 @@ public:
 	static PackedStringArray collect_scene_textures_native(const String &p_scene_path);
 	static void clear_scene_deps_cache();
 
+	// Resolved sequence plus the boot/stream split for a scene. Returns
+	// {paths, boot_count, source}; empty when no scene path resolves.
+	// Paths are filtered exactly like collect_scene_textures_native().
+	static Dictionary get_scene_prewarm_boot_info(const String &p_scene_path);
+
 	// Tier the last scene-dependency resolution actually used: "sequence",
 	// "index", or "crawl". Empty before the first resolution in this process.
 	// Published through DSTextureCache so a release A/B leg can report the tier
 	// it ran without relying on stdout, which a release template discards.
 	static String get_last_prewarm_source();
+
+	// Opt-in first-frame load capture. The loader records texture paths while
+	// the capture is active; the result is a derived prewarm boot manifest input.
+	static void begin_prewarm_capture(int p_frames);
+	static void advance_prewarm_capture_frame();
+	static void record_prewarm_capture_path(const String &p_path);
+	static bool is_prewarm_capture_active();
+	static Dictionary take_prewarm_capture_result();
 	static void reap_scene_prep_tasks();
 	static Array take_completed_scene_preps();
 	static void cancel_scene_prep(int64_t p_scene_tag);
@@ -426,6 +439,7 @@ private:
 		bool paced_cpu = false;
 		bool cancelled = false; // guarded by scene_prep_mutex
 		uint64_t tex_tag = 0;
+		PackedStringArray tail_paths;
 		int64_t task_id = -1;
 		std::atomic<bool> done{false};
 	};
@@ -433,6 +447,7 @@ private:
 	struct CompletedScenePrep {
 		int64_t scene_tag = 0;
 		uint64_t tex_tag = 0;
+		PackedStringArray tail_paths;
 	};
 
 	static std::mutex scene_prep_mutex;

@@ -442,6 +442,11 @@ void DSTextureCache::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_pending_prewarm_count", "tag"), &DSTextureCache::get_pending_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("get_unbuilt_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("get_last_prewarm_source"), &DSTextureCache::get_last_prewarm_source);
+	ClassDB::bind_method(D_METHOD("get_scene_prewarm_boot_info", "scene_path"), &DSTextureCache::get_scene_prewarm_boot_info);
+	ClassDB::bind_method(D_METHOD("begin_prewarm_capture", "frames"), &DSTextureCache::begin_prewarm_capture, DEFVAL(2));
+	ClassDB::bind_method(D_METHOD("advance_prewarm_capture_frame"), &DSTextureCache::advance_prewarm_capture_frame);
+	ClassDB::bind_method(D_METHOD("is_prewarm_capture_active"), &DSTextureCache::is_prewarm_capture_active);
+	ClassDB::bind_method(D_METHOD("take_prewarm_capture"), &DSTextureCache::take_prewarm_capture);
 	ClassDB::bind_method(D_METHOD("get_unbuilt_cpu_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_cpu_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("get_unbuilt_gpu_prewarm_count", "tag"), &DSTextureCache::get_unbuilt_gpu_prewarm_count, DEFVAL((uint64_t)0));
 	ClassDB::bind_method(D_METHOD("has_gpu_requests_in_flight", "tag"), &DSTextureCache::has_gpu_requests_in_flight, DEFVAL((uint64_t)0));
@@ -1127,6 +1132,26 @@ int DSTextureCache::get_unbuilt_prewarm_count(uint64_t p_tag) const {
 
 String DSTextureCache::get_last_prewarm_source() const {
 	return DSPreloader::get_last_prewarm_source();
+}
+
+Dictionary DSTextureCache::get_scene_prewarm_boot_info(const String &p_scene_path) const {
+	return DSPreloader::get_scene_prewarm_boot_info(p_scene_path);
+}
+
+void DSTextureCache::begin_prewarm_capture(int p_frames) {
+	DSPreloader::begin_prewarm_capture(p_frames);
+}
+
+void DSTextureCache::advance_prewarm_capture_frame() {
+	DSPreloader::advance_prewarm_capture_frame();
+}
+
+bool DSTextureCache::is_prewarm_capture_active() const {
+	return DSPreloader::is_prewarm_capture_active();
+}
+
+Dictionary DSTextureCache::take_prewarm_capture() const {
+	return DSPreloader::take_prewarm_capture_result();
 }
 
 int DSTextureCache::get_unbuilt_cpu_prewarm_count(uint64_t p_tag) const {

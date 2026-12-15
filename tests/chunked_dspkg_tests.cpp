@@ -291,5 +291,40 @@ GDEX_TEST_T(chunked_dspkg, prewarm_sequence_resolution_order, TAG_INTEGRATION) {
 	GDEX_EXPECT_TRUE(source_is("sequence"));
 	GDEX_EXPECT_TRUE(collect("crawl").is_empty());
 	GDEX_EXPECT_TRUE(source_is("crawl"));
+	ps->set_setting("dsgd_extension/prewarm_resolution", "sequence");
+	godot::DSPreloader::clear_scene_deps_cache();
+	const godot::Dictionary sequence_info = godot::DSPreloader::get_scene_prewarm_boot_info(godot::String(scene_path));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(sequence_info.get("boot_count", -1)), static_cast<int64_t>(1));
+	GDEX_EXPECT_TRUE(godot::PackedStringArray(sequence_info.get("paths", godot::PackedStringArray())) == sequence_order);
+	GDEX_EXPECT_STR_EQ(godot::String(sequence_info.get("source", "")), godot::String("sequence"));
+	ps->set_setting("dsgd_extension/prewarm_resolution", "index");
+	godot::DSPreloader::clear_scene_deps_cache();
+	const godot::Dictionary index_info = godot::DSPreloader::get_scene_prewarm_boot_info(godot::String(scene_path));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(index_info.get("boot_count", -1)), static_cast<int64_t>(0));
+	GDEX_EXPECT_STR_EQ(godot::String(index_info.get("source", "")), godot::String("index"));
 	ps->set_setting("dsgd_extension/prewarm_resolution", "auto");
+}
+
+GDEX_TEST_T(chunked_dspkg, prewarm_capture_recorder, TAG_UNIT) {
+	(void)ctx;
+	godot::DSPreloader::begin_prewarm_capture(2);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_prewarm_capture_active());
+	godot::DSPreloader::record_prewarm_capture_path("res://cap_a.png");
+	godot::DSPreloader::advance_prewarm_capture_frame();
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_prewarm_capture_active());
+	godot::DSPreloader::record_prewarm_capture_path("res://cap_b.png");
+	godot::DSPreloader::record_prewarm_capture_path("res://cap_a.png");
+	godot::DSPreloader::advance_prewarm_capture_frame();
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_prewarm_capture_active());
+	godot::DSPreloader::record_prewarm_capture_path("res://cap_c.png");
+	const godot::Dictionary result = godot::DSPreloader::take_prewarm_capture_result();
+	const godot::PackedStringArray paths = result.get("paths", godot::PackedStringArray());
+	const godot::PackedInt32Array frames = result.get("first_frames", godot::PackedInt32Array());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(paths.size()), static_cast<int64_t>(2));
+	GDEX_EXPECT_STR_EQ(godot::String(paths[0]), godot::String("res://cap_a.png"));
+	GDEX_EXPECT_STR_EQ(godot::String(paths[1]), godot::String("res://cap_b.png"));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(frames[0]), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(frames[1]), static_cast<int64_t>(1));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(result.get("frames", 0)), static_cast<int64_t>(2));
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_prewarm_capture_active());
 }
