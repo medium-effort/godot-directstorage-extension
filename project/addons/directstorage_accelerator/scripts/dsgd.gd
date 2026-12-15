@@ -740,6 +740,7 @@ static func _mount_scene_impl(
 
 	slicer.set("max_slice_depth", options.max_slice_depth)
 	slicer.set("max_reveals_per_tick", options.max_reveals_per_tick)
+	slicer.set("slice_scripted_containers", options.slice_scripted_containers)
 	slicer.set("current_scene_on_attach", options.make_current)
 	if not bool(slicer.call("start", parent, packed, options.staged_reveal)):
 		return _mount_fallback(parent, packed, tree, previous_current, options)

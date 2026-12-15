@@ -43,6 +43,17 @@ var make_current: bool = false
 ## queued for deletion with [method Node.queue_free] at the end of the frame.
 var free_previous_scene: bool = false
 
+## Allow recursive parked-branch slicing through scripted container nodes.
+## Off by default to preserve [code]@onready[/code] and child-dependent
+## [method Node._ready] behavior; while off, a large scripted subtree attaches
+## atomically in one call even on the sliced path. Set to [code]true[/code]
+## only for scenes whose scripted containers do not assume children exist in
+## [method Node._ready] or [code]@onready[/code]. The first split emits a
+## once-per-process warning naming the container; scripts must guard child
+## lookups or defer wiring until mounting completes, otherwise leave this
+## disabled so scripted subtrees stay atomic.
+var slice_scripted_containers: bool = false
+
 
 ## Returns an independent copy of these options.
 func clone() -> DSMountOptions:
@@ -54,6 +65,7 @@ func clone() -> DSMountOptions:
 	copy.warm_pso = warm_pso
 	copy.make_current = make_current
 	copy.free_previous_scene = free_previous_scene
+	copy.slice_scripted_containers = slice_scripted_containers
 	return copy
 
 
@@ -71,7 +83,7 @@ func resolved() -> DSMountOptions:
 
 ## Returns a one-line summary for logs, traces, and benchmark reports.
 func describe() -> String:
-	return "budget_usec=%d staged_reveal=%s depth=%d reveals=%d warm_pso=%s make_current=%s free_previous_scene=%s" % [
+	return "budget_usec=%d staged_reveal=%s depth=%d reveals=%d warm_pso=%s make_current=%s free_previous_scene=%s slice_scripted_containers=%s" % [
 		budget_usec,
 		str(staged_reveal),
 		max_slice_depth,
@@ -79,4 +91,5 @@ func describe() -> String:
 		str(warm_pso),
 		str(make_current),
 		str(free_previous_scene),
+		str(slice_scripted_containers),
 	]

@@ -9,7 +9,7 @@
 		2. [constant PHASE_ATTACHING]: Detaches independent branches off-tree (recursing through scriptless containers up to [member max_slice_depth]), attaches the root to the target parent, then moves branches to their target parents in O(1) per node.
 		3. [constant PHASE_REVEALING]: When [code]staged_reveal[/code] is [code]true[/code], restores visibility on attached leaf branches capped at [member max_reveals_per_tick] per tick after a 1-frame boundary to spread GPU PSO compilation across frames.
 
-		[b]Important lifecycle caveat:[/b] When the scene root itself has an attached script, [DSSceneSlicer] still slices Phase 1 ([constant PHASE_INSTANTIATING]) off-tree, then attaches the root atomically with its children intact by default ([member slice_scripted_containers] = [code]false[/code]) so [code]@onready[/code] and child-dependent [method Node._ready] logic stay valid. Scripted child containers also remain atomic by default. Set [member slice_scripted_containers] = [code]true[/code] only if scripted roots/containers do not depend on children in [method Node._ready]. Tree operations are main-thread only.
+		[b]Important lifecycle caveat:[/b] When the scene root itself has an attached script, [DSSceneSlicer] still slices Phase 1 ([constant PHASE_INSTANTIATING]) off-tree, then attaches the root atomically with its children intact by default ([member slice_scripted_containers] = [code]false[/code]) so [code]@onready[/code] and child-dependent [method Node._ready] logic stay valid. Scripted child containers also remain atomic by default, which means a large scripted subtree enters the tree and runs its [method Node._ready] cascade in one call even on the sliced path. Set [member slice_scripted_containers] = [code]true[/code] only if scripted roots/containers do not depend on children in [method Node._ready]. Enabling it splits scripted containers across attach ticks and emits a once-per-process warning on the first split naming the container. Scripts must then not assume children exist in [method Node._ready] or [code]@onready[/code]; guard child lookups or defer wiring until mounting completes. If the scene's scripts are not written for deferred children, leave [member slice_scripted_containers] disabled so scripted subtrees stay atomic. Tree operations are main-thread only.
 
 		[b]Progressive attach ordering caveat:[/b] Unlike synchronous [method PackedScene.instantiate] followed by [method Node.add_child], phased attachment enters branches across frames. A deferred call scheduled from one branch's [method Node._ready] can run before sibling branches have entered the tree, and [code]_process[/code] / [code]_physics_process[/code] callbacks can run while dependencies are still parked. Game code using [method start] or [method start_from_node] directly must guard shared references or defer initialization until mounting completes. See [code]docs/scene-mounting-and-progressive-attach.md[/code] for the design guide.
 	</description>
@@ -87,7 +87,7 @@
 		<method name="set_slice_scripted_containers">
 			<return type="void" />
 			<param index="0" name="enabled" type="bool" />
-			<description>Controls whether scripted container nodes may be recursively split when parking branches.</description>
+			<description>Controls whether scripted container nodes may be recursively split when parking branches. When enabled, the first split emits a once-per-process warning naming the container; scripts must not assume children exist in [method Node._ready] or [code]@onready[/code] and should guard child lookups or defer wiring until mounting completes.</description>
 		</method>
 		<method name="start">
 			<return type="bool" />
@@ -132,7 +132,7 @@
 			When [code]true[/code], [method start] instantiates [PackedScene] nodes incrementally from [SceneState] across [method tick] calls instead of running [method PackedScene.instantiate] synchronously inside [method start].
 		</member>
 		<member name="slice_scripted_containers" type="bool" setter="set_slice_scripted_containers" getter="get_slice_scripted_containers" default="false">
-			When [code]false[/code], scripted scene roots and scripted container nodes are attached atomically (after Phase 1 sliced instantiation completes) so their [code]@onready[/code] and child-dependent [method Node._ready] logic remain intact. Set to [code]true[/code] only when scripted roots and containers do not depend on their children in [method Node._ready].
+			When [code]false[/code], scripted scene roots and scripted container nodes are attached atomically (after Phase 1 sliced instantiation completes) so their [code]@onready[/code] and child-dependent [method Node._ready] logic remain intact. A large scripted subtree therefore enters the tree and runs its [method Node._ready] cascade in one call even on the sliced path. Set to [code]true[/code] only when scripted roots and containers do not depend on their children in [method Node._ready] or [code]@onready[/code]: enabling it splits scripted containers across attach ticks and emits a once-per-process warning naming the first split container. Scripts must then guard child lookups or defer wiring until mounting completes; leave disabled when the scene's scripts are not written for deferred children.
 		</member>
 	</members>
 	<signals>

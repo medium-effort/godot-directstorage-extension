@@ -30,6 +30,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <utility>
 
 namespace godot {
@@ -37,6 +38,21 @@ namespace godot {
 namespace {
 
 constexpr int kMaxSceneNestingDepth = 32;
+
+std::atomic<bool> g_scripted_split_warned{ false };
+
+void warn_scripted_container_split(Node *p_container) {
+	if (p_container == nullptr) {
+		return;
+	}
+	bool expected = false;
+	if (!g_scripted_split_warned.compare_exchange_strong(expected, true)) {
+		return;
+	}
+	UtilityFunctions::push_warning(String("DSSceneSlicer: slice_scripted_containers is enabled; splitting scripted container \"")
+			+ String(p_container->get_name()) + "[" + p_container->get_class() + "]"
+			+ "\" across attach ticks. Scripts must not assume children exist in _ready() or @onready; guard child lookups or defer wiring until the mount completes. If this scene's scripts are not written for deferred children, leave slice_scripted_containers disabled (the default) so scripted subtrees stay atomic.");
+}
 
 bool is_node_class_name(const String &p_class_name) {
 	if (p_class_name.is_empty()) {
@@ -936,6 +952,9 @@ void DSSceneSlicer::_collect_parked_branches(Node *p_parent, int32_t p_depth) {
 		attach_queue.push_back(entry);
 
 		if (should_recurse) {
+			if (has_script && slice_scripted_containers) {
+				warn_scripted_container_split(child);
+			}
 			_collect_parked_branches(child, p_depth + 1);
 		} else if (staged_reveal) {
 			bool was_visible = false;
@@ -962,7 +981,11 @@ bool DSSceneSlicer::_prepare_attach_from_root(Node *p_target_parent, Node *p_roo
 	reveal_cursor = 0;
 
 	const bool root_has_script = p_root->get_script().get_type() != Variant::NIL;
+	const int32_t root_children_before = p_root->get_child_count(false);
 	if (slice_scripted_containers || !root_has_script) {
+		if (slice_scripted_containers && root_has_script && root_children_before > 0) {
+			warn_scripted_container_split(p_root);
+		}
 		pending = memnew(Node);
 		pending->set_name("DSSceneSlicerPending");
 		_collect_parked_branches(p_root, 1);
