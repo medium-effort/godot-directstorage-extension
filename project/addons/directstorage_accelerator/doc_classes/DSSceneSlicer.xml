@@ -10,6 +10,8 @@
 		3. [constant PHASE_REVEALING]: When [code]staged_reveal[/code] is [code]true[/code], restores visibility on attached leaf branches capped at [member max_reveals_per_tick] per tick after a 1-frame boundary to spread GPU PSO compilation across frames.
 
 		[b]Important lifecycle caveat:[/b] When the scene root itself has an attached script, [DSSceneSlicer] still slices Phase 1 ([constant PHASE_INSTANTIATING]) off-tree, then attaches the root atomically with its children intact by default ([member slice_scripted_containers] = [code]false[/code]) so [code]@onready[/code] and child-dependent [method Node._ready] logic stay valid. Scripted child containers also remain atomic by default. Set [member slice_scripted_containers] = [code]true[/code] only if scripted roots/containers do not depend on children in [method Node._ready]. Tree operations are main-thread only.
+
+		[b]Progressive attach ordering caveat:[/b] Unlike synchronous [method PackedScene.instantiate] followed by [method Node.add_child], phased attachment enters branches across frames. A deferred call scheduled from one branch's [method Node._ready] can run before sibling branches have entered the tree, and [code]_process[/code] / [code]_physics_process[/code] callbacks can run while dependencies are still parked. Game code using [method start] or [method start_from_node] directly must guard shared references or defer initialization until mounting completes. See [code]docs/scene-mounting-and-progressive-attach.md[/code] for the design guide.
 	</description>
 	<tutorials>
 	</tutorials>

@@ -691,6 +691,15 @@ static func warm_scene_pipelines_async(
 ## previous current scene is left in the tree and the caller owns its removal;
 ## set [member DSMountOptions.free_previous_scene] to queue_free it once the
 ## mounted root has become current.
+##
+## [b]Progressive attach ordering:[/b] Unlike [method PackedScene.instantiate]
+## followed by [method Node.add_child], sliced mounting attaches branches across
+## frames. A deferred call scheduled from one branch's [method Node._ready] can
+## run before sibling branches have entered the tree, so code that assumes every
+## branch is present at the first deferred flush (for example a singleton
+## assigned in another branch's _ready) must guard the reference or defer its
+## initialization until this method returns. See
+## [code]docs/scene-mounting-and-progressive-attach.md[/code] for the design guide.
 static func mount_scene_async(
 	parent: Node,
 	packed: PackedScene,
