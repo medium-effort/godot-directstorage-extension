@@ -25,10 +25,13 @@ const COL_ACTION := 2
 ## Hover must settle before the detail panel changes; fast mouse movement
 ## across the tree should not flash unrelated rows in the panel.
 const DETAIL_HOVER_DELAY_SEC := 0.3
+## Ignore tiny synthetic/twitch motion after an Action choice; real movement re-arms hover.
+const HOVER_REARM_DISTANCE_PX := 4.0
 ## ConfirmationDialog modes: the dialog is shared by the restore confirmation and
 ## the "restart the editor" prompt that follows a committed restore.
 const CONFIRM_RESTORE := "restore"
 const CONFIRM_RESTART := "restart"
+const CONFIRM_LOSSY_MIGRATE := "lossy_migrate"
 ## Upper bound for letting the editor's own scan/import settle before restarting.
 const RESTART_SETTLE_TIMEOUT_MS := 30000
 ## Cancel button of the restart prompt: declining the restart reimports in-session.
@@ -39,6 +42,10 @@ const ACTION_LABELS := [
 	"Migrate - VRAM Uncompressed",
 	"Migrate - Normal Map",
 ]
+const ACTION_LABEL_KEEP_DS := "Keep DirectStorage Texture"
+const ACTION_LABEL_REVERT_TEXTURE2D := "Revert to Texture2D"
+const ACTION_LABEL_SWITCH_COMPRESSED := "Switch to VRAM Compressed"
+const ACTION_LABEL_SWITCH_UNCOMPRESSED := "Switch to VRAM Uncompressed"
 
 const PRESET_HINTS := [
 	"Checks >= 16 MiB (safe for load()). Use Scene Prewarm + DSPreloader for 2x-3.5x speedups.",
@@ -69,6 +76,7 @@ const PRESET_HINTS := [
 @onready var _detail_title: Label = %DetailTitle
 @onready var _detail_body: RichTextLabel = %DetailBody
 @onready var _summary_label: Label = %SummaryLabel
+@onready var _coverage_label: Label = %CoverageLabel
 @onready var _auto_delete_check: CheckBox = %AutoDeleteCheck
 
 @onready var _progress_bar: ProgressBar = %ProgressBar
@@ -83,12 +91,15 @@ const PRESET_HINTS := [
 @onready var _confirm_dialog: ConfirmationDialog = %ConfirmDialog
 
 var _plan: Array[Dictionary] = []
+var _embedded_containers: Array[String] = []
+var _backup_sidecar_index: Dictionary = {}
 var _file_items: Array[TreeItem] = []
 var _preset_index := CORE.PRESET_DROP_IN
 var _is_busy := false
 var _pending_restore_zip := ""
 ## Which action the shared confirmation dialog is confirming (CONFIRM_*).
 var _pending_action := CONFIRM_RESTORE
+var _pending_migration_entries: Array[Dictionary] = []
 ## Sources the last restore put back on disk; reimported if the restart is skipped.
 var _restored_sources: Array[String] = []
 var _action_popup: PopupMenu
@@ -102,6 +113,11 @@ var _popup_just_opened_time: int = 0
 var _hover_candidate: TreeItem = null
 var _hover_item: TreeItem = null
 var _hover_elapsed := 0.0
+## After choosing an Action menu item the pointer can still sit over a different
+## row that was hidden behind the popup. Keep hover-to-select off until the mouse
+## actually moves again.
+var _hover_selection_blocked := false
+var _hover_block_mouse_pos := Vector2.ZERO
 var _suppress_item_selected := false
 
 
@@ -233,6 +249,10 @@ func _process(delta: float) -> void:
 
 
 func _update_hover_detail(item: TreeItem, delta: float) -> void:
+	# After an Action popup choice, wait for real mouse movement before hovering
+	# can select a row again.
+	if _hover_selection_blocked:
+		return
 	# While the action popup is open the pointer is over the menu, not the row
 	# the user is editing. Keep the details and selection on that row.
 	if _action_popup != null and _action_popup.visible:
@@ -278,7 +298,7 @@ func _update_detail_panel(item: TreeItem) -> void:
 		var counts := _detail_counts(item)
 		_detail_title.text = path.get_file() if path != "res://" else "res://"
 		_detail_body.text = "Folder: %s\nEligible: %d\nSelected: %d" % [
-			path, int(counts["total"]), int(counts["checked"])
+			_escape_bbcode(path), int(counts["total"]), int(counts["checked"])
 		]
 		return
 
@@ -287,28 +307,90 @@ func _update_detail_panel(item: TreeItem) -> void:
 	var bytes := int(entry.get("estimated_bytes", 0))
 	var eligible := bool(entry.get("eligible", false))
 	var mode := str(entry.get("mode", "skip"))
+	var base_mode := str(entry.get("base_mode", mode))
 	var reason := str(entry.get("detail_reason", entry.get("reason", "")))
 	var lines: Array[String] = []
-	if eligible:
-		lines.append("Recommendation: %s" % CORE.recommendation_note(bytes))
-		lines.append("Action: %s" % item.get_text(COL_ACTION))
+	if base_mode == "up_to_date" or mode == "up_to_date":
+		lines.append("Status: Already using DirectStorage")
+		if item.is_editable(COL_ACTION):
+			lines.append("Action: %s" % _escape_bbcode(item.get_text(COL_ACTION)))
+		if mode == "revert":
+			lines.append("After action: Godot Texture2D importer")
+		_append_format_detail(lines, entry)
+	elif eligible:
+		lines.append("Recommendation: %s" % _escape_bbcode(CORE.recommendation_note(bytes)))
+		lines.append("Action: %s" % _escape_bbcode(item.get_text(COL_ACTION)))
 		if not reason.is_empty():
 			var format_desc := reason.split(" -> ")[0]
-			lines.append("Current format: %s" % format_desc)
+			lines.append("Current format: %s" % _escape_bbcode(format_desc))
+		_append_format_detail(lines, entry)
+		if CORE.is_lossy_lossless_entry(entry):
+			lines.append(_warning_bbcode_line(
+				"Quality risk: Lossy VRAM Compressed (S3TC BC1/BC3). Normal maps, smooth gradients, fine detail, and alpha sprites can visibly degrade; use Action > Migrate - Normal Map, Migrate - VRAM Uncompressed, or Skip for this row."
+			))
+		if CORE.is_possible_detect_normal_map(entry):
+			lines.append(_warning_bbcode_line(
+				"Possible normal map: filename suggests normal data while the sidecar uses Detect; default lossy uses generic BC1. Choose Action > Migrate - Normal Map (BC5), Migrate - VRAM Uncompressed, or Skip."
+			))
 	else:
-		if mode == "up_to_date":
-			lines.append("Status: Already using DirectStorage")
-		else:
-			lines.append("Status: Not eligible for migration")
+		lines.append("Status: Not eligible for migration")
+		_append_format_detail(lines, entry)
 		if not reason.is_empty():
-			lines.append("Reason: %s" % reason)
-	lines.append("Path: %s" % src)
+			lines.append("Reason: %s" % _escape_bbcode(reason))
+	lines.append("Path: %s" % _escape_bbcode(src))
 	var uid := str(entry.get("uid", ""))
 	if not uid.is_empty():
-		lines.append("UID: %s" % uid)
+		lines.append("UID: %s" % _escape_bbcode(uid))
 
 	_detail_title.text = src.get_file()
 	_detail_body.text = "\n".join(PackedStringArray(lines))
+
+
+func _mapped_is_layered(mapped: Dictionary) -> bool:
+	return not mapped.has("compression/mode") and mapped.has("compress/mode")
+
+
+func _mapped_compression_mode(mapped: Dictionary) -> String:
+	if _mapped_is_layered(mapped):
+		var mode := str(mapped.get("compress/mode", "0")).trim_prefix("\"").trim_suffix("\"").strip_edges()
+		if mode == "2":
+			return "0"
+		if mode == "3":
+			return "1"
+		return mode
+	return str(mapped.get("compression/mode", CORE.DS_DEFAULTS.get("compression/mode", "0"))).strip_edges()
+
+
+func _append_format_detail(lines: Array[String], entry: Dictionary) -> void:
+	var mapped: Dictionary = entry.get("mapped_params", {})
+	if mapped.is_empty():
+		return
+	var layered := _mapped_is_layered(mapped)
+	var mode := _mapped_compression_mode(mapped)
+	var high_quality := str(mapped.get("compression/high_quality", CORE.DS_DEFAULTS.get("compression/high_quality", "false"))).strip_edges().to_lower() == "true"
+	var normal_map := str(mapped.get("compress/normal_map", CORE.DS_DEFAULTS.get("compress/normal_map", "0"))).strip_edges() == "1"
+	var color_space := str(mapped.get("compression/color_space", CORE.DS_DEFAULTS.get("compression/color_space", "1"))).strip_edges()
+	var format_desc := "VRAM Uncompressed" if mode == "1" else "VRAM Compressed"
+	if mode != "1" and not layered:
+		if high_quality:
+			format_desc += " (BC7)"
+		elif normal_map:
+			format_desc += " (BC5)"
+		else:
+			format_desc += " (S3TC)"
+	lines.append("DirectStorage format: %s" % format_desc)
+	if layered:
+		return
+	lines.append("Normal map: %s" % ("Enabled" if normal_map else "Disabled"))
+	lines.append("Color space: %s" % ("Linear" if color_space == "0" else "sRGB"))
+
+
+func _escape_bbcode(text: String) -> String:
+	return text.replace("[", "[lb]")
+
+
+func _warning_bbcode_line(text: String) -> String:
+	return "[color=yellow]⚠ %s[/color]" % _escape_bbcode(text)
 
 
 func _on_preset_selected(idx: int) -> void:
@@ -399,8 +481,12 @@ func _on_scan_pressed() -> void:
 		return
 	_log("Scanning project for textures...")
 	_plan = CORE.scan()
+	_embedded_containers = CORE.discover_embedded_texture_containers()
+	_backup_sidecar_index = CORE.build_backup_sidecar_index()
 	_rebuild_tree()
 	_log("Scan finished. Discovered %d textures." % _plan.size())
+	if not _embedded_containers.is_empty():
+		_log("Embedded textures in %d .gltf/.glb container(s) are outside this tool's scope (listed in the coverage report)." % _embedded_containers.size())
 
 
 func _get_folder_icon() -> Texture2D:
@@ -480,17 +566,24 @@ func _rebuild_tree() -> void:
 		var reason: String = entry.get("reason", "")
 		var iver: int = entry.get("importer_version", 0)
 
-		if mode == "up_to_date":
+		if mode == "up_to_date" and str(entry.get("importer", "")) == CORE.LAYERED_IMPORTER:
 			file_item.set_cell_mode(COL_ACTION, TreeItem.CELL_MODE_STRING)
-			file_item.set_text(COL_ACTION, "Up to date (DirectStorage Texture)")
+			file_item.set_text(COL_ACTION, "Up to date (DirectStorage Texture2DArray)")
 			file_item.set_editable(COL_ACTION, false)
 			file_item.set_checked(COL_ASSET, false)
 			file_item.set_editable(COL_ASSET, false)
-			file_item.set_selectable(COL_ASSET, false)
-			var disabled_color := Color(1, 1, 1, 0.4)
-			file_item.set_custom_color(COL_ASSET, disabled_color)
-			file_item.set_custom_color(COL_SIZE, disabled_color)
-			file_item.set_custom_color(COL_ACTION, disabled_color)
+			file_item.set_selectable(COL_ASSET, true)
+		elif mode == "up_to_date":
+			if not entry.has("_up_to_date_mapped_params"):
+				entry["_up_to_date_mapped_params"] = (entry.get("mapped_params", {}) as Dictionary).duplicate(true)
+			file_item.set_cell_mode(COL_ACTION, TreeItem.CELL_MODE_CUSTOM)
+			file_item.set_custom_as_button(COL_ACTION, true)
+			file_item.set_text(COL_ACTION, ACTION_LABEL_KEEP_DS)
+			file_item.set_editable(COL_ACTION, true)
+			file_item.set_tooltip_text(COL_ACTION, "Click to choose action")
+			file_item.set_checked(COL_ASSET, false)
+			file_item.set_editable(COL_ASSET, false)
+			file_item.set_selectable(COL_ASSET, true)
 		else:
 			# Interactive Custom Dropdown Button (CELL_MODE_CUSTOM)
 			file_item.set_cell_mode(COL_ACTION, TreeItem.CELL_MODE_CUSTOM)
@@ -612,14 +705,60 @@ func _propagate_dir_visibility(item: TreeItem) -> bool:
 func _setup_action_popup() -> void:
 	_action_popup = PopupMenu.new()
 	_action_popup.name = "ActionPopupMenu"
-	for i in range(ACTION_LABELS.size()):
-		_action_popup.add_item(ACTION_LABELS[i], i)
 	_action_popup.id_pressed.connect(_on_action_popup_id_pressed)
 	_action_popup.popup_hide.connect(_on_action_popup_hide)
 	add_child(_action_popup)
 
 
+func _populate_action_popup(entry: Dictionary) -> void:
+	if _action_popup == null:
+		return
+	_action_popup.clear()
+	var base_mode := str(entry.get("base_mode", entry.get("mode", "skip")))
+	if base_mode == "up_to_date":
+		_action_popup.add_item(ACTION_LABEL_KEEP_DS, CORE.ACTION_KEEP_DIRECTSTORAGE)
+		var mapped: Dictionary = entry.get("mapped_params", {})
+		if _mapped_compression_mode(mapped) == "1":
+			_action_popup.add_item(ACTION_LABEL_SWITCH_COMPRESSED, CORE.ACTION_VRAM_COMPRESSED)
+		else:
+			_action_popup.add_item(ACTION_LABEL_SWITCH_UNCOMPRESSED, CORE.ACTION_VRAM_UNCOMPRESSED)
+		var backup_info := _revert_backup_info_for_entry(entry)
+		if backup_info.is_empty():
+			_action_popup.add_item(ACTION_LABEL_REVERT_TEXTURE2D + " (no original backup)", CORE.ACTION_REVERT_TEXTURE2D)
+			_action_popup.set_item_disabled(_action_popup.get_item_count() - 1, true)
+		else:
+			_action_popup.add_item(ACTION_LABEL_REVERT_TEXTURE2D, CORE.ACTION_REVERT_TEXTURE2D)
+		return
+	for i in range(ACTION_LABELS.size()):
+		_action_popup.add_item(ACTION_LABELS[i], i)
+
+
+func _revert_backup_info_for_entry(entry: Dictionary) -> Dictionary:
+	var base_mode := str(entry.get("base_mode", entry.get("mode", "skip")))
+	if base_mode != "up_to_date":
+		return {}
+	var src := str(entry.get("source", ""))
+	var info: Dictionary = _backup_sidecar_index.get(src, {})
+	if info.is_empty():
+		return {}
+	var entry_uid := str(entry.get("uid", ""))
+	var backup_uid := str(info.get("uid", ""))
+	if not entry_uid.is_empty() and not backup_uid.is_empty() and entry_uid != backup_uid:
+		return {}
+	return info
+
+
 func _on_tree_gui_input(event: InputEvent) -> void:
+	if event is InputEventMouseMotion:
+		if _hover_selection_blocked:
+			if _action_popup != null and _action_popup.visible:
+				return
+			var mouse_moved := Vector2(DisplayServer.mouse_get_position()).distance_to(_hover_block_mouse_pos) >= HOVER_REARM_DISTANCE_PX
+			if mouse_moved:
+				_hover_selection_blocked = false
+				_hover_candidate = null
+				_hover_elapsed = 0.0
+		return
 	if not (event is InputEventMouseButton):
 		return
 	var mb := event as InputEventMouseButton
@@ -664,6 +803,8 @@ func _toggle_or_open_popup_for_item(item: TreeItem) -> void:
 	var meta: Dictionary = item.get_metadata(0)
 	if meta.get("is_dir", false):
 		return
+	if not item.is_editable(COL_ACTION):
+		return
 
 	# 1. If popup is currently visible:
 	if _action_popup != null and _action_popup.visible:
@@ -700,6 +841,9 @@ func _open_action_popup_for_item(item: TreeItem) -> void:
 
 	# Visually select the item row in the tree
 	item.select(0)
+
+	var entry: Dictionary = meta.get("entry", {})
+	_populate_action_popup(entry)
 
 	_current_editing_item = item
 	_last_closed_item = null
@@ -762,6 +906,10 @@ func _on_action_popup_id_pressed(action_idx: int) -> void:
 	if _current_editing_item == null and _last_closed_item == null:
 		return
 	_popup_action_applied = true
+	_hover_selection_blocked = true
+	_hover_block_mouse_pos = Vector2(DisplayServer.mouse_get_position())
+	_hover_candidate = null
+	_hover_elapsed = 0.0
 	var target_item := _current_editing_item if _current_editing_item != null else _last_closed_item
 	_current_editing_item = null
 	_last_closed_item = null
@@ -799,12 +947,93 @@ func _on_tree_item_edited() -> void:
 			_toggle_or_open_popup_for_item(item)
 
 
+func _remember_up_to_date_params(entry: Dictionary) -> void:
+	if not entry.has("_up_to_date_mapped_params"):
+		entry["_up_to_date_mapped_params"] = (entry.get("mapped_params", {}) as Dictionary).duplicate(true)
+
+
+func _reset_up_to_date_action(item: TreeItem, entry: Dictionary) -> void:
+	var orig: Dictionary = entry.get("_up_to_date_mapped_params", {})
+	if not orig.is_empty():
+		entry["mapped_params"] = orig.duplicate(true)
+	entry["eligible"] = false
+	entry["mode"] = "up_to_date"
+	entry["base_mode"] = "up_to_date"
+	entry["reason_category"] = "up_to_date"
+	entry.erase("detail_reason")
+	entry.erase("revert_zip_path")
+	entry.erase("revert_zip_entry")
+	entry.erase("revert_source_sha256")
+	entry.erase("target_importer")
+	entry.erase("expected_version")
+	item.set_text(COL_ACTION, ACTION_LABEL_KEEP_DS)
+	item.set_checked(0, false)
+	item.set_editable(0, false)
+	item.clear_custom_color(COL_ASSET)
+	item.clear_custom_color(COL_SIZE)
+
+
 func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int) -> void:
+	var base_mode := str(entry.get("base_mode", entry.get("mode", "skip")))
+	if action_idx == CORE.ACTION_KEEP_DIRECTSTORAGE:
+		if base_mode == "up_to_date":
+			_reset_up_to_date_action(item, entry)
+		return
+	if action_idx == CORE.ACTION_REVERT_TEXTURE2D:
+		if base_mode != "up_to_date":
+			return
+		var backup_info := _revert_backup_info_for_entry(entry)
+		if backup_info.is_empty():
+			return
+		_remember_up_to_date_params(entry)
+		var orig: Dictionary = entry.get("_up_to_date_mapped_params", {})
+		if not orig.is_empty():
+			entry["mapped_params"] = orig.duplicate(true)
+		entry["eligible"] = true
+		entry["mode"] = "revert"
+		entry["reason_category"] = "eligible"
+		entry["revert_zip_path"] = str(backup_info.get("zip_res_path", ""))
+		entry["revert_zip_entry"] = str(backup_info.get("zip_entry", ""))
+		entry["revert_source_sha256"] = str(backup_info.get("source_sha256", ""))
+		entry["target_importer"] = str(backup_info.get("importer", "texture"))
+		entry["expected_version"] = int(backup_info.get("importer_version", 0))
+		item.set_text(COL_ACTION, ACTION_LABEL_REVERT_TEXTURE2D)
+		item.set_checked(0, true)
+		item.set_editable(0, true)
+		item.clear_custom_color(COL_ASSET)
+		item.clear_custom_color(COL_SIZE)
+		return
+	if base_mode == "up_to_date":
+		if action_idx != CORE.ACTION_VRAM_COMPRESSED and action_idx != CORE.ACTION_VRAM_UNCOMPRESSED:
+			return
+		_remember_up_to_date_params(entry)
+		var orig: Dictionary = entry.get("_up_to_date_mapped_params", {})
+		var target_mode := "0" if action_idx == CORE.ACTION_VRAM_COMPRESSED else "1"
+		if _mapped_compression_mode(orig) == target_mode:
+			_reset_up_to_date_action(item, entry)
+			return
+		var mapped: Dictionary = orig.duplicate(true) if not orig.is_empty() else (entry.get("mapped_params", {}) as Dictionary).duplicate(true)
+		mapped["compression/mode"] = target_mode
+		mapped["compression/high_quality"] = "false"
+		entry["eligible"] = true
+		entry["mode"] = "upgrade"
+		entry["reason_category"] = "eligible"
+		entry["mapped_params"] = mapped
+		entry["base_mode"] = "up_to_date"
+		item.set_text(COL_ACTION, ACTION_LABEL_SWITCH_COMPRESSED if target_mode == "0" else ACTION_LABEL_SWITCH_UNCOMPRESSED)
+		item.set_checked(0, true)
+		item.set_editable(0, true)
+		item.clear_custom_color(COL_ASSET)
+		item.clear_custom_color(COL_SIZE)
+		return
+	if action_idx < 0 or action_idx >= ACTION_LABELS.size():
+		return
 	item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
 	match action_idx:
 		CORE.ACTION_SKIP: # Skip (Keep Texture2D)
 			entry["eligible"] = false
 			entry["mode"] = "skip"
+			entry["reason_category"] = "skipped_by_user"
 			item.set_checked(0, false)
 			item.set_editable(0, false)
 			entry["detail_reason"] = "Skipped by user (kept on default texture importer)"
@@ -815,6 +1044,7 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 		CORE.ACTION_VRAM_COMPRESSED: # Migrate: VRAM Compressed
 			entry["eligible"] = true
 			entry["mode"] = CORE.action_mode_for_entry(entry, CORE.ACTION_VRAM_COMPRESSED)
+			entry["reason_category"] = "eligible"
 			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_VRAM_COMPRESSED)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
@@ -825,6 +1055,7 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 		CORE.ACTION_VRAM_UNCOMPRESSED: # Migrate: VRAM Uncompressed
 			entry["eligible"] = true
 			entry["mode"] = CORE.action_mode_for_entry(entry, CORE.ACTION_VRAM_UNCOMPRESSED)
+			entry["reason_category"] = "eligible"
 			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_VRAM_UNCOMPRESSED)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
@@ -835,7 +1066,11 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 		CORE.ACTION_NORMAL_MAP: # Migrate: Normal Map
 			entry["eligible"] = true
 			entry["mode"] = CORE.action_mode_for_entry(entry, CORE.ACTION_NORMAL_MAP)
-			entry["mapped_params"] = CORE.action_mapped_params(CORE.ACTION_NORMAL_MAP)
+			entry["reason_category"] = "eligible"
+			entry["mapped_params"] = CORE.action_mapped_params(
+				CORE.ACTION_NORMAL_MAP,
+				entry.get("mapped_params", {})
+			)
 			item.set_checked(0, true)
 			item.set_editable(0, true)
 			entry["detail_reason"] = "Normal Map -> compress/normal_map=1, compression/color_space=0"
@@ -983,7 +1218,165 @@ func _update_summary_and_actions() -> void:
 	]
 	_migrate_button.text = "Migrate Selected (%d)" % selected_count
 	_migrate_button.disabled = (_is_busy or selected_count == 0)
+	var selected_entries := _get_checked_entries()
+	var coverage := CORE.build_coverage_report(
+		_plan,
+		selected_entries,
+		_embedded_containers,
+		CORE.DEFAULT_LOSSLESS_POLICY
+	)
+	var coverage_summary := _format_coverage_summary(coverage)
+	var review := CORE.lossy_review_summary(selected_entries, CORE.DEFAULT_LOSSLESS_POLICY)
+	if int(review.get("lossy_lossless_count", 0)) > 0:
+		coverage_summary += " | Lossy S3TC: review normal maps/gradients/alpha sprites"
+	_coverage_label.text = coverage_summary
 	_update_detail_panel(_asset_tree.get_selected())
+
+
+func _format_coverage_summary(report: Dictionary) -> String:
+	var total_bytes := int(report.get("total_bytes", 0))
+	var migrated_bytes := int(report.get("migrated_bytes", 0))
+	var embedded: Dictionary = report.get("embedded_containers", {})
+	var vram_bytes := int(report.get("projected_vram_delta_bytes", 0))
+	var vram_compressed_bytes := int(report.get("projected_vram_compressed_bytes", 0))
+	var summary := "Coverage: %d/%d selected (%s / %s) | Skipped: %d" % [
+		int(report.get("migrated_count", 0)),
+		int(report.get("total_discovered", 0)),
+		CORE._format_bytes(migrated_bytes),
+		CORE._format_bytes(total_bytes),
+		int(report.get("skipped_count", 0)),
+	]
+	if vram_compressed_bytes != vram_bytes:
+		summary += " | Lossless VRAM after migration: %s (%s if compressed)" % [
+			CORE._format_bytes(vram_bytes),
+			CORE._format_bytes(vram_compressed_bytes),
+		]
+	var embedded_count := int(embedded.get("count", 0))
+	if embedded_count > 0:
+		summary += " | Embedded .gltf/.glb: %d" % embedded_count
+	return summary
+
+
+func _format_coverage_lines(report: Dictionary) -> Array[String]:
+	var lines: Array[String] = []
+	var total_bytes := int(report.get("total_bytes", 0))
+	var migrated_bytes := int(report.get("migrated_bytes", 0))
+	var ratio_pct := float(report.get("migrated_ratio", 0.0)) * 100.0
+	lines.append("Coverage: %d/%d textures migrated (%s / %s, %.1f%%)." % [
+		int(report.get("migrated_count", 0)),
+		int(report.get("total_discovered", 0)),
+		CORE._format_bytes(migrated_bytes),
+		CORE._format_bytes(total_bytes),
+		ratio_pct,
+	])
+	lines.append("Already DirectStorage: %d (%s). Skipped/unselected: %d (%s)." % [
+		int(report.get("already_directstorage_count", 0)),
+		CORE._format_bytes(int(report.get("already_directstorage_bytes", 0))),
+		int(report.get("skipped_count", 0)),
+		CORE._format_bytes(int(report.get("skipped_bytes", 0))),
+	])
+
+	var by_reason: Dictionary = report.get("skipped_by_reason", {})
+	if not by_reason.is_empty():
+		lines.append("Skipped by reason:")
+		var reason_keys := by_reason.keys()
+		reason_keys.sort()
+		for key in reason_keys:
+			var bucket: Dictionary = by_reason[key]
+			lines.append("  - %s: %d (%s)" % [
+				_format_skip_category(str(key)),
+				int(bucket.get("count", 0)),
+				CORE._format_bytes(int(bucket.get("bytes", 0))),
+			])
+
+	var largest: Array = report.get("largest_skipped", [])
+	if not largest.is_empty():
+		lines.append("Largest skipped/unselected entries:")
+		for item in largest:
+			if item is Dictionary:
+				lines.append("  - %s (%s) [%s]: %s" % [
+					str(item.get("source", "")),
+					CORE._format_bytes(int(item.get("estimated_bytes", 0))),
+					_format_skip_category(str(item.get("reason_category", ""))),
+					str(item.get("reason", "")),
+				])
+
+	var embedded: Dictionary = report.get("embedded_containers", {})
+	var embedded_files: Array = embedded.get("files", [])
+	var embedded_count := int(embedded.get("count", embedded_files.size()))
+	if embedded_count > 0:
+		lines.append("Embedded textures in %d .gltf/.glb container(s) are not migrated by this tool:" % embedded_count)
+		var shown := mini(embedded_files.size(), 10)
+		for i in shown:
+			lines.append("  - %s" % str(embedded_files[i]))
+		if embedded_files.size() > shown:
+			lines.append("  - ... and %d more" % (embedded_files.size() - shown))
+
+	var vram_delta := int(report.get("projected_vram_delta_bytes", 0))
+	var vram_compressed := int(report.get("projected_vram_compressed_bytes", 0))
+	if vram_compressed != vram_delta:
+		lines.append("Estimated VRAM for migrated lossless textures: %s." % CORE._format_bytes(vram_delta))
+		lines.append("If all selected lossless textures use Migrate - VRAM Compressed: about %s." % CORE._format_bytes(vram_compressed))
+		lines.append("This is those textures' total GPU memory after migration, not a before/after change.")
+	if vram_delta >= 256 * 1024 * 1024:
+		var warning := "High VRAM estimate: migrated lossless textures use about %s" % CORE._format_bytes(vram_delta)
+		if vram_compressed != vram_delta:
+			warning += " (%s if compressed)" % CORE._format_bytes(vram_compressed)
+		warning += ". Test a small subset on a 4 GB card or use per-row Migrate - VRAM Compressed / Skip."
+		lines.append(warning)
+	return lines
+
+
+func _format_skip_category(category: String) -> String:
+	match category:
+		"eligible_unselected":
+			return "Eligible, not selected"
+		"skipped_by_user":
+			return "Skipped by user"
+		"lossless_skipped_only_lossy":
+			return "Lossless kept on .ctex"
+		"lossless_too_small":
+			return "Lossless too small"
+		"lossless_ui_excluded":
+			return "Lossless in UI/icon path"
+		"promoted_lossless_uncompressed":
+			return "Lossless to VRAM Uncompressed"
+		"promoted_lossless_compressed":
+			return "Lossless to VRAM Compressed"
+		"missing_sidecar":
+			return "Missing .import file"
+		"unreadable_sidecar":
+			return "Unreadable .import file"
+		"unsupported_codec":
+			return "Unsupported compression mode"
+		"dds_incompatible":
+			return "Unsupported DDS"
+		"unsupported_source":
+			return "Unsupported source"
+		"unknown":
+			return "Unknown"
+		_:
+			return category.replace("_", " ").capitalize()
+
+
+func _format_lossy_migration_warning(review: Dictionary) -> String:
+	var count := int(review.get("lossy_lossless_count", 0))
+	var bytes := int(review.get("lossy_lossless_bytes", 0))
+	var savings := int(review.get("estimated_vram_savings_bytes", 0))
+	var normal_count := int(review.get("possible_normal_map_count", 0))
+	var normal_bytes := int(review.get("possible_normal_map_bytes", 0))
+	var text := "About to migrate %d Lossless texture(s) (%s) to lossy VRAM Compressed.\n\n" % [
+		count, CORE._format_bytes(bytes)
+	]
+	text += "Estimated VRAM saving vs VRAM Uncompressed: about %s (estimate).\n" % CORE._format_bytes(savings)
+	if normal_count > 0:
+		text += "Possible normal maps (filename suggests a normal map) still on Detect/generic BC1: %d (%s). Consider Action > Migrate - Normal Map (BC5), Migrate - VRAM Uncompressed, or Skip.\n" % [
+			normal_count, CORE._format_bytes(normal_bytes)
+		]
+	else:
+		text += "No filename-identified normal-map risks were found; still review normal maps manually.\n"
+	text += "\nS3TC BC1/BC3 is lossy. Normal maps, smooth gradients, fine grain, and alpha sprites may show visible degradation.\n\nContinue with lossy migration?"
+	return text
 
 
 # ==============================================================================
@@ -1008,10 +1401,33 @@ func _set_busy(busy: bool) -> void:
 
 
 func _on_migrate_pressed() -> void:
+	if _is_busy:
+		return
 	var selected := _get_checked_entries()
 	if selected.is_empty():
 		return
 
+	var fs := EditorInterface.get_resource_filesystem()
+	if fs != null and fs.is_scanning():
+		_log("[WARN] Cannot start migration: EditorFileSystem is currently scanning. Please wait and retry.")
+		return
+
+	var review := CORE.lossy_review_summary(selected, CORE.DEFAULT_LOSSLESS_POLICY)
+	if int(review.get("lossy_lossless_count", 0)) > 0:
+		_pending_action = CONFIRM_LOSSY_MIGRATE
+		_pending_migration_entries = selected
+		_confirm_dialog.ok_button_text = "Migrate Lossy"
+		_confirm_dialog.cancel_button_text = "Cancel"
+		_confirm_dialog.dialog_text = _format_lossy_migration_warning(review)
+		_confirm_dialog.popup_centered()
+		return
+
+	_start_migration(selected)
+
+
+func _start_migration(selected: Array[Dictionary]) -> void:
+	if _is_busy or selected.is_empty():
+		return
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null and fs.is_scanning():
 		_log("[WARN] Cannot start migration: EditorFileSystem is currently scanning. Please wait and retry.")
@@ -1036,8 +1452,11 @@ func _on_migrate_pressed() -> void:
 
 	# 2. Mutate .import files
 	_log("Step 2/5: Rewriting .import sidecars (preserving exact UIDs)...")
-	var apply_res: Dictionary = CORE.apply_migration(selected)
+	var apply_res: Dictionary = CORE.apply_migration(selected, _plan, CORE.DEFAULT_LOSSLESS_POLICY)
 	var to_reimport: Array[String] = apply_res.get("reimport_sources", [])
+	if apply_res.has("coverage"):
+		for coverage_line in _format_coverage_lines(apply_res.get("coverage", {})):
+			_log(coverage_line)
 	if not bool(apply_res.get("ok", false)):
 		for f in apply_res.get("failed", []):
 			_log("[WARN] %s: %s" % [f.get("source", "").get_file(), f.get("error", "")])
@@ -1075,7 +1494,7 @@ func _on_migrate_pressed() -> void:
 			await get_tree().process_frame
 
 	# 5. Verify post-reimport state
-	_log("Step 4/5: Verifying DirectStorage artifacts and headers...")
+	_log("Step 4/5: Verifying migration results and artifacts...")
 	var verify_results := CORE.verify_migration(selected)
 	var verified_entries: Array = []
 	for v in verify_results:
@@ -1088,15 +1507,18 @@ func _on_migrate_pressed() -> void:
 	_progress_bar.value = 85.0
 	await get_tree().process_frame
 
-	# 6. Cleanup replaced .ctex artifacts (verified entries only; live .dstex are never touched)
+	# 6. Cleanup replaced artifacts (verified entries only; live artifacts are preserved)
 	if _auto_delete_check.button_pressed and not verified_entries.is_empty():
 		var to_clean := CORE.filter_verified_entries(selected, verify_results)
-		_log("Step 5/5: Deleting replaced .ctex cache from .godot/imported/...")
+		_log("Step 5/5: Deleting replaced texture cache artifacts from .godot/imported/...")
 		var del_results := CORE.cleanup_old_artifacts(to_clean)
 		var total_deleted := 0
 		for d in del_results:
 			total_deleted += d.get("deleted", []).size()
-		_log("Cleaned up %d obsolete .ctex cache files." % total_deleted)
+		var reverted_del := CORE.cleanup_reverted_artifacts(to_clean)
+		for d in reverted_del:
+			total_deleted += d.get("deleted", []).size()
+		_log("Cleaned up %d obsolete cache files." % total_deleted)
 
 	var failed_count := selected.size() - verified_entries.size()
 	_progress_bar.value = 100.0
@@ -1127,6 +1549,7 @@ func _on_restore_pressed() -> void:
 	# Default to latest backup
 	_pending_restore_zip = backups[0]
 	_pending_action = CONFIRM_RESTORE
+	_confirm_dialog.ok_button_text = "OK"
 	_confirm_dialog.cancel_button_text = "Cancel"
 	_confirm_dialog.dialog_text = "Restore original .import files and remove generated .dstex textures from latest backup?\n\nBackup file:\n%s" % _pending_restore_zip
 	_confirm_dialog.popup_centered()
@@ -1135,6 +1558,7 @@ func _on_restore_pressed() -> void:
 func _on_restore_file_selected(path: String) -> void:
 	_pending_restore_zip = path
 	_pending_action = CONFIRM_RESTORE
+	_confirm_dialog.ok_button_text = "OK"
 	_confirm_dialog.cancel_button_text = "Cancel"
 	_confirm_dialog.dialog_text = "Restore original .import files and remove generated .dstex textures from:\n\n%s" % _pending_restore_zip
 	_confirm_dialog.popup_centered()
@@ -1143,12 +1567,20 @@ func _on_restore_file_selected(path: String) -> void:
 func _on_confirm_dialog_confirmed() -> void:
 	if _pending_action == CONFIRM_RESTART:
 		_pending_action = ""
+		_confirm_dialog.ok_button_text = "OK"
 		_log("Asking the editor to reload the project (confirm its own prompt if it appears)...")
 		# This tool is an exclusive window: an editor confirmation popped while it
 		# is still visible can end up unreachable behind it (that is why the editor
 		# appeared not to restart). Hide first, then ask on the next idle frame.
 		hide()
 		_request_editor_restart.call_deferred()
+		return
+	if _pending_action == CONFIRM_LOSSY_MIGRATE:
+		_pending_action = ""
+		_confirm_dialog.ok_button_text = "OK"
+		var pending: Array[Dictionary] = _pending_migration_entries
+		_pending_migration_entries = []
+		_start_migration(pending)
 		return
 	_begin_restore()
 
@@ -1228,6 +1660,7 @@ func _begin_restore() -> void:
 ## editor start still reimports them, so the restore is already committed.
 func _prompt_restart(restored_count: int) -> void:
 	_pending_action = CONFIRM_RESTART
+	_confirm_dialog.ok_button_text = "OK"
 	_confirm_dialog.dialog_text = (
 		"Restored %d .import file(s).\n\n"
 		+ "The editor must restart so Godot reimports the restored textures; the startup scan does this automatically. "
@@ -1245,6 +1678,12 @@ func _prompt_restart(restored_count: int) -> void:
 ## so the project is unusable (e.g. running the game fails on every missing texture)
 ## until a reimport. Cancelling therefore reimports in this session.
 func _on_confirm_dialog_canceled() -> void:
+	if _pending_action == CONFIRM_LOSSY_MIGRATE:
+		_pending_action = ""
+		_pending_migration_entries = []
+		_confirm_dialog.ok_button_text = "OK"
+		_confirm_dialog.cancel_button_text = "Cancel"
+		return
 	if _pending_action != CONFIRM_RESTART:
 		_pending_action = CONFIRM_RESTORE
 		_confirm_dialog.cancel_button_text = "Cancel"

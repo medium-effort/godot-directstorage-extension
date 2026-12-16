@@ -58,14 +58,30 @@ const ACTION_SKIP := 0
 const ACTION_VRAM_COMPRESSED := 1
 const ACTION_VRAM_UNCOMPRESSED := 2
 const ACTION_NORMAL_MAP := 3
+const ACTION_REVERT_TEXTURE2D := 4
+const ACTION_KEEP_DIRECTSTORAGE := 5
 
 ## Selection presets are checkbox defaults only. They never change importer
 ## parameters, and small textures stay eligible and manually checkable.
 const PRESET_DROP_IN := 0
 const PRESET_SCENE_PREWARM := 1
 const PRESET_ALL_ELIGIBLE := 2
+
+## Lossless policy controls eligibility and target mapping for medium Lossless
+## (compress/mode=0) textures in [TIER_MEDIUM_BYTES, TIER_LARGE_BYTES).
+const LOSSLESS_POLICY_ONLY_LOSSY := 0
+const LOSSLESS_POLICY_MIGRATE_LOSSLESS := 1
+const LOSSLESS_POLICY_LOSSLESS_TO_LOSSY := 2
+const DEFAULT_LOSSLESS_POLICY := LOSSLESS_POLICY_ONLY_LOSSY
+const UI_PATH_SEGMENTS := ["ui", "gui", "icons", "menu", "menus", "hud", "user_interface"]
+const NORMAL_MAP_NAME_TOKENS := ["normal", "normals", "normalmap", "nrm"]
 const TIER_LARGE_BYTES := 16 * 1024 * 1024
 const TIER_MEDIUM_BYTES := 512 * 1024
+
+## Coverage report contract.
+const COVERAGE_SCHEMA := 1
+const COVERAGE_MAX_LARGEST_SKIPPED := 10
+const EMBEDDED_TEXTURE_CONTAINER_EXTS := ["gltf", "glb"]
 
 ## First 4 bytes of a readable .dstex file ("DTEX").
 const DSTEX_MAGIC := [0x44, 0x54, 0x45, 0x58]
@@ -75,15 +91,19 @@ const DSTEX_MAGIC := [0x44, 0x54, 0x45, 0x58]
 ## so an unknown suffix is left on disk (fails closed).
 const CLEANUP_SUFFIXES := [".ctex", ".md5"]
 
-const DS_DEFAULTS := {
-	"compression/mode": "0",
-	"compression/high_quality": "false",
-	"compression/color_space": "1",
-	"compress/normal_map": "0",
-	"compress/channel_pack": "0",
-	"compression/gdeflate_level": "1",
-	"compatibility/as_image_texture": "false",
-}
+static var DS_DEFAULTS: Dictionary = _build_ds_defaults()
+
+
+static func _build_ds_defaults() -> Dictionary:
+	return {
+		"compression/mode": "0",
+		"compression/high_quality": "false",
+		"compression/color_space": "1",
+		"compress/normal_map": "0",
+		"compress/channel_pack": "0",
+		"compression/gdeflate_level": str(IMPORTER.DEFAULT_GDEFLATE_LEVEL),
+		"compatibility/as_image_texture": "false",
+	}
 
 
 # ==============================================================================
@@ -316,7 +336,13 @@ static func _existing_ds_params(cp: ConfigFile) -> Dictionary:
 ## Returns [mapped_dict_or_null, reason_string, is_eligible_bool].
 ## Large Lossless textures (>= TIER_LARGE_BYTES) are promoted to DirectStorage
 ## Uncompressed so 2D/mobile projects can stream heavy assets without BC7 padding.
-static func map_texture_params(params: Dictionary, estimated_bytes: int = 0) -> Array:
+## Medium Lossless textures become eligible only under an opt-in lossless policy.
+static func map_texture_params(
+		params: Dictionary,
+		estimated_bytes: int = 0,
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY,
+		src_res: String = ""
+) -> Array:
 	var mode := str(params.get("compress/mode", "2")).strip_edges()
 	var mapped := DS_DEFAULTS.duplicate()
 
@@ -346,6 +372,17 @@ static func map_texture_params(params: Dictionary, estimated_bytes: int = 0) -> 
 			mapped["compression/mode"] = "1"
 			mapped["compression/high_quality"] = "false"
 			return [mapped, "Large Lossless (>= 16 MiB) -> DirectStorage Uncompressed", true]
+		if lossless_policy in [LOSSLESS_POLICY_MIGRATE_LOSSLESS, LOSSLESS_POLICY_LOSSLESS_TO_LOSSY]:
+			if estimated_bytes < TIER_MEDIUM_BYTES:
+				return [null, "Lossless below 512 KiB - kept on .ctex (override via Action)", false]
+			if is_ui_asset_path(src_res):
+				return [null, "Lossless in UI/icon path - kept on .ctex (override via Action)", false]
+			mapped["compression/high_quality"] = "false"
+			if lossless_policy == LOSSLESS_POLICY_MIGRATE_LOSSLESS:
+				mapped["compression/mode"] = "1"
+				return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage Uncompressed", true]
+			mapped["compression/mode"] = "0"
+			return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage VRAM Compressed (lossy)", true]
 		return [null, "Small/medium Lossless (< 16 MiB) - better kept on .ctex (override via Action)", false]
 	elif mode in ["1", "4"]:
 		var mode_name := "Lossy" if mode == "1" else "Basis Universal"
@@ -421,12 +458,18 @@ static func map_dds_params(params: Dictionary, compat: Dictionary) -> Array:
 ## Import parameters one migration action actually decides. A delta, not a full preset: the adopt
 ## path merges it over DS_DEFAULTS itself, while the upgrade path rewrites only these keys and keeps
 ## every other [params] line (gdeflate_level, as_image_texture, mipmaps/*, process/*) intact.
-static func action_mapped_params(action: int) -> Dictionary:
+## For ACTION_NORMAL_MAP, base_mapped carries the row's current compression target so switching to
+## Normal Map does not silently drop a lossless policy's VRAM Uncompressed/Compressed choice.
+static func action_mapped_params(action: int, base_mapped: Dictionary = {}) -> Dictionary:
 	match action:
 		ACTION_VRAM_UNCOMPRESSED:
 			return {"compression/mode": "1", "compression/high_quality": "false"}
 		ACTION_NORMAL_MAP:
-			return _color_options(true, true)
+			var opts := _color_options(true, true)
+			if not base_mapped.is_empty():
+				opts["compression/mode"] = str(base_mapped.get("compression/mode", DS_DEFAULTS["compression/mode"]))
+				opts["compression/high_quality"] = str(base_mapped.get("compression/high_quality", DS_DEFAULTS["compression/high_quality"]))
+			return opts
 		ACTION_VRAM_COMPRESSED:
 			return {"compression/mode": "0", "compression/high_quality": "false"}
 		_:
@@ -449,9 +492,227 @@ static func action_mode_for_entry(entry: Dictionary, action: int) -> String:
 	if action == ACTION_SKIP:
 		return "skip"
 	var base := str(entry.get("base_mode", entry.get("mode", "adopt")))
-	if base == "upgrade" or base == "repair":
+	if base == "upgrade" or base == "repair" or base == "up_to_date":
 		return "upgrade"
 	return "adopt"
+
+
+static func lossless_policy_name(lossless_policy: int) -> String:
+	match lossless_policy:
+		LOSSLESS_POLICY_MIGRATE_LOSSLESS:
+			return "migrate_lossless"
+		LOSSLESS_POLICY_LOSSLESS_TO_LOSSY:
+			return "lossless_to_lossy"
+		_:
+			return "only_lossy"
+
+
+## True when a path segment under res:// matches the UI/icon heuristic, or the
+## basename is a launcher-style icon name (icon, icon_*, icon-*). Matching is
+## segment-based and case-insensitive so "build/" does not match "ui".
+static func is_ui_asset_path(src_res: String) -> bool:
+	var normalized := src_res.replace("\\", "/").to_lower()
+	if normalized.begins_with("res://"):
+		normalized = normalized.trim_prefix("res://")
+	var segments := normalized.split("/", false)
+	for segment in segments:
+		if segment in UI_PATH_SEGMENTS:
+			return true
+	if not segments.is_empty():
+		var stem := segments[segments.size() - 1].get_basename()
+		if stem == "icon" or stem.begins_with("icon_") or stem.begins_with("icon-"):
+			return true
+	return false
+
+
+## Filename heuristic only: tokenizes separators so "camping_table-normal" and
+## "cliff_normal_01" match while "iconography" or "abnormal" do not.
+static func is_probable_normal_map_name(src_res: String) -> bool:
+	var stem := src_res.get_file().get_basename().to_lower()
+	var normalized := stem.replace("-", "_").replace(".", "_").replace(" ", "_")
+	for token in normalized.split("_", false):
+		if token in NORMAL_MAP_NAME_TOKENS:
+			return true
+	return false
+
+
+## True when a selected eligible entry came from a Lossless source (compress/mode=0)
+## but is currently mapped to lossy VRAM Compressed (compression/mode=0).
+static func is_lossy_lossless_entry(entry: Dictionary) -> bool:
+	if not bool(entry.get("eligible", false)):
+		return false
+	if not entry.has("_lossless_params"):
+		return false
+	var source_params: Dictionary = entry.get("_lossless_params", {})
+	if str(source_params.get("compress/mode", "2")).strip_edges() != "0":
+		return false
+	var mapped: Dictionary = entry.get("mapped_params", {})
+	return str(mapped.get("compression/mode", "0")).strip_edges() == "0"
+
+
+## Advisory risk marker: a Lossless texture that is still on the lossy path, has a
+## Detect (0) normal-map source setting, and has a normal-like filename. Switching
+## the row to Action > Migrate - Normal Map sets mapped compress/normal_map=1 and
+## clears this marker because that uses the normal-map (BC5) specialization.
+static func is_possible_detect_normal_map(entry: Dictionary) -> bool:
+	if not is_lossy_lossless_entry(entry):
+		return false
+	var source_params: Dictionary = entry.get("_lossless_params", {})
+	if str(source_params.get("compress/normal_map", "0")).strip_edges() != "0":
+		return false
+	var mapped: Dictionary = entry.get("mapped_params", {})
+	if str(mapped.get("compress/normal_map", "0")).strip_edges() == "1":
+		return false
+	return is_probable_normal_map_name(str(entry.get("source", "")))
+
+
+static func _projected_vram_delta_for_entry(entry: Dictionary) -> int:
+	var bytes := int(entry.get("estimated_bytes", 0))
+	var mapped: Dictionary = entry.get("mapped_params", {})
+	if str(mapped.get("compression/mode", "0")).strip_edges() == "1":
+		return bytes
+	if str(mapped.get("compression/high_quality", "false")).strip_edges().to_lower() == "true":
+		return int(bytes / 4)
+	return int(bytes / 8)
+
+
+## Summarizes lossy-conversion risk for the currently selected Lossless entries
+## from their effective mapped_params, including explicit per-row overrides under
+## other policies. Entries mapped to VRAM Uncompressed add nothing.
+static func lossy_review_summary(
+		selected_entries: Array,
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY
+) -> Dictionary:
+	var out := {
+		"lossless_policy": lossless_policy_name(lossless_policy),
+		"lossy_lossless_count": 0,
+		"lossy_lossless_bytes": 0,
+		"possible_normal_map_count": 0,
+		"possible_normal_map_bytes": 0,
+		"estimated_vram_savings_bytes": 0,
+	}
+	for raw in selected_entries:
+		if not raw is Dictionary:
+			continue
+		var entry: Dictionary = raw
+		if not is_lossy_lossless_entry(entry):
+			continue
+		var bytes := int(entry.get("estimated_bytes", 0))
+		out["lossy_lossless_count"] = int(out["lossy_lossless_count"]) + 1
+		out["lossy_lossless_bytes"] = int(out["lossy_lossless_bytes"]) + bytes
+		if is_possible_detect_normal_map(entry):
+			out["possible_normal_map_count"] = int(out["possible_normal_map_count"]) + 1
+			out["possible_normal_map_bytes"] = int(out["possible_normal_map_bytes"]) + bytes
+		var saved := maxi(0, bytes - _projected_vram_delta_for_entry(entry))
+		out["estimated_vram_savings_bytes"] = int(out["estimated_vram_savings_bytes"]) + saved
+	return out
+
+
+static func _lossless_reason_category(
+		lossless_policy: int,
+		bytes: int,
+		src_res: String,
+		eligible: bool
+) -> String:
+	if bytes >= TIER_LARGE_BYTES:
+		return "large_lossless_uncompressed" if eligible else "lossless_skipped_only_lossy"
+	if eligible:
+		if lossless_policy == LOSSLESS_POLICY_MIGRATE_LOSSLESS:
+			return "promoted_lossless_uncompressed"
+		return "promoted_lossless_compressed"
+	if lossless_policy == LOSSLESS_POLICY_ONLY_LOSSY:
+		return "lossless_skipped_only_lossy"
+	if bytes < TIER_MEDIUM_BYTES:
+		return "lossless_too_small"
+	if is_ui_asset_path(src_res):
+		return "lossless_ui_excluded"
+	return "lossless_skipped_only_lossy"
+
+
+static func _apply_lossless_mapping(
+		out: Dictionary,
+		lossless_params: Dictionary,
+		bytes: int,
+		lossless_policy: int,
+		src_res: String,
+		force: bool,
+		options: Dictionary
+) -> void:
+	var map_policy := lossless_policy
+	var map_bytes := bytes
+	var map_src := src_res
+	if force:
+		# Explicit overrides bypass the floor/UI gate but still honor the chosen policy
+		# or an explicit target format for medium lossless rows.
+		map_bytes = maxi(bytes, TIER_MEDIUM_BYTES)
+		map_src = ""
+		var target := str(options.get("lossless_target", "")).strip_edges().to_lower()
+		if bytes < TIER_LARGE_BYTES:
+			if target == "uncompressed":
+				map_policy = LOSSLESS_POLICY_MIGRATE_LOSSLESS
+			elif target == "compressed":
+				map_policy = LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+			elif map_policy == LOSSLESS_POLICY_ONLY_LOSSY:
+				map_policy = LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	var lres := map_texture_params(lossless_params, map_bytes, map_policy, map_src)
+	var eligible := bool(lres[2])
+	out["mode"] = "adopt" if eligible else "skip"
+	out["base_mode"] = "adopt" if eligible else "skip"
+	out["eligible"] = eligible
+	out["reason"] = str(lres[1])
+	if eligible and lres[0] is Dictionary:
+		out["mapped_params"] = lres[0]
+	else:
+		out["mapped_params"] = {}
+	out["reason_category"] = _lossless_reason_category(map_policy, bytes, src_res, eligible)
+	out["lossless_policy"] = lossless_policy_name(lossless_policy)
+
+
+## Returns an effective entry copy under a lossless policy without touching the
+## scanned base entry. `options` accepts:
+## - explicit_sources: Array/PackedStringArray of source paths to force-promote
+## - force: true to force-promote the entry itself
+## - lossless_target: "compressed" or "uncompressed" for forced entries
+static func resolve_entry_for_policy(
+		entry: Dictionary,
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY,
+		options: Dictionary = {}
+) -> Dictionary:
+	var out: Dictionary = entry.duplicate(true)
+	if not out.has("_lossless_params"):
+		out["lossless_policy"] = lossless_policy_name(lossless_policy)
+		return out
+	var src_res := str(out.get("source", ""))
+	var force := bool(options.get("force", false))
+	if not force:
+		var explicit_sources: Variant = options.get("explicit_sources", [])
+		if explicit_sources is Array and explicit_sources.has(src_res):
+			force = true
+		elif explicit_sources is PackedStringArray and explicit_sources.has(src_res):
+			force = true
+	var lossless_params: Dictionary = out.get("_lossless_params", {})
+	_apply_lossless_mapping(
+		out,
+		lossless_params,
+		int(out.get("estimated_bytes", 0)),
+		lossless_policy,
+		src_res,
+		force,
+		options
+	)
+	return out
+
+
+static func resolve_plan_for_policy(
+		plan: Array,
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY,
+		options: Dictionary = {}
+) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for entry in plan:
+		if entry is Dictionary:
+			out.append(resolve_entry_for_policy(entry, lossless_policy, options))
+	return out
 
 
 # ==============================================================================
@@ -577,7 +838,7 @@ static func _import_value_to_string(p_value: Variant) -> String:
 ## Scans the project from res:// and classifies every supported image file.
 ## Returns an array of entry dictionaries sorted alphabetically by source path.
 ## Each entry carries estimated_bytes for the selection presets and tier notes.
-static func scan(excludes: Array = []) -> Array[Dictionary]:
+static func scan(excludes: Array = [], lossless_policy: int = DEFAULT_LOSSLESS_POLICY) -> Array[Dictionary]:
 	var plan: Array[Dictionary] = []
 	_walk_dir("res://", excludes, plan)
 
@@ -598,14 +859,22 @@ static func scan(excludes: Array = []) -> Array[Dictionary]:
 			dirty = true
 		if entry.has("_lossless_params"):
 			var lparams: Dictionary = entry["_lossless_params"]
-			entry.erase("_lossless_params")
-			var lres := map_texture_params(lparams, int(entry["estimated_bytes"]))
+			var lbytes := int(entry["estimated_bytes"])
+			var lres := map_texture_params(lparams, lbytes, lossless_policy, src)
+			entry["lossless_policy"] = lossless_policy_name(lossless_policy)
 			if bool(lres[2]):
 				entry["mode"] = "adopt"
 				entry["base_mode"] = "adopt"
 				entry["eligible"] = true
 				entry["reason"] = str(lres[1])
 				entry["mapped_params"] = lres[0]
+			else:
+				entry["mode"] = "skip"
+				entry["base_mode"] = "skip"
+				entry["eligible"] = false
+				entry["reason"] = str(lres[1])
+				entry["mapped_params"] = {}
+			entry["reason_category"] = _lossless_reason_category(lossless_policy, lbytes, src, bool(lres[2]))
 	for src in cached_entries.keys():
 		if not used.has(src):
 			cached_entries.erase(src)
@@ -646,8 +915,10 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 			plan.append({
 				"source": src_res,
 				"mode": "skip",
+				"base_mode": "skip",
 				"eligible": false,
 				"reason": "Missing .import sidecar",
+				"reason_category": "missing_sidecar",
 				"importer": "",
 				"importer_version": 0,
 				"uid": "",
@@ -661,8 +932,10 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 			plan.append({
 				"source": src_res,
 				"mode": "skip",
+				"base_mode": "skip",
 				"eligible": false,
 				"reason": "Unreadable .import sidecar",
+				"reason_category": "unreadable_sidecar",
 				"importer": "",
 				"importer_version": 0,
 				"uid": "",
@@ -681,17 +954,22 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 		# slices/horizontal and slices/vertical, and retarget only remap.
 		if importer == "2d_array_texture" or importer == LAYERED_IMPORTER:
 			if importer == LAYERED_IMPORTER and iver == LAYERED_IMPORTER_VERSION:
+				var up_layered_params := {}
+				if cp.has_section("params"):
+					for k in cp.get_section_keys("params"):
+						up_layered_params[k] = _import_value_to_string(cp.get_value("params", k, ""))
 				plan.append({
 					"source": src_res,
 					"mode": "up_to_date",
 					"base_mode": "up_to_date",
 					"eligible": false,
 					"reason": "Already on DirectStorage Texture2DArray",
+					"reason_category": "up_to_date",
 					"importer": importer,
 					"importer_version": iver,
 					"uid": uid,
 					"old_dests": old_dests,
-					"mapped_params": {},
+					"mapped_params": up_layered_params,
 				})
 				continue
 			var layered_params := {}
@@ -714,6 +992,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				"base_mode": "adopt",
 				"eligible": true,
 				"reason": "Layered lightmap atlas -> DirectStorage Texture2DArray",
+				"reason_category": "eligible",
 				"importer": importer,
 				"importer_version": iver,
 				"uid": uid,
@@ -733,6 +1012,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				"base_mode": "skip",
 				"eligible": false,
 				"reason": "2D .exr is not supported by the DirectStorage 2D importer",
+				"reason_category": "unsupported_source",
 				"importer": importer,
 				"importer_version": iver,
 				"uid": uid,
@@ -762,12 +1042,18 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 			var is_eligible: bool = mapped_res[2]
 
 			if not is_eligible:
+				var skip_category := "unsupported_codec"
+				if ext == "dds":
+					skip_category = "dds_incompatible"
+				elif str(params.get("compress/mode", "2")).strip_edges() == "0":
+					skip_category = "lossless_skipped_only_lossy"
 				var skip_entry := {
 					"source": src_res,
 					"mode": "skip",
 					"base_mode": "skip",
 					"eligible": false,
 					"reason": reason_str,
+					"reason_category": skip_category,
 					"importer": importer,
 					"importer_version": iver,
 					"uid": uid,
@@ -784,6 +1070,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					"base_mode": "adopt",
 					"eligible": true,
 					"reason": reason_str,
+					"reason_category": "eligible",
 					"importer": importer,
 					"importer_version": iver,
 					"uid": uid,
@@ -798,6 +1085,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				"base_mode": "skip",
 				"eligible": false,
 				"reason": str(dds_compat.get("reason", "Incompatible DDS")) + " (switch Import As to DDS in Import dock)",
+				"reason_category": "dds_incompatible",
 				"importer": importer,
 				"importer_version": iver,
 				"uid": uid,
@@ -818,6 +1106,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				"base_mode": "upgrade",
 				"eligible": true,
 				"reason": "Upgrade importer v%d -> v%d" % [iver, TARGET_VERSION],
+				"reason_category": "eligible",
 				"importer": importer,
 				"importer_version": iver,
 				"uid": uid,
@@ -841,6 +1130,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					"base_mode": "repair",
 					"eligible": true,
 					"reason": "DirectStorage artifact missing or corrupt",
+					"reason_category": "eligible",
 					"importer": importer,
 					"importer_version": iver,
 					"uid": uid,
@@ -854,12 +1144,147 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					"base_mode": "up_to_date",
 					"eligible": false,
 					"reason": "Already on DirectStorage Texture",
+					"reason_category": "up_to_date",
 					"importer": importer,
 					"importer_version": iver,
 					"uid": uid,
 					"old_dests": old_dests,
-					"mapped_params": {},
+					"mapped_params": _existing_ds_params(cp),
 				})
+
+
+# ==============================================================================
+# Coverage Reporting & Embedded Texture Containers
+# ==============================================================================
+
+## Finds .gltf/.glb containers respecting the scanner's skip rules so the coverage
+## report can list textures embedded in files this migration tool cannot rewrite.
+static func discover_embedded_texture_containers(excludes: Array = []) -> Array[String]:
+	var out: Array[String] = []
+	_walk_embedded_containers("res://", excludes, out)
+	out.sort()
+	return out
+
+
+static func _walk_embedded_containers(dir_res: String, excludes: Array, out: Array[String]) -> void:
+	var rel := dir_res.trim_prefix("res://").trim_prefix("/").trim_prefix("\\")
+	if rel != "" and _should_skip_dir(rel, excludes):
+		return
+	if FileAccess.file_exists(dir_res.path_join(".gdignore")):
+		return
+	var da := DirAccess.open(dir_res)
+	if da == null:
+		return
+	for d in da.get_directories():
+		_walk_embedded_containers(dir_res.path_join(d), excludes, out)
+	for fn in da.get_files():
+		if fn.get_extension().to_lower() in EMBEDDED_TEXTURE_CONTAINER_EXTS:
+			out.append(dir_res.path_join(fn))
+
+
+## Builds a pure coverage report for a scan plan and the entries selected for migration.
+## projected_vram_delta_bytes estimates the selected lossless entries' VRAM after migration:
+## uncompressed targets use the full uncompressed footprint; compressed targets divide it by
+## 8 (S3TC) or by 4 when high_quality/BC7 is requested. projected_vram_compressed_bytes is
+## the same selection if all those entries used S3TC VRAM Compressed (bytes / 8).
+static func build_coverage_report(
+		plan: Array,
+		selected_entries: Array,
+		embedded_containers: Array = [],
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY
+) -> Dictionary:
+	var selected_sources := {}
+	for e in selected_entries:
+		if e is Dictionary and bool(e.get("eligible", false)):
+			selected_sources[str(e.get("source", ""))] = true
+
+	var total_bytes := 0
+	var migrated_count := 0
+	var migrated_bytes := 0
+	var already_count := 0
+	var already_bytes := 0
+	var skipped_count := 0
+	var skipped_bytes := 0
+	var skipped_by_reason: Dictionary = {}
+	var skipped_candidates: Array[Dictionary] = []
+	var projected_vram_delta := 0
+	var projected_vram_compressed := 0
+
+	for raw in plan:
+		if not raw is Dictionary:
+			continue
+		var entry: Dictionary = raw
+		var src := str(entry.get("source", ""))
+		var bytes := int(entry.get("estimated_bytes", 0))
+		total_bytes += bytes
+		var mode := str(entry.get("mode", "skip"))
+		var base_mode := str(entry.get("base_mode", mode))
+		if selected_sources.has(src):
+			migrated_count += 1
+			migrated_bytes += bytes
+			if entry.has("_lossless_params"):
+				projected_vram_delta += _projected_vram_delta_for_entry(entry)
+				projected_vram_compressed += int(bytes / 8)
+		elif mode == "up_to_date" or base_mode == "up_to_date":
+			already_count += 1
+			already_bytes += bytes
+		else:
+			skipped_count += 1
+			skipped_bytes += bytes
+			var category := str(entry.get("reason_category", ""))
+			if bool(entry.get("eligible", false)):
+				category = "eligible_unselected"
+			elif category.is_empty():
+				category = "unknown"
+			var bucket: Dictionary = skipped_by_reason.get(category, {"count": 0, "bytes": 0})
+			bucket["count"] = int(bucket["count"]) + 1
+			bucket["bytes"] = int(bucket["bytes"]) + bytes
+			skipped_by_reason[category] = bucket
+			skipped_candidates.append({
+				"source": src,
+				"estimated_bytes": bytes,
+				"reason": str(entry.get("reason", "")),
+				"reason_category": category,
+			})
+
+	skipped_candidates.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		if int(a.get("estimated_bytes", 0)) == int(b.get("estimated_bytes", 0)):
+			return str(a.get("source", "")) < str(b.get("source", ""))
+		return int(a.get("estimated_bytes", 0)) > int(b.get("estimated_bytes", 0))
+	)
+	if skipped_candidates.size() > COVERAGE_MAX_LARGEST_SKIPPED:
+		skipped_candidates.resize(COVERAGE_MAX_LARGEST_SKIPPED)
+
+	var container_files: Array[String] = []
+	for container in embedded_containers:
+		container_files.append(str(container))
+	container_files.sort()
+
+	var ratio := 0.0
+	if total_bytes > 0:
+		ratio = float(migrated_bytes) / float(total_bytes)
+
+	return {
+		"schema": COVERAGE_SCHEMA,
+		"lossless_policy": lossless_policy_name(lossless_policy),
+		"total_discovered": plan.size(),
+		"total_bytes": total_bytes,
+		"migrated_count": migrated_count,
+		"migrated_bytes": migrated_bytes,
+		"migrated_ratio": ratio,
+		"already_directstorage_count": already_count,
+		"already_directstorage_bytes": already_bytes,
+		"skipped_count": skipped_count,
+		"skipped_bytes": skipped_bytes,
+		"skipped_by_reason": skipped_by_reason,
+		"largest_skipped": skipped_candidates,
+		"projected_vram_delta_bytes": projected_vram_delta,
+		"projected_vram_compressed_bytes": projected_vram_compressed,
+		"embedded_containers": {
+			"count": container_files.size(),
+			"files": container_files,
+		},
+	}
 
 
 # ==============================================================================
@@ -955,6 +1380,71 @@ static func create_zip_backup(entries_to_backup: Array, backup_dir: String = DEF
 		"count": manifest_entries.size(),
 		"manifest": manifest,
 	}
+
+
+## Reads every backup manifest once and indexes the newest stock-Texture2D sidecar
+## for each source path. Newest backups are considered first by get_available_backups.
+static func build_backup_sidecar_index(backup_dir: String = DEFAULT_BACKUP_DIR) -> Dictionary:
+	var index := {}
+	if not ClassDB.class_exists("ZIPReader"):
+		return index
+	for zip_res in get_available_backups(backup_dir):
+		var zip_abs := ProjectSettings.globalize_path(zip_res)
+		var reader: RefCounted = ClassDB.instantiate("ZIPReader")
+		if reader == null:
+			continue
+		if reader.open(zip_abs) != OK:
+			continue
+		var manifest_raw: PackedByteArray = reader.read_file("manifest.json")
+		reader.close()
+		if manifest_raw.is_empty():
+			continue
+		var parsed: Variant = JSON.parse_string(manifest_raw.get_string_from_utf8())
+		if not parsed is Dictionary or not (parsed as Dictionary).has("entries"):
+			continue
+		for raw_entry in (parsed as Dictionary)["entries"]:
+			if not raw_entry is Dictionary:
+				continue
+			var entry: Dictionary = raw_entry
+			var src := str(entry.get("source", ""))
+			if src.is_empty() or index.has(src):
+				continue
+			var importer := str(entry.get("importer", ""))
+			if importer.is_empty() or importer == TARGET_IMPORTER or importer == LAYERED_IMPORTER:
+				continue
+			var zip_entry := str(entry.get("zip_entry", ""))
+			if zip_entry.is_empty():
+				continue
+			index[src] = {
+				"zip_res_path": zip_res,
+				"zip_entry": zip_entry,
+				"uid": str(entry.get("uid", "")),
+				"source_sha256": str(entry.get("source_sha256", "")),
+				"importer": importer,
+				"importer_version": int(entry.get("importer_version", 0)),
+			}
+	return index
+
+
+static func read_backup_import_sidecar(info: Dictionary) -> Dictionary:
+	if not ClassDB.class_exists("ZIPReader"):
+		return {"ok": false, "error": "ZIP archive reading is not available in this Godot build (module_zip_enabled=no)."}
+	var zip_res := str(info.get("zip_res_path", ""))
+	var zip_entry := str(info.get("zip_entry", ""))
+	if zip_res.is_empty() or zip_entry.is_empty():
+		return {"ok": false, "error": "Missing backup sidecar reference"}
+	if not zip_entry.begins_with("imports/") or not zip_entry.ends_with(".import") or zip_entry.contains(".."):
+		return {"ok": false, "error": "Rejected backup sidecar path"}
+	var reader: RefCounted = ClassDB.instantiate("ZIPReader")
+	if reader == null:
+		return {"ok": false, "error": "Could not create a ZIPReader instance."}
+	if reader.open(ProjectSettings.globalize_path(zip_res)) != OK:
+		return {"ok": false, "error": "Failed to open backup ZIP"}
+	var bytes: PackedByteArray = reader.read_file(zip_entry)
+	reader.close()
+	if bytes.is_empty():
+		return {"ok": false, "error": "Failed to read %s from backup ZIP" % zip_entry}
+	return {"ok": true, "bytes": bytes}
 
 
 ## Lists all existing backup ZIP files in backup_dir (plus legacy addon backup dir
@@ -1118,9 +1608,57 @@ static func _is_dest_key(stripped: String) -> bool:
 	return key == "files" or key == "dest_files"
 
 
+## Restores a stock Texture2D sidecar from the backup index recorded on a revert entry.
+## Validates source existence/hash and UID; rolls back on UID mismatch.
+static func _apply_revert_sidecar(
+		e: Dictionary,
+		src_res: String,
+		imp_res: String,
+		previous_raw: PackedByteArray
+) -> Dictionary:
+	if _validate_restore_target(src_res, imp_res).is_empty():
+		return {"ok": false, "error": "Invalid revert target"}
+	if not FileAccess.file_exists(src_res):
+		return {"ok": false, "error": "Source image missing since backup"}
+	var expected_sha := str(e.get("revert_source_sha256", ""))
+	if expected_sha.is_empty() or _sha256_bytes(_read_bytes(src_res)) != expected_sha:
+		return {"ok": false, "error": "Source image modified since backup"}
+	var info := {
+		"zip_res_path": str(e.get("revert_zip_path", "")),
+		"zip_entry": str(e.get("revert_zip_entry", "")),
+	}
+	var read_res := read_backup_import_sidecar(info)
+	if not bool(read_res.get("ok", false)):
+		return {"ok": false, "error": str(read_res.get("error", "Failed to read backup sidecar"))}
+	var original_bytes: PackedByteArray = read_res.get("bytes", PackedByteArray())
+	var err := _atomic_write_bytes(imp_res, original_bytes)
+	if err != OK:
+		return {"ok": false, "error": "Atomic write failed: %s" % error_string(err)}
+	var post_cp := _load_import(imp_res)
+	if post_cp == null:
+		_atomic_write_bytes(imp_res, previous_raw)
+		return {"ok": false, "error": "Restored sidecar is unreadable"}
+	var post_importer := str(post_cp.get_value("remap", "importer", ""))
+	var post_uid := str(post_cp.get_value("remap", "uid", ""))
+	var expected_importer := str(e.get("target_importer", "texture"))
+	if post_importer != expected_importer or post_importer == TARGET_IMPORTER or post_importer == LAYERED_IMPORTER:
+		_atomic_write_bytes(imp_res, previous_raw)
+		return {"ok": false, "error": "Backup sidecar is not a stock Godot importer sidecar"}
+	var expected_uid := str(e.get("uid", ""))
+	if not expected_uid.is_empty() and post_uid != expected_uid:
+		_atomic_write_bytes(imp_res, previous_raw)
+		return {"ok": false, "error": "UID mismatch after revert"}
+	return {"ok": true}
+
+
 ## Applies migration to selected entries: rewrites .import files.
 ## Returns {"ok": true, "reimport_sources": Array[String], "failed": Array[Dictionary]}.
-static func apply_migration(entries: Array) -> Dictionary:
+## When full_plan is supplied, also attaches "coverage" for the active policy.
+static func apply_migration(
+		entries: Array,
+		full_plan: Array = [],
+		lossless_policy: int = DEFAULT_LOSSLESS_POLICY
+) -> Dictionary:
 	var reimport_sources: Array[String] = []
 	var failed: Array[Dictionary] = []
 	var pending_entries: Array[Dictionary] = []
@@ -1136,6 +1674,14 @@ static func apply_migration(entries: Array) -> Dictionary:
 			continue
 
 		var mode := str(e.get("mode", "adopt"))
+		if mode == "revert":
+			var revert_res := _apply_revert_sidecar(e, src_res, imp_res, raw)
+			if not bool(revert_res.get("ok", false)):
+				failed.append({"source": src_res, "error": str(revert_res.get("error", "Revert failed"))})
+				continue
+			reimport_sources.append(src_res)
+			continue
+
 		var mapped_params: Dictionary = e.get("mapped_params", {})
 		var rewritten := rewrite_import(raw, mode, mapped_params)
 
@@ -1167,11 +1713,19 @@ static func apply_migration(entries: Array) -> Dictionary:
 	# inherit a stale repair list from an earlier run.
 	_write_pending_migration(pending_entries)
 
-	return {
+	var result := {
 		"ok": failed.is_empty(),
 		"reimport_sources": reimport_sources,
 		"failed": failed,
 	}
+	if not full_plan.is_empty():
+		result["coverage"] = build_coverage_report(
+			full_plan,
+			entries,
+			discover_embedded_texture_containers(),
+			lossless_policy
+		)
+	return result
 
 
 ## Writes the pending-repair marker. An empty list removes any previous marker.
@@ -1292,17 +1846,18 @@ static func verify_migration(entries: Array) -> Array[Dictionary]:
 			results.append({"source": src_res, "verified": false, "detail": "Unreadable .import after reimport"})
 			continue
 
+		var is_revert := str(e.get("mode", "")) == "revert"
 		var importer := str(cp.get_value("remap", "importer", ""))
 		var iver := int(cp.get_value("remap", "importer_version", -1))
 		var uid := str(cp.get_value("remap", "uid", ""))
 		var dests := _dest_list(cp)
 
 		var checks: Array[String] = []
-		var expected_importer := str(e.get("target_importer", TARGET_IMPORTER))
+		var expected_importer := str(e.get("target_importer", "texture" if is_revert else TARGET_IMPORTER))
 		var expected_version := int(e.get("expected_version", TARGET_VERSION))
 		if importer != expected_importer:
 			checks.append("importer=%s (expected %s)" % [importer, expected_importer])
-		if iver != expected_version:
+		if not is_revert and iver != expected_version:
 			checks.append("importer_version=%d (expected %d)" % [iver, expected_version])
 		if not str(e.get("uid", "")).is_empty() and uid != str(e.get("uid", "")):
 			checks.append("UID changed")
@@ -1312,18 +1867,31 @@ static func verify_migration(entries: Array) -> Array[Dictionary]:
 		for d in dests:
 			if not FileAccess.file_exists(d):
 				checks.append("Missing artifact: %s" % d.get_file())
+			elif is_revert:
+				if not _ctex_readable(d):
+					checks.append("Corrupt or invalid .ctex: %s" % d.get_file())
 			elif not _dstex_readable(d):
 				checks.append("Corrupt or invalid .dstex: %s" % d.get_file())
 
 		var ok := checks.is_empty()
+		var ok_detail := "Verified OK (Texture2D .ctex valid, UID preserved)" if is_revert else "Verified OK (.dstex valid, UID preserved)"
 		results.append({
 			"source": src_res,
 			"verified": ok,
-			"detail": "Verified OK (.dstex valid, UID preserved)" if ok else "; ".join(PackedStringArray(checks)),
+			"detail": ok_detail if ok else "; ".join(PackedStringArray(checks)),
 			"new_dests": dests,
 		})
 
 	return results
+
+
+static func _ctex_readable(res_path: String) -> bool:
+	if not res_path.to_lower().ends_with(".ctex"):
+		return false
+	var bytes := _read_bytes(res_path)
+	if bytes.size() < 4:
+		return false
+	return bytes[0] == 0x47 and bytes[1] == 0x53 and bytes[2] == 0x54 and bytes[3] == 0x32
 
 
 ## The subset of `selected` scan entries whose post-reimport verification passed.
@@ -1345,6 +1913,48 @@ static func filter_verified_entries(selected: Array, verify_results: Array) -> A
 		kept["new_dests"] = verified[src].get("new_dests", [])
 		out.append(kept)
 	return out
+
+
+## Deletes superseded .dstex artifacts for reverted entries whose migration verified.
+## Only .dstex + .md5 under res://.godot/imported/, and never a current destination.
+static func cleanup_reverted_artifacts(verified_entries: Array) -> Array[Dictionary]:
+	var results: Array[Dictionary] = []
+	var allowed_dir := _cleanup_key("res://.godot/imported")
+	for e in verified_entries:
+		if str(e.get("mode", "")) != "revert":
+			continue
+		var src_res := str(e.get("source", ""))
+		var deleted: Array[String] = []
+		var keep := {}
+		for nd in e.get("new_dests", []):
+			var nds := str(nd).strip_edges()
+			if nds.is_empty():
+				continue
+			keep[_cleanup_key(nds)] = true
+			var nd_md5 := _md5_sidecar_path(nds)
+			if not nd_md5.is_empty():
+				keep[_cleanup_key(nd_md5)] = true
+		for od in e.get("old_dests", []):
+			var ods := str(od).strip_edges()
+			if ods.is_empty():
+				continue
+			var candidates: Array[String] = [ods]
+			var md5 := _md5_sidecar_path(ods)
+			if not md5.is_empty():
+				candidates.append(md5)
+			for cand in candidates:
+				var abs_path := ProjectSettings.globalize_path(cand).replace("\\", "/")
+				var low := abs_path.to_lower()
+				if not low.begins_with(allowed_dir + "/") or low.contains(".."):
+					continue
+				if not (low.ends_with(".dstex") or low.ends_with(".md5")):
+					continue
+				if keep.has(low):
+					continue
+				if FileAccess.file_exists(abs_path) and DirAccess.remove_absolute(abs_path) == OK:
+					deleted.append(cand)
+		results.append({"source": src_res, "deleted": deleted})
+	return results
 
 
 ## Deletes superseded .ctex artifacts for entries whose migration verified. Three guards:

@@ -59,7 +59,10 @@ func test_restore_safety_guarantees() -> void:
 	assert_false("_finish_restore_after_scan" in source)
 	assert_false("_wait_for_filesystem_idle" in source)
 
-	var migrate := _strip_comments(_function_body(source, "_on_migrate_pressed"))
+	var migrate_entry := _strip_comments(_function_body(source, "_on_migrate_pressed"))
+	assert_true("CONFIRM_LOSSY_MIGRATE" in migrate_entry)
+	assert_true("_start_migration" in migrate_entry)
+	var migrate := migrate_entry + "\n" + _strip_comments(_function_body(source, "_start_migration"))
 	assert_true("reimport_files" in migrate)
 	assert_true("BATCH_SIZE" in migrate)
 

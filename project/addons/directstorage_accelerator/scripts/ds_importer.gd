@@ -24,6 +24,8 @@ const PRESET_NAMES := ["Project Default", "3D (Streaming)", "CPU / ImageTexture 
 ## Format version stamped into every .import sidecar this importer writes. Migration tooling
 ## derives its target from this constant, so bumping it cannot leave the tool behind.
 const FORMAT_VERSION := 5
+## Shared default for new imports and migration adopt sidecars.
+const DEFAULT_GDEFLATE_LEVEL := 3
 
 # Replaces the single v5 compression/source enum. The sRGB flag is the only
 # part .dstex stores explicitly; channel interpretation is a compression-time
@@ -204,7 +206,7 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 		},
 		{
 			"name": "compression/gdeflate_level",
-			"default_value": 3,
+			"default_value": DEFAULT_GDEFLATE_LEVEL,
 			"property_hint": PROPERTY_HINT_RANGE,
 			"hint_string": "1,12,1,prefer_slider",
 		},
@@ -564,7 +566,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	var format := img.get_format()
 	var mip_count: int = (img.get_mipmap_count() + 1) if img.has_mipmaps() else 1
 	var disk_compression: int = int(options.get("compression/disk_compression", 1))
-	var gdeflate_level: int = int(options.get("compression/gdeflate_level", options.get("compression/level", 1)))
+	var gdeflate_level: int = int(options.get("compression/gdeflate_level", options.get("compression/level", DEFAULT_GDEFLATE_LEVEL)))
 	var effective_compression_level: int = gdeflate_level if disk_compression == 1 else 0
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
 

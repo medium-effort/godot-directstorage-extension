@@ -217,6 +217,9 @@ func test_v5_verification_and_scan() -> void:
 	assert_true(bool(v4_entry.get("eligible", false)))
 	assert_eq(str(v5_entry.get("mode", "")), "up_to_date")
 	assert_eq(int(v5_entry.get("importer_version", -1)), 5)
+	var v5_mapped: Dictionary = v5_entry.get("mapped_params", {})
+	assert_eq(str(v5_mapped.get("compression/mode", "")), "0")
+	assert_eq(str(v5_mapped.get("compression/gdeflate_level", "")), "1")
 
 	var mapped: Dictionary = v4_entry.get("mapped_params", {})
 	assert_eq(str(mapped.get("compress/normal_map", "")), "1")
@@ -391,6 +394,7 @@ func test_upgrade_parameter_preservation() -> void:
 	assert_eq(CORE.action_mode_for_entry({"mode": "upgrade", "base_mode": "upgrade"}, 2), "upgrade")
 	assert_eq(CORE.action_mode_for_entry({"mode": "skip", "base_mode": "upgrade"}, 2), "upgrade")
 	assert_eq(CORE.action_mode_for_entry({"mode": "repair", "base_mode": "repair"}, 3), "upgrade")
+	assert_eq(CORE.action_mode_for_entry({"mode": "up_to_date", "base_mode": "up_to_date"}, 2), "upgrade")
 	assert_eq(CORE.action_mode_for_entry({"mode": "adopt", "base_mode": "adopt"}, 2), "adopt")
 	assert_eq(CORE.action_mode_for_entry({"base_mode": "adopt"}, 0), "skip")
 
@@ -472,6 +476,56 @@ func _write_text(path: String, text: String) -> void:
 	assert_not_null(f)
 	f.store_string(text)
 	f.close()
+
+
+func _write_fake_ctex_at(path: String, width: int, height: int, extra_mips: int, format: int) -> void:
+	var data := PackedByteArray()
+	data.resize(52)
+	data[0] = 0x47 # G
+	data[1] = 0x53 # S
+	data[2] = 0x54 # T
+	data[3] = 0x32 # 2
+	data.encode_u32(4, 1) # format version
+	data.encode_u32(8, width)
+	data.encode_u32(12, height)
+	data.encode_u32(36, 0) # embedded data format
+	data.encode_u16(40, width)
+	data.encode_u16(42, height)
+	data.encode_u32(44, extra_mips)
+	data.encode_u32(48, format)
+	_write_bytes(path, data)
+
+
+func _write_texture_fixture(
+		src_path: String,
+		ctex_path: String,
+		compress_mode: String,
+		normal_map: String,
+		width: int,
+		height: int,
+		extra_mips: int,
+		format: int,
+		uid: String
+) -> void:
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(src_path.get_base_dir()))
+	_write_bytes(src_path, PackedByteArray([137, 80, 78, 71, 13, 10, 26, 10]))
+	_write_text(src_path + ".import", (
+		"[remap]\n\n"
+		+ "importer=\"texture\"\n"
+		+ "importer_version=5\n"
+		+ "type=\"CompressedTexture2D\"\n"
+		+ "uid=\"%s\"\n" % uid
+		+ "path=\"%s\"\n\n" % ctex_path
+		+ "[deps]\n\n"
+		+ "source_file=\"%s\"\n" % src_path
+		+ "dest_files=[\"%s\"]\n\n" % ctex_path
+		+ "[params]\n\n"
+		+ "compress/mode=%s\n" % compress_mode
+		+ "compress/high_quality=false\n"
+		+ "compress/normal_map=%s\n" % normal_map
+		+ "compress/channel_pack=0\n"
+	))
+	_write_fake_ctex_at(ctex_path, width, height, extra_mips, format)
 
 
 func _find_entry(entries: Array, source: String) -> Dictionary:
@@ -768,6 +822,246 @@ func test_dds_edge_cases_and_lifecycle() -> void:
 	assert_eq(str(restored_cp.get_value("remap", "importer", "")), "dds")
 	assert_eq(str(restored_cp.get_value("remap", "type", "")), "CompressedTexture2D")
 	assert_eq(str(restored_cp.get_value("remap", "uid", "")), "uid://ds_dxt1_test_uid")
+
+
+func test_lossless_policy_coverage_report_and_apply_attachment() -> void:
+	var normal_src := TEST_DIR + "/lossless_normal.png"
+	var normal_ctex := TEST_DIR + "/lossless_normal.ctex"
+	_write_texture_fixture(
+		normal_src, normal_ctex, "0", "1", 2048, 1024, 0, 5, "uid://ds_lossless_normal"
+	)
+	var s3tc_src := TEST_DIR + "/albedo.png"
+	var s3tc_ctex := TEST_DIR + "/albedo.ctex"
+	_write_texture_fixture(
+		s3tc_src, s3tc_ctex, "2", "0", 64, 64, 6, 17, "uid://ds_cover_s3tc"
+	)
+	var ui_src := TEST_DIR + "/ui/button.png"
+	var ui_ctex := TEST_DIR + "/ui/button.ctex"
+	_write_texture_fixture(
+		ui_src, ui_ctex, "0", "0", 512, 512, 0, 5, "uid://ds_cover_ui"
+	)
+	var tiny_src := TEST_DIR + "/tiny.png"
+	var tiny_ctex := TEST_DIR + "/tiny.ctex"
+	_write_texture_fixture(
+		tiny_src, tiny_ctex, "0", "0", 64, 64, 0, 5, "uid://ds_cover_tiny"
+	)
+	var model_path := TEST_DIR + "/model.gltf"
+	_write_text(model_path, "{}")
+
+	var base_plan: Array[Dictionary] = CORE.scan()
+	var base_normal := _find_entry(base_plan, normal_src)
+	assert_eq(str(base_normal.get("mode", "")), "skip")
+	assert_false(bool(base_normal.get("eligible", true)))
+	assert_eq(str(base_normal.get("reason_category", "")), "lossless_skipped_only_lossy")
+	assert_true(base_normal.has("_lossless_params"))
+	var base_s3tc := _find_entry(base_plan, s3tc_src)
+	assert_eq(str(base_s3tc.get("mode", "")), "adopt")
+	assert_true(bool(base_s3tc.get("eligible", false)))
+	assert_eq(str(base_s3tc.get("reason_category", "")), "eligible")
+
+	var uc_plan := CORE.resolve_plan_for_policy(base_plan, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS)
+	var uc_normal := _find_entry(uc_plan, normal_src)
+	var normal_bytes := int(uc_normal.get("estimated_bytes", 0))
+	assert_eq(normal_bytes, 8 * 1024 * 1024)
+	assert_true(bool(uc_normal.get("eligible", false)))
+	assert_eq(str(uc_normal.get("mode", "")), "adopt")
+	assert_eq(str(uc_normal.get("reason_category", "")), "promoted_lossless_uncompressed")
+	var uc_mapped: Dictionary = uc_normal.get("mapped_params", {})
+	assert_eq(str(uc_mapped.get("compression/mode", "")), "1")
+	assert_eq(str(uc_mapped.get("compression/high_quality", "")), "false")
+	assert_eq(str(uc_mapped.get("compress/normal_map", "")), "1")
+	assert_eq(str(uc_mapped.get("compression/color_space", "")), "0")
+	assert_eq(str(uc_mapped.get("compress/channel_pack", "")), "1")
+	var uc_ui := _find_entry(uc_plan, ui_src)
+	assert_false(bool(uc_ui.get("eligible", true)))
+	assert_eq(str(uc_ui.get("reason_category", "")), "lossless_ui_excluded")
+	var uc_tiny := _find_entry(uc_plan, tiny_src)
+	assert_false(bool(uc_tiny.get("eligible", true)))
+	assert_eq(str(uc_tiny.get("reason_category", "")), "lossless_too_small")
+
+	var lc_plan := CORE.resolve_plan_for_policy(base_plan, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY)
+	var lc_normal := _find_entry(lc_plan, normal_src)
+	assert_true(bool(lc_normal.get("eligible", false)))
+	assert_eq(str(lc_normal.get("reason_category", "")), "promoted_lossless_compressed")
+	var lc_mapped: Dictionary = lc_normal.get("mapped_params", {})
+	assert_eq(str(lc_mapped.get("compression/mode", "")), "0")
+	assert_eq(str(lc_mapped.get("compression/high_quality", "")), "false")
+	assert_eq(str(lc_mapped.get("compress/normal_map", "")), "1")
+
+	var containers := CORE.discover_embedded_texture_containers()
+	assert_true(containers.has(model_path))
+	var selected_uc: Array[Dictionary] = [uc_normal]
+	var report_uc := CORE.build_coverage_report(
+		uc_plan, selected_uc, containers, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	)
+	assert_eq(int(report_uc.get("schema", 0)), CORE.COVERAGE_SCHEMA)
+	assert_eq(str(report_uc.get("lossless_policy", "")), "migrate_lossless")
+	assert_eq(int(report_uc.get("total_discovered", -1)), uc_plan.size())
+	var expected_total := 0
+	for e in uc_plan:
+		expected_total += int(e.get("estimated_bytes", 0))
+	assert_eq(int(report_uc.get("total_bytes", -1)), expected_total)
+	assert_eq(int(report_uc.get("migrated_count", -1)), 1)
+	assert_eq(int(report_uc.get("migrated_bytes", -1)), normal_bytes)
+	assert_eq(
+		int(report_uc.get("migrated_count", 0))
+		+ int(report_uc.get("already_directstorage_count", 0))
+		+ int(report_uc.get("skipped_count", 0)),
+		uc_plan.size()
+	)
+	var ratio := float(report_uc.get("migrated_ratio", 0.0))
+	assert_true(absf(ratio - float(normal_bytes) / float(expected_total)) < 0.000001)
+
+	var by_reason: Dictionary = report_uc.get("skipped_by_reason", {})
+	assert_true(by_reason.has("lossless_ui_excluded"))
+	assert_true(int((by_reason["lossless_ui_excluded"] as Dictionary).get("count", 0)) >= 1)
+	assert_true(by_reason.has("lossless_too_small"))
+	assert_true(
+		int((by_reason["lossless_too_small"] as Dictionary).get("bytes", 0))
+		>= int(uc_tiny.get("estimated_bytes", 0))
+	)
+	assert_true(by_reason.has("eligible_unselected"))
+	var largest: Array = report_uc.get("largest_skipped", [])
+	assert_true(largest.size() <= CORE.COVERAGE_MAX_LARGEST_SKIPPED)
+	for i in range(1, largest.size()):
+		assert_true(
+			int((largest[i - 1] as Dictionary).get("estimated_bytes", 0))
+			>= int((largest[i] as Dictionary).get("estimated_bytes", 0))
+		)
+
+	var embedded: Dictionary = report_uc.get("embedded_containers", {})
+	assert_true(int(embedded.get("count", 0)) >= 1)
+	assert_true((embedded.get("files", []) as Array).has(model_path))
+	var vram_uc := int(report_uc.get("projected_vram_delta_bytes", 0))
+	assert_eq(vram_uc, normal_bytes)
+	assert_eq(
+		int(report_uc.get("projected_vram_compressed_bytes", 0)),
+		int(normal_bytes / 8)
+	)
+
+	var selected_lc: Array[Dictionary] = [lc_normal]
+	var report_lc := CORE.build_coverage_report(
+		lc_plan, selected_lc, [], CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	assert_eq(str(report_lc.get("lossless_policy", "")), "lossless_to_lossy")
+	var vram_lc := int(report_lc.get("projected_vram_delta_bytes", 0))
+	assert_eq(vram_lc, int(normal_bytes / 8))
+	assert_eq(int(report_lc.get("projected_vram_compressed_bytes", 0)), vram_lc)
+	assert_true(vram_lc < vram_uc)
+
+	var apply_res: Dictionary = CORE.apply_migration(
+		selected_uc, uc_plan, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	)
+	assert_true(bool(apply_res.get("ok", false)))
+	assert_true(apply_res.has("coverage"))
+	var apply_cov: Dictionary = apply_res.get("coverage", {})
+	assert_eq(str(apply_cov.get("lossless_policy", "")), "migrate_lossless")
+	assert_eq(int(apply_cov.get("migrated_count", -1)), 1)
+	assert_eq(int(apply_cov.get("migrated_bytes", -1)), normal_bytes)
+
+
+func test_up_to_date_revert_from_backup_sidecar() -> void:
+	var dstex := "res://.godot/imported/gut_test_revert.dstex"
+	var md5 := "res://.godot/imported/gut_test_revert.md5"
+	_extra_artifacts.append(dstex)
+	_extra_artifacts.append(md5)
+	var src_bytes := PackedByteArray([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])
+	_write_bytes(TEST_IMG, src_bytes)
+	_write_text(TEST_IMPORT, (
+		"[remap]\n\n"
+		+ "importer=\"texture\"\n"
+		+ "importer_version=5\n"
+		+ "type=\"CompressedTexture2D\"\n"
+		+ "uid=\"%s\"\n" % TEST_UID
+		+ "path=\"%s\"\n\n" % TEST_CTEX
+		+ "[deps]\n\n"
+		+ "source_file=\"%s\"\n" % TEST_IMG
+		+ "dest_files=[\"%s\"]\n\n" % TEST_CTEX
+		+ "[params]\n\n"
+		+ "compress/mode=2\n"
+		+ "compress/high_quality=false\n"
+	))
+	var backup_res := CORE.create_zip_backup([{
+		"source": TEST_IMG,
+		"uid": TEST_UID,
+		"importer": "texture",
+		"importer_version": 5,
+		"old_dests": [TEST_CTEX],
+		"mode": "adopt",
+	}])
+	assert_true(bool(backup_res.get("ok", false)))
+	_zip_to_clean = str(backup_res.get("zip_res_path", ""))
+
+	var index: Dictionary = CORE.build_backup_sidecar_index()
+	assert_true(index.has(TEST_IMG))
+	var info: Dictionary = index.get(TEST_IMG, {})
+	assert_eq(str(info.get("importer", "")), "texture")
+	assert_eq(str(info.get("uid", "")), TEST_UID)
+
+	# Simulate the current up-to-date DirectStorage sidecar + artifact.
+	_write_text(TEST_IMPORT, (
+		"[remap]\n\n"
+		+ "importer=\"directstorage_texture\"\n"
+		+ "importer_version=5\n"
+		+ "type=\"Texture2D\"\n"
+		+ "uid=\"%s\"\n" % TEST_UID
+		+ "path=\"%s\"\n\n" % dstex
+		+ "[deps]\n\n"
+		+ "source_file=\"%s\"\n" % TEST_IMG
+		+ "dest_files=[\"%s\"]\n\n" % dstex
+		+ "[params]\n\n"
+		+ "compression/mode=0\n"
+		+ "compression/high_quality=false\n"
+	))
+	_write_bytes(dstex, "DTEX".to_utf8_buffer())
+	var revert_entry := {
+		"source": TEST_IMG,
+		"mode": "revert",
+		"base_mode": "up_to_date",
+		"eligible": true,
+		"uid": TEST_UID,
+		"old_dests": [dstex],
+		"target_importer": "texture",
+		"expected_version": 5,
+		"revert_zip_path": str(info.get("zip_res_path", "")),
+		"revert_zip_entry": str(info.get("zip_entry", "")),
+		"revert_source_sha256": str(info.get("source_sha256", "")),
+	}
+
+	# Modified source fails safely and leaves the current sidecar untouched.
+	_write_bytes(TEST_IMG, PackedByteArray([9, 8, 7, 6]))
+	var bad_res: Dictionary = CORE.apply_migration([revert_entry])
+	assert_false(bool(bad_res.get("ok", true)))
+	var still_ds := CORE._load_import(TEST_IMPORT)
+	assert_eq(str(still_ds.get_value("remap", "importer", "")), "directstorage_texture")
+
+	# Restoring the original source bytes lets apply write the backup sidecar back.
+	_write_bytes(TEST_IMG, src_bytes)
+	var apply_res: Dictionary = CORE.apply_migration([revert_entry])
+	assert_true(bool(apply_res.get("ok", false)))
+	var restored := CORE._load_import(TEST_IMPORT)
+	assert_eq(str(restored.get_value("remap", "importer", "")), "texture")
+	assert_eq(str(restored.get_value("remap", "uid", "")), TEST_UID)
+	assert_eq(str(restored.get_value("params", "compress/mode", "")), "2")
+	assert_eq(CORE._load_pending_migration().size(), 0)
+
+	# Verification expects a readable Texture2D .ctex, not a .dstex.
+	_write_text(TEST_CTEX, "BAD")
+	var bad_verify: Array[Dictionary] = CORE.verify_migration([revert_entry])
+	assert_false(bool(bad_verify[0].get("verified", true)))
+	_write_bytes(TEST_CTEX, PackedByteArray([0x47, 0x53, 0x54, 0x32, 0, 0, 0, 0]))
+	var verify_res: Array[Dictionary] = CORE.verify_migration([revert_entry])
+	assert_true(bool(verify_res[0].get("verified", false)))
+	assert_true(str(verify_res[0].get("detail", "")).contains("Texture2D"))
+
+	# Reverted cleanup removes the old .dstex + .md5 and keeps the new .ctex.
+	_write_text(md5, "md5")
+	var kept := CORE.filter_verified_entries([revert_entry], verify_res)
+	var cleaned := CORE.cleanup_reverted_artifacts(kept)
+	assert_true(FileAccess.file_exists(TEST_CTEX))
+	assert_false(FileAccess.file_exists(dstex))
+	assert_false(FileAccess.file_exists(md5))
+	assert_true(cleaned.size() >= 1)
 
 
 func test_layered_import_rewrite_preserves_slices_and_uid() -> void:

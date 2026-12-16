@@ -1,6 +1,7 @@
 extends GutTest
 
 const CORE = preload("res://addons/directstorage_accelerator/tools/ds_migration_core.gd")
+const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
 const DIALOG_SCENE = preload("res://addons/directstorage_accelerator/tools/ds_migration_dialog.tscn")
 const Helpers = preload("res://tests/unit/_gut_helpers.gd")
 
@@ -113,6 +114,24 @@ func _synthetic_entry(source: String, eligible: bool, bytes: int) -> Dictionary:
 		"reason": "VRAM Compressed (S3TC) -> DirectStorage VRAM Compressed",
 		"estimated_bytes": bytes,
 		"mapped_params": {},
+	}
+
+
+func _lossless_entry(source: String, bytes: int, is_normal: bool = false) -> Dictionary:
+	return {
+		"source": source,
+		"mode": "skip",
+		"base_mode": "skip",
+		"eligible": false,
+		"reason": "Small/medium Lossless (< 16 MiB) - better kept on .ctex (override via Action)",
+		"reason_category": "lossless_skipped_only_lossy",
+		"estimated_bytes": bytes,
+		"mapped_params": {},
+		"_lossless_params": {
+			"compress/mode": "0",
+			"compress/normal_map": "1" if is_normal else "0",
+			"compress/channel_pack": "0",
+		},
 	}
 
 
@@ -301,6 +320,185 @@ func test_action_popup_freezes_hover_details() -> void:
 	dialog._action_popup.visible = false
 
 
+func test_action_selection_blocks_hover_until_mouse_moves() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+
+	var plan: Array[Dictionary] = []
+	plan.append(_synthetic_entry("res://a/large.png", true, 16 * 1024 * 1024))
+	plan.append(_synthetic_entry("res://a/small.png", true, 0))
+	dialog._plan = plan
+	dialog._rebuild_tree()
+	var large := _file_item_for(dialog, "res://a/large.png")
+	var small := _file_item_for(dialog, "res://a/small.png")
+	assert_not_null(large)
+	assert_not_null(small)
+	dialog._update_detail_panel(large)
+	assert_true(dialog._detail_title.text.contains("large.png"))
+	assert_eq(dialog._asset_tree.get_selected(), large)
+
+	dialog._current_editing_item = large
+	dialog._on_action_popup_id_pressed(CORE.ACTION_VRAM_COMPRESSED)
+	assert_true(dialog._hover_selection_blocked)
+	assert_true(dialog._detail_title.text.contains("large.png"))
+
+	# Without mouse movement, hovering another row must not change selection/details.
+	dialog._update_hover_detail(small, 0.0)
+	dialog._update_hover_detail(small, 0.2)
+	dialog._update_hover_detail(small, 0.2)
+	assert_eq(dialog._asset_tree.get_selected(), large)
+	assert_true(dialog._detail_title.text.contains("large.png"))
+
+	# Synthetic/tiny motion at the same pointer position must not re-arm hover.
+	dialog._hover_block_mouse_pos = Vector2(DisplayServer.mouse_get_position())
+	dialog._on_tree_gui_input(InputEventMouseMotion.new())
+	assert_true(dialog._hover_selection_blocked)
+	dialog._update_hover_detail(small, 0.0)
+	dialog._update_hover_detail(small, 0.2)
+	dialog._update_hover_detail(small, 0.2)
+	assert_eq(dialog._asset_tree.get_selected(), large)
+
+	# Real pointer movement re-arms hover-to-select for subsequent dwell.
+	dialog._hover_block_mouse_pos = Vector2(DisplayServer.mouse_get_position()) - Vector2(5.0, 0.0)
+	dialog._on_tree_gui_input(InputEventMouseMotion.new())
+	assert_false(dialog._hover_selection_blocked)
+	dialog._update_hover_detail(small, 0.0)
+	dialog._update_hover_detail(small, 0.2)
+	dialog._update_hover_detail(small, 0.2)
+	assert_eq(dialog._asset_tree.get_selected(), small)
+	assert_true(dialog._detail_title.text.contains("small.png"))
+
+
+func test_up_to_date_actions_keep_switch_and_revert() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+
+	var up_entry := {
+		"source": "res://a/test.png",
+		"mode": "up_to_date",
+		"base_mode": "up_to_date",
+		"eligible": false,
+		"reason": "Already on DirectStorage Texture",
+		"reason_category": "up_to_date",
+		"estimated_bytes": 0,
+		"uid": "uid://test_up_to_date",
+		"mapped_params": {
+			"compression/mode": "0",
+			"compression/high_quality": "false",
+			"compress/normal_map": "1",
+			"compression/color_space": "0",
+		},
+	}
+	var up_uncompressed := {
+		"source": "res://a/uncompressed.png",
+		"mode": "up_to_date",
+		"base_mode": "up_to_date",
+		"eligible": false,
+		"reason": "Already on DirectStorage Texture",
+		"reason_category": "up_to_date",
+		"estimated_bytes": 0,
+		"mapped_params": {
+			"compression/mode": "1",
+			"compression/high_quality": "false",
+			"compress/normal_map": "0",
+			"compression/color_space": "1",
+		},
+	}
+	var plan: Array[Dictionary] = [up_entry, up_uncompressed]
+	dialog._plan = plan
+	dialog._rebuild_tree()
+
+	var item := _file_item_for(dialog, "res://a/test.png")
+	assert_not_null(item)
+	assert_true(item.is_editable(2))
+	assert_eq(item.get_text(2), "Keep DirectStorage Texture")
+	dialog._update_detail_panel(item)
+	assert_true(dialog._detail_body.text.contains("Status: Already using DirectStorage"))
+	assert_true(dialog._detail_body.text.contains("Action: Keep DirectStorage Texture"))
+	assert_true(dialog._detail_body.text.contains("DirectStorage format: VRAM Compressed (BC5)"))
+	assert_true(dialog._detail_body.text.contains("Normal map: Enabled"))
+	assert_true(dialog._detail_body.text.contains("Color space: Linear"))
+
+	var uc_item := _file_item_for(dialog, "res://a/uncompressed.png")
+	assert_not_null(uc_item)
+	dialog._update_detail_panel(uc_item)
+	assert_true(dialog._detail_body.text.contains("DirectStorage format: VRAM Uncompressed"))
+	assert_true(dialog._detail_body.text.contains("Normal map: Disabled"))
+	assert_true(dialog._detail_body.text.contains("Color space: sRGB"))
+
+	# Without a backup covering the source, Revert is disabled and ignored.
+	dialog._backup_sidecar_index = {}
+	dialog._populate_action_popup(up_entry)
+	assert_eq(dialog._action_popup.get_item_count(), 3)
+	assert_eq(dialog._action_popup.get_item_text(0), "Keep DirectStorage Texture")
+	assert_eq(dialog._action_popup.get_item_text(1), "Switch to VRAM Uncompressed")
+	assert_true(dialog._action_popup.get_item_text(2).begins_with("Revert to Texture2D"))
+	assert_true(dialog._action_popup.is_item_disabled(2))
+	dialog._handle_action_selected(item, up_entry, CORE.ACTION_REVERT_TEXTURE2D)
+	assert_eq(str(up_entry.get("mode", "")), "up_to_date")
+	assert_false(bool(up_entry.get("eligible", true)))
+
+	# Switch compressed -> uncompressed preserves normal-map/color-space settings.
+	dialog._handle_action_selected(item, up_entry, CORE.ACTION_VRAM_UNCOMPRESSED)
+	assert_true(bool(up_entry.get("eligible", false)))
+	assert_eq(str(up_entry.get("mode", "")), "upgrade")
+	var mapped: Dictionary = up_entry.get("mapped_params", {})
+	assert_eq(str(mapped.get("compression/mode", "")), "1")
+	assert_eq(str(mapped.get("compression/high_quality", "")), "false")
+	assert_eq(str(mapped.get("compress/normal_map", "")), "1")
+	assert_eq(str(mapped.get("compression/color_space", "")), "0")
+	assert_eq(item.get_text(2), "Switch to VRAM Uncompressed")
+	assert_true(item.is_checked(0))
+	dialog._update_detail_panel(item)
+	assert_true(dialog._detail_body.text.contains("Action: Switch to VRAM Uncompressed"))
+	assert_true(dialog._detail_body.text.contains("DirectStorage format: VRAM Uncompressed"))
+
+	# Keep resets an override back to the original up-to-date state.
+	dialog._handle_action_selected(item, up_entry, CORE.ACTION_KEEP_DIRECTSTORAGE)
+	assert_false(bool(up_entry.get("eligible", true)))
+	assert_eq(str(up_entry.get("mode", "")), "up_to_date")
+	assert_eq(str((up_entry.get("mapped_params", {}) as Dictionary).get("compression/mode", "")), "0")
+	assert_eq(item.get_text(2), "Keep DirectStorage Texture")
+	assert_false(item.is_checked(0))
+	dialog._update_detail_panel(item)
+	assert_true(dialog._detail_body.text.contains("DirectStorage format: VRAM Compressed (BC5)"))
+
+	# An uncompressed row gets the compressed switch option.
+	dialog._populate_action_popup(up_uncompressed)
+	assert_eq(dialog._action_popup.get_item_text(1), "Switch to VRAM Compressed")
+	dialog._handle_action_selected(uc_item, up_uncompressed, CORE.ACTION_VRAM_COMPRESSED)
+	assert_eq(
+		str((up_uncompressed.get("mapped_params", {}) as Dictionary).get("compression/mode", "")),
+		"0"
+	)
+	assert_eq(uc_item.get_text(2), "Switch to VRAM Compressed")
+
+	# With a matching backup sidecar, Revert becomes available and configures the row.
+	dialog._backup_sidecar_index = {
+		"res://a/test.png": {
+			"zip_res_path": "res://.dsgd_migration_backup/backup_test.zip",
+			"zip_entry": "imports/0001.import",
+			"uid": "uid://test_up_to_date",
+			"source_sha256": "test_sha",
+			"importer": "texture",
+			"importer_version": 5,
+		},
+	}
+	dialog._populate_action_popup(up_entry)
+	assert_eq(dialog._action_popup.get_item_count(), 3)
+	assert_eq(dialog._action_popup.get_item_text(2), "Revert to Texture2D")
+	assert_false(dialog._action_popup.is_item_disabled(2))
+	dialog._handle_action_selected(item, up_entry, CORE.ACTION_REVERT_TEXTURE2D)
+	assert_true(bool(up_entry.get("eligible", false)))
+	assert_eq(str(up_entry.get("mode", "")), "revert")
+	assert_eq(str(up_entry.get("target_importer", "")), "texture")
+	assert_eq(str(up_entry.get("revert_zip_entry", "")), "imports/0001.import")
+	assert_eq(item.get_text(2), "Revert to Texture2D")
+	dialog._update_detail_panel(item)
+	assert_true(dialog._detail_body.text.contains("Action: Revert to Texture2D"))
+	assert_true(dialog._detail_body.text.contains("After action: Godot Texture2D importer"))
+
+
 func test_large_lossless_promoted_to_uncompressed() -> void:
 	var small_res: Array = CORE.map_texture_params({"compress/mode": "0"}, 16 * 1024 * 1024 - 1)
 	assert_false(bool(small_res[2]))
@@ -332,5 +530,357 @@ func test_large_lossless_promoted_to_uncompressed() -> void:
 	assert_true(bool(found.get("eligible", false)))
 	assert_eq(str(found.get("mode", "")), "adopt")
 	assert_eq((found.get("mapped_params", {}) as Dictionary).get("compression/mode"), "1")
-	assert_false(found.has("_lossless_params"))
+	assert_true(found.has("_lossless_params"))
+	# Large Lossless stays VRAM Uncompressed under every lossless policy.
+	var lossy_plan := CORE.resolve_plan_for_policy(plan, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY)
+	var lossy_found := _entry(lossy_plan, SRC)
+	assert_true(bool(lossy_found.get("eligible", false)))
+	assert_eq(str((lossy_found.get("mapped_params", {}) as Dictionary).get("compression/mode", "")), "1")
+
+
+func test_lossless_policy_mapping_and_resolution() -> void:
+	assert_eq(CORE.DEFAULT_LOSSLESS_POLICY, CORE.LOSSLESS_POLICY_ONLY_LOSSY)
+	assert_eq(CORE.lossless_policy_name(CORE.LOSSLESS_POLICY_ONLY_LOSSY), "only_lossy")
+	assert_eq(CORE.lossless_policy_name(CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS), "migrate_lossless")
+	assert_eq(CORE.lossless_policy_name(CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY), "lossless_to_lossy")
+	assert_true(CORE.is_ui_asset_path("res://UI/button.png"))
+	assert_true(CORE.is_ui_asset_path("res://art/gui/icon.png"))
+	assert_true(CORE.is_ui_asset_path("res://assets/textures/menu/user_interface/loading_bg.png"))
+	assert_true(CORE.is_ui_asset_path("res://assets/textures/menu/drop_down_bg.png"))
+	assert_true(CORE.is_ui_asset_path("res://icon_launcher.png"))
+	assert_true(CORE.is_ui_asset_path("res://icon-32.png"))
+	assert_false(CORE.is_ui_asset_path("res://assets/outro/outro_images.png"))
+	assert_false(CORE.is_ui_asset_path("res://assets/props/iconography/hero.png"))
+	assert_false(CORE.is_ui_asset_path("res://build/texture.png"))
+	assert_false(CORE.is_ui_asset_path("res://art/hero.png"))
+
+	var params := {"compress/mode": "0", "compress/normal_map": "1"}
+	var medium_bytes := 6 * 1024 * 1024
+	var skipped: Array = CORE.map_texture_params(
+		params, medium_bytes, CORE.LOSSLESS_POLICY_ONLY_LOSSY, "res://art/hero.png"
+	)
+	assert_false(bool(skipped[2]))
+	assert_null(skipped[0])
+
+	var uc: Array = CORE.map_texture_params(
+		params, medium_bytes, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS, "res://art/hero.png"
+	)
+	assert_true(bool(uc[2]))
+	assert_eq(str((uc[0] as Dictionary).get("compression/mode", "")), "1")
+	assert_eq(str((uc[0] as Dictionary).get("compression/high_quality", "")), "false")
+	assert_eq(str((uc[0] as Dictionary).get("compress/normal_map", "")), "1")
+	assert_eq(str((uc[0] as Dictionary).get("compression/color_space", "")), "0")
+	assert_eq(str((uc[0] as Dictionary).get("compress/channel_pack", "")), "1")
+
+	var lc: Array = CORE.map_texture_params(
+		params, medium_bytes, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY, "res://art/hero.png"
+	)
+	assert_true(bool(lc[2]))
+	assert_eq(str((lc[0] as Dictionary).get("compression/mode", "")), "0")
+	assert_eq(str((lc[0] as Dictionary).get("compression/high_quality", "")), "false")
+	assert_eq(str((lc[0] as Dictionary).get("compress/normal_map", "")), "1")
+
+	for policy in [CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY]:
+		assert_false(bool(CORE.map_texture_params(
+			params, 512 * 1024 - 1, policy, "res://art/hero.png"
+		)[2]))
+		assert_false(bool(CORE.map_texture_params(
+			params, medium_bytes, policy, "res://ui/hero.png"
+		)[2]))
+		assert_false(bool(CORE.map_texture_params(
+			params, medium_bytes, policy, "res://assets/textures/menu/user_interface/loading_bg.png"
+		)[2]))
+		assert_false(bool(CORE.map_texture_params(
+			params, medium_bytes, policy, "res://icon_launcher.png"
+		)[2]))
+
+	# Large Lossless remains VRAM Uncompressed under all policies.
+	for policy in [
+		CORE.LOSSLESS_POLICY_ONLY_LOSSY,
+		CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS,
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY,
+	]:
+		var large: Array = CORE.map_texture_params(
+			params, 16 * 1024 * 1024, policy, "res://art/hero.png"
+		)
+		assert_true(bool(large[2]))
+		assert_eq(str((large[0] as Dictionary).get("compression/mode", "")), "1")
+		assert_eq(str((large[0] as Dictionary).get("compression/high_quality", "")), "false")
+
+	var candidate := _lossless_entry("res://art/hero.png", medium_bytes, true)
+	var resolved_lossy := CORE.resolve_entry_for_policy(candidate, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY)
+	assert_true(bool(resolved_lossy.get("eligible", false)))
+	assert_eq(str(resolved_lossy.get("mode", "")), "adopt")
+	assert_eq(str(resolved_lossy.get("reason_category", "")), "promoted_lossless_compressed")
+	assert_eq(str((resolved_lossy.get("mapped_params", {}) as Dictionary).get("compression/mode", "")), "0")
+	assert_false(bool(candidate.get("eligible", true)))
+
+	var ui_candidate := _lossless_entry("res://ui/hero.png", medium_bytes)
+	var ui_skipped := CORE.resolve_entry_for_policy(ui_candidate, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS)
+	assert_false(bool(ui_skipped.get("eligible", true)))
+	assert_eq(str(ui_skipped.get("reason_category", "")), "lossless_ui_excluded")
+
+	var small_candidate := _lossless_entry("res://art/tiny.png", 512 * 1024 - 1)
+	var small_skipped := CORE.resolve_entry_for_policy(small_candidate, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS)
+	assert_eq(str(small_skipped.get("reason_category", "")), "lossless_too_small")
+
+	# Explicit/headless override promotes otherwise-skipped rows without sidecar edits.
+	var forced_ui := CORE.resolve_entry_for_policy(
+		ui_candidate,
+		CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS,
+		{"explicit_sources": ["res://ui/hero.png"]}
+	)
+	assert_true(bool(forced_ui.get("eligible", false)))
+	assert_eq(str((forced_ui.get("mapped_params", {}) as Dictionary).get("compression/mode", "")), "1")
+	assert_eq(str(forced_ui.get("reason_category", "")), "promoted_lossless_uncompressed")
+	var forced_small_default := CORE.resolve_entry_for_policy(
+		small_candidate,
+		CORE.LOSSLESS_POLICY_ONLY_LOSSY,
+		{"explicit_sources": ["res://art/tiny.png"]}
+	)
+	assert_true(bool(forced_small_default.get("eligible", false)))
+	assert_eq(str((forced_small_default.get("mapped_params", {}) as Dictionary).get("compression/mode", "")), "0")
+
+
+func test_lossless_policy_dropdown_removed_and_presets_unchanged() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+	assert_eq(dialog._preset_option.item_count, 3)
+	assert_false(dialog.has_node("Layout/LosslessPolicyRow"))
+	var base: Array[Dictionary] = [
+		_lossless_entry("res://a/lossless.png", 6 * 1024 * 1024),
+		_synthetic_entry("res://a/medium.png", true, 512 * 1024),
+	]
+	dialog._plan = CORE.resolve_plan_for_policy(base, CORE.DEFAULT_LOSSLESS_POLICY)
+	dialog._rebuild_tree()
+	dialog._on_preset_selected(CORE.PRESET_ALL_ELIGIBLE)
+
+	var lossless_item := _file_item_for(dialog, "res://a/lossless.png")
+	var medium_item := _file_item_for(dialog, "res://a/medium.png")
+	assert_not_null(lossless_item)
+	assert_not_null(medium_item)
+	assert_false(lossless_item.is_checked(0))
+	assert_false(lossless_item.is_editable(0))
+	assert_eq(lossless_item.get_text(2), "Skip (Keep Texture2D)")
+	assert_true(medium_item.is_checked(0))
+
+
+func test_migration_defaults_match_importer_gdeflate_level() -> void:
+	assert_eq(str(IMPORTER.DEFAULT_GDEFLATE_LEVEL), "3")
+	assert_eq(
+		str(CORE.DS_DEFAULTS.get("compression/gdeflate_level", "")),
+		str(IMPORTER.DEFAULT_GDEFLATE_LEVEL)
+	)
+	var mapped: Dictionary = CORE.map_texture_params({"compress/mode": "2"})[0]
+	assert_eq(
+		str(mapped.get("compression/gdeflate_level", "")),
+		str(IMPORTER.DEFAULT_GDEFLATE_LEVEL)
+	)
+	var raw := "[remap]\n\nimporter=\"texture\"\nimporter_version=5\n\n[params]\n\ncompress/mode=2\n"
+	var rewritten := CORE.rewrite_import(raw.to_utf8_buffer(), "adopt", mapped).get_string_from_utf8()
+	assert_true(rewritten.contains("compression/gdeflate_level=3"))
+
+
+func test_normal_map_action_preserves_policy_target() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+	var candidate := _lossless_entry("res://a/normal.png", 6 * 1024 * 1024, true)
+	var resolved_uc := CORE.resolve_entry_for_policy(candidate, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS)
+	var plan: Array[Dictionary] = [resolved_uc]
+	dialog._plan = plan
+	dialog._rebuild_tree()
+	var item := _file_item_for(dialog, "res://a/normal.png")
+	assert_not_null(item)
+
+	dialog._handle_action_selected(item, resolved_uc, CORE.ACTION_NORMAL_MAP)
+	var mapped_uc: Dictionary = resolved_uc.get("mapped_params", {})
+	assert_eq(str(mapped_uc.get("compression/mode", "")), "1")
+	assert_eq(str(mapped_uc.get("compression/high_quality", "")), "false")
+	assert_eq(str(mapped_uc.get("compress/normal_map", "")), "1")
+
+	var resolved_lossy := CORE.resolve_entry_for_policy(candidate, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY)
+	dialog._handle_action_selected(item, resolved_lossy, CORE.ACTION_NORMAL_MAP)
+	var mapped_lossy: Dictionary = resolved_lossy.get("mapped_params", {})
+	assert_eq(str(mapped_lossy.get("compression/mode", "")), "0")
+	assert_eq(str(mapped_lossy.get("compression/high_quality", "")), "false")
+	assert_eq(str(mapped_lossy.get("compress/normal_map", "")), "1")
+
+
+func test_coverage_report_formatting_helpers() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+	var plan: Array[Dictionary] = []
+	plan.append(CORE.resolve_entry_for_policy(
+		_lossless_entry("res://a/art.png", 6 * 1024 * 1024),
+		CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	))
+	var report := CORE.build_coverage_report(
+		plan, plan, ["res://a/model.gltf"], CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	)
+	var summary: String = dialog._format_coverage_summary(report)
+	assert_true(summary.begins_with("Coverage: 1/1 selected"))
+	assert_false(summary.contains("migrate_lossless"))
+	assert_false(summary.contains("only_lossy"))
+	assert_true(summary.contains("Embedded .gltf/.glb: 1"))
+	assert_true(summary.contains("Lossless VRAM after migration: 6.0 MiB (768 KiB if compressed)"))
+	var lines: Array = dialog._format_coverage_lines(report)
+	assert_true(lines.size() > 2)
+	var joined := "\n".join(PackedStringArray(lines))
+	assert_true(joined.contains("Coverage: 1/1 textures migrated"))
+	assert_false(joined.contains("migrate_lossless"))
+	assert_false(joined.contains("only_lossy"))
+	assert_true(joined.contains("res://a/model.gltf"))
+	assert_true(joined.contains("Estimated VRAM for migrated lossless textures: 6.0 MiB."))
+	assert_true(joined.contains("If all selected lossless textures use Migrate - VRAM Compressed: about 768 KiB."))
+	assert_true(joined.contains("not a before/after change"))
+	assert_false(joined.contains("Lossless to lossy"))
+	assert_false(joined.contains("Migrate lossless"))
+
+	# A lossless-source row mapped to VRAM Compressed only should not show the lossless VRAM metric.
+	var compressed_only: Array[Dictionary] = [
+		CORE.resolve_entry_for_policy(
+			_lossless_entry("res://a/art.png", 6 * 1024 * 1024),
+			CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+		)
+	]
+	var compressed_report := CORE.build_coverage_report(
+		compressed_only, compressed_only, [], CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	var compressed_summary: String = dialog._format_coverage_summary(compressed_report)
+	assert_false(compressed_summary.contains("Lossless VRAM after migration"))
+	var compressed_joined := "\n".join(PackedStringArray(dialog._format_coverage_lines(compressed_report)))
+	assert_false(compressed_joined.contains("Estimated VRAM for migrated lossless textures"))
+	assert_false(compressed_joined.contains("not a before/after change"))
+
+	# Expanded coverage log shows readable skip reasons, not internal category keys.
+	var skipped_plan: Array[Dictionary] = [_lossless_entry("res://a/skip.png", 6 * 1024 * 1024)]
+	var skipped_report := CORE.build_coverage_report(
+		skipped_plan, [], [], CORE.DEFAULT_LOSSLESS_POLICY
+	)
+	var skipped_joined := "\n".join(PackedStringArray(dialog._format_coverage_lines(skipped_report)))
+	assert_true(skipped_joined.contains("Lossless kept on .ctex"))
+	assert_false(skipped_joined.contains("lossless_skipped_only_lossy"))
+
+
+func test_lossy_review_risk_helpers() -> void:
+	var medium := 6 * 1024 * 1024
+	var normal_entry := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/cliff_normal_01.png", medium),
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	assert_true(CORE.is_lossy_lossless_entry(normal_entry))
+	assert_true(CORE.is_possible_detect_normal_map(normal_entry))
+	assert_true(CORE.is_probable_normal_map_name("res://art/camping_table-normal.png"))
+	assert_true(CORE.is_probable_normal_map_name("res://art/normalmap_hero.png"))
+	assert_false(CORE.is_probable_normal_map_name("res://art/snow_gen_albedo-01.png"))
+	assert_false(CORE.is_probable_normal_map_name("res://art/iconography.png"))
+
+	# An explicitly enabled normal map source is not a Detect risk.
+	var enabled_normal := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/cliff_normal_01.png", medium, true),
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	assert_true(CORE.is_lossy_lossless_entry(enabled_normal))
+	assert_false(CORE.is_possible_detect_normal_map(enabled_normal))
+
+	# Switching Action > Normal Map sets mapped normal_map=1 and clears the advisory.
+	var action_fixed := normal_entry.duplicate(true)
+	var fixed_mapped: Dictionary = action_fixed.get("mapped_params", {})
+	fixed_mapped["compress/normal_map"] = "1"
+	action_fixed["mapped_params"] = fixed_mapped
+	assert_false(CORE.is_possible_detect_normal_map(action_fixed))
+
+	var hero_entry := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/hero.png", medium),
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	assert_true(CORE.is_lossy_lossless_entry(hero_entry))
+	assert_false(CORE.is_possible_detect_normal_map(hero_entry))
+	var uc_entry := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/hero.png", medium),
+		CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	)
+	assert_false(CORE.is_lossy_lossless_entry(uc_entry))
+
+	var selected: Array[Dictionary] = [normal_entry, hero_entry]
+	var review := CORE.lossy_review_summary(selected, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY)
+	assert_eq(int(review.get("lossy_lossless_count", 0)), 2)
+	assert_eq(int(review.get("lossy_lossless_bytes", 0)), medium * 2)
+	assert_eq(int(review.get("possible_normal_map_count", 0)), 1)
+	assert_eq(int(review.get("possible_normal_map_bytes", 0)), medium)
+	assert_eq(
+		int(review.get("estimated_vram_savings_bytes", 0)),
+		(medium - int(medium / 8)) * 2
+	)
+	var non_lossy_review := CORE.lossy_review_summary([uc_entry], CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS)
+	assert_eq(int(non_lossy_review.get("lossy_lossless_count", -1)), 0)
+
+
+func test_lossy_warning_details_confirmation_and_coverage_note() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+	var medium := 6 * 1024 * 1024
+	var resolved_normal := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/cliff_normal_01.png", medium),
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	var resolved_hero := CORE.resolve_entry_for_policy(
+		_lossless_entry("res://art/hero.png", medium),
+		CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	var resolved_plan: Array[Dictionary] = [resolved_normal, resolved_hero]
+	dialog._plan = resolved_plan
+	dialog._rebuild_tree()
+	dialog._on_preset_selected(CORE.PRESET_ALL_ELIGIBLE)
+
+	var normal_item := _file_item_for(dialog, "res://art/cliff_normal_01.png")
+	var hero_item := _file_item_for(dialog, "res://art/hero.png")
+	assert_not_null(normal_item)
+	assert_not_null(hero_item)
+	dialog._update_detail_panel(normal_item)
+	assert_true(dialog._detail_body.bbcode_enabled)
+	assert_true(dialog._detail_body.text.contains("[color=yellow]⚠ Quality risk:"))
+	assert_true(dialog._detail_body.text.contains("[color=yellow]⚠ Possible normal map:"))
+	assert_false(dialog._detail_body.text.contains("Migrate lossless"))
+	dialog._update_detail_panel(hero_item)
+	assert_true(dialog._detail_body.text.contains("[color=yellow]⚠ Quality risk:"))
+	assert_false(dialog._detail_body.text.contains("Possible normal map:"))
+	assert_false(dialog._detail_body.text.contains("Migrate lossless"))
+
+	var review := CORE.lossy_review_summary(
+		resolved_plan, CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	var warning: String = dialog._format_lossy_migration_warning(review)
+	assert_true(warning.contains("2 Lossless texture(s)"))
+	assert_true(warning.contains("Estimated VRAM saving"))
+	assert_true(warning.contains("vs VRAM Uncompressed"))
+	assert_true(warning.contains("Possible normal maps"))
+	assert_true(warning.contains("BC5"))
+	assert_true(warning.contains("Continue with lossy migration?"))
+	assert_false(warning.contains("Migrate lossless"))
+	assert_false(warning.contains("Lossless to lossy"))
+	var no_normal_review := CORE.lossy_review_summary(
+		[resolved_hero], CORE.LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
+	)
+	var no_normal_warning: String = dialog._format_lossy_migration_warning(no_normal_review)
+	assert_false(no_normal_warning.contains("Possible normal maps still"))
+
+	var coverage := CORE.build_coverage_report(
+		dialog._plan,
+		resolved_plan,
+		[],
+		CORE.DEFAULT_LOSSLESS_POLICY
+	)
+	var summary: String = dialog._format_coverage_summary(coverage)
+	assert_false(summary.contains("only_lossy"))
+	assert_true(dialog._coverage_label.text.contains("Lossy S3TC: review normal maps/gradients/alpha sprites"))
+
+	# Cancelling the lossy confirmation clears pending state and restores OK text.
+	dialog._pending_action = dialog.CONFIRM_LOSSY_MIGRATE
+	dialog._pending_migration_entries = resolved_plan
+	dialog._confirm_dialog.ok_button_text = "Migrate Lossy"
+	dialog._on_confirm_dialog_canceled()
+	assert_eq(dialog._pending_action, "")
+	assert_eq(dialog._pending_migration_entries.size(), 0)
+	assert_eq(dialog._confirm_dialog.ok_button_text, "OK")
 
