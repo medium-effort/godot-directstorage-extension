@@ -72,6 +72,11 @@ static RenderingServer *safe_get_rendering_server() {
 	return RenderingServer::get_singleton();
 }
 
+static uint64_t ds_startup_ticks_usec() {
+	Time *time = Time::get_singleton();
+	return time ? static_cast<uint64_t>(time->get_ticks_usec()) : 0;
+}
+
 // Queue-admission observability. Process-wide because a process has one
 // Win32Backend: rejected_admissions counts staging attempts refused for want of
 // operation budget, peak_staged_ops is the high-water mark of
@@ -3726,6 +3731,23 @@ void ds_win32_release_static_d3d12_state() {
 #endif
 
 bool Win32Backend::initialize(const String &p_path) {
+	StartupTimings timings;
+	const uint64_t overall_start = ds_startup_ticks_usec();
+	uint64_t stage_start = overall_start;
+	auto mark_stage = [&timings, &stage_start](uint64_t &r_target) {
+		const uint64_t now = ds_startup_ticks_usec();
+		r_target = now >= stage_start ? now - stage_start : 0;
+		stage_start = now;
+	};
+	auto finish = [&](bool p_ok) {
+		const uint64_t now = ds_startup_ticks_usec();
+		timings.total_usec = now >= overall_start ? now - overall_start : 0;
+		timings.succeeded = p_ok;
+		timings.recorded = true;
+		std::lock_guard<std::mutex> lock(startup_timings_mutex);
+		last_startup_timings = timings;
+		return p_ok;
+	};
 #ifdef _WIN32
 	// Renderer gate first: without a live D3D12 RenderingDevice everything
 	// below (volume IOCTLs, LoadLibrary of the DirectStorage runtime,
@@ -3733,9 +3755,11 @@ bool Win32Backend::initialize(const String &p_path) {
 	// process-wide, so repeated initialize() attempts return immediately.
 	String renderer_reason;
 	if (!ds_renderer_supports_dstorage(renderer_reason)) {
+		mark_stage(timings.renderer_gate_usec);
 		UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: " + renderer_reason);
-		return false;
+		return finish(false);
 	}
+	mark_stage(timings.renderer_gate_usec);
 
 	active_batch_slot.store(0);
 	sync_batch_in_flight.store(false);
@@ -3757,19 +3781,23 @@ bool Win32Backend::initialize(const String &p_path) {
 	}
 	DSContext *ctx = DSContext::get_singleton();
 	if (!ctx) {
-		return false;
+		mark_stage(timings.preflight_usec);
+		return finish(false);
 	}
 
 	String validation_path = p_path.is_empty() ? "res://" : p_path;
 	if (!p_path.is_empty() && !is_path_valid(p_path)) {
+		mark_stage(timings.preflight_usec);
 		UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Path '" + p_path + "' does not exist or is not a valid path.");
-		return false;
+		return finish(false);
 	}
+	mark_stage(timings.preflight_usec);
 
 	Dictionary drive_info = get_drive_info_for_path(validation_path);
 	if (!drive_info.get("directstorage_supported", false)) {
+		mark_stage(timings.drive_probe_usec);
 		UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Drive " + String(drive_info["drive"]) + " is unsupported (" + String(drive_info["reason"]) + ").");
-		return false;
+		return finish(false);
 	}
 	if (!static_cast<bool>(drive_info.get("rotational", false)) &&
 			String(drive_info.get("bypassio_state", "")) == "Disabled") {
@@ -3793,9 +3821,11 @@ bool Win32Backend::initialize(const String &p_path) {
 
 	ProjectSettings *ps = ProjectSettings::get_singleton();
 	if (!ps) {
+		mark_stage(timings.drive_probe_usec);
 		UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: ProjectSettings is not initialized.");
-		return false;
+		return finish(false);
 	}
+	mark_stage(timings.drive_probe_usec);
 	{
 		// Try each candidate directory in order (addon bin for editor/dev
 		// runs, executable directory for exported games with flat DLLs).
@@ -3834,21 +3864,25 @@ bool Win32Backend::initialize(const String &p_path) {
 			break;
 		}
 		if (!modules_acquired) {
+			mark_stage(timings.runtime_load_usec);
 			UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: DirectStorage runtime DLLs ('dstoragecore.dll', 'dstorage.dll') could not be loaded from any search directory (last tried: '" + last_error_dir + "').");
 			dstoragecore_module = nullptr;
 			dstorage_module = nullptr;
-			return false;
+			return finish(false);
 		}
 	}
+	mark_stage(timings.runtime_load_usec);
 
 	uint32_t staging_mb = ctx->get_staging_buffer_size_mb();
 	bool disable_gpu = ctx->get_disable_gpu_decompression();
 	uint16_t capacity = ctx->get_queue_capacity();
 
 	apply_dstorage_configuration();
+	mark_stage(timings.config_usec);
 
 	String step_name = "DStorageGetFactory";
 	HRESULT hr = DStorageGetFactory(IID_PPV_ARGS(&factory));
+	mark_stage(timings.factory_usec);
 
 	if (SUCCEEDED(hr) && factory) {
 #ifdef DEBUG_ENABLED
@@ -3874,14 +3908,16 @@ bool Win32Backend::initialize(const String &p_path) {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		s_last_applied_staging_bytes.store(static_cast<int64_t>(staging_bytes));
 #endif
+		mark_stage(timings.staging_setup_usec);
 
 		DSTORAGE_QUEUE_DESC queueDesc = {};
 		queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
 		queueDesc.Capacity = capacity;
 		Microsoft::WRL::ComPtr<ID3D12Device> d3d12_device = ds_win32_get_d3d12_device();
 		if (!d3d12_device) {
+			mark_stage(timings.queue_setup_usec);
 			UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not acquire a usable D3D12 device.");
-			return false;
+			return finish(false);
 		}
 		queueDesc.Device = d3d12_device.Get();
 
@@ -3924,6 +3960,7 @@ bool Win32Backend::initialize(const String &p_path) {
 	for (const QueueState &queue : priority_queues) {
 		queues_ready = queues_ready && queue.queue != nullptr && queue.completion_event != nullptr && queue.batch_slots[0].event != nullptr && queue.batch_slots[1].event != nullptr && queue.completion_fence != nullptr && queue.error_event != nullptr;
 	}
+	mark_stage(timings.queue_setup_usec);
 	if (queues_ready) {
 		// No eager archive pre-open: a handle cached at init would keep
 		// res://textures.dspkg locked with zero references until the first
@@ -3934,7 +3971,7 @@ bool Win32Backend::initialize(const String &p_path) {
 		if (!completion_stop_event) {
 			UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not create the completion thread stop event.");
 			clear_persistent_files();
-			return false;
+			return finish(false);
 		}
 			accepting_requests.store(true);
 			stop_signal.clear();
@@ -3951,6 +3988,7 @@ bool Win32Backend::initialize(const String &p_path) {
 				err_handler->register_queue(queue.queue, this);
 			}
 		}
+		mark_stage(timings.thread_start_usec);
 		RenderingServer *rs = safe_get_rendering_server();
 		String driver_name = rs ? rs->get_current_rendering_driver_name().to_lower() : "unknown";
 		int gpu_tier = ctx ? ctx->get_gpu_decompression_support_tier() : 0;
@@ -3984,16 +4022,42 @@ bool Win32Backend::initialize(const String &p_path) {
 		UtilityFunctions::print("[DirectStorage] Win32DirectStorage ready: driver=" + driver_name +
 				", staging_buffer=" + String::num_uint64(staging_mb) + " MiB, queue_capacity=" +
 				String::num_uint64(capacity) + ", gpu_decompression=" + gpu_mode + adapter_suffix);
-		return true;
+		mark_stage(timings.ready_log_usec);
+		return finish(true);
 	} else {
 		uint32_t u_hr = static_cast<uint32_t>(hr);
 		String hr_hex = String::num_uint64(u_hr, 16);
 		UtilityFunctions::print("[DirectStorage] Win32Backend DirectStorage " + step_name + " failed (HRESULT: 0x" + hr_hex + ").");
-		return false;
+		return finish(false);
 	}
 #else
-	return false;
+	return finish(false);
 #endif
+}
+
+Dictionary Win32Backend::get_startup_timings() const {
+	StartupTimings timings;
+	{
+		std::lock_guard<std::mutex> lock(startup_timings_mutex);
+		timings = last_startup_timings;
+	}
+	if (!timings.recorded) {
+		return Dictionary();
+	}
+	Dictionary out;
+	out["total_usec"] = static_cast<int64_t>(timings.total_usec);
+	out["renderer_gate_usec"] = static_cast<int64_t>(timings.renderer_gate_usec);
+	out["preflight_usec"] = static_cast<int64_t>(timings.preflight_usec);
+	out["drive_probe_usec"] = static_cast<int64_t>(timings.drive_probe_usec);
+	out["runtime_load_usec"] = static_cast<int64_t>(timings.runtime_load_usec);
+	out["config_usec"] = static_cast<int64_t>(timings.config_usec);
+	out["factory_usec"] = static_cast<int64_t>(timings.factory_usec);
+	out["staging_setup_usec"] = static_cast<int64_t>(timings.staging_setup_usec);
+	out["queue_setup_usec"] = static_cast<int64_t>(timings.queue_setup_usec);
+	out["thread_start_usec"] = static_cast<int64_t>(timings.thread_start_usec);
+	out["ready_log_usec"] = static_cast<int64_t>(timings.ready_log_usec);
+	out["succeeded"] = timings.succeeded;
+	return out;
 }
 
 #ifdef _WIN32

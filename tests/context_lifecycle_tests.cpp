@@ -130,6 +130,60 @@ GDEX_TEST_T(context_lifecycle, init_status_is_valid_enum, TAG_INTEGRATION) {
     GDEX_EXPECT_LE(status, INIT_STATUS_MAX);
 }
 
+GDEX_TEST_T(context_lifecycle, startup_timings_are_recorded, TAG_INTEGRATION) {
+    godot::Object *ds = require_singleton(ctx, "DSContext");
+    if (!static_cast<bool>(ds->call(godot::StringName("is_initialized")))) {
+        const bool init_ok = static_cast<bool>(
+            ds->call(godot::StringName("initialize_ds")));
+        GDEX_ASSERT_TRUE(init_ok);
+    }
+    const godot::Variant timings_variant =
+        ds->call(godot::StringName("get_startup_timings"));
+    GDEX_ASSERT_TRUE(timings_variant.get_type() == godot::Variant::DICTIONARY);
+    const godot::Dictionary timings = static_cast<godot::Dictionary>(timings_variant);
+    const char *required_keys[] = {
+        "total_usec",
+        "settings_usec",
+        "adapter_autotune_usec",
+        "vram_guard_usec",
+        "win32_attempt_usec",
+        "win32_cleanup_usec",
+        "publish_usec",
+        "fallback_usec",
+    };
+    for (const char *key : required_keys) {
+        GDEX_EXPECT_TRUE(timings.has(key));
+        GDEX_EXPECT_GE(static_cast<int64_t>(timings.get(key, -1)), 0);
+    }
+    GDEX_EXPECT_TRUE(timings.has("succeeded"));
+    const godot::Dictionary capability_report =
+        ds->call(godot::StringName("get_capability_report"));
+    GDEX_EXPECT_TRUE(capability_report.has("startup_timings"));
+    const godot::Variant nested_variant = timings.get("win32", godot::Dictionary());
+    if (static_cast<bool>(ds->call(godot::StringName("is_d3d12_backend")))) {
+        GDEX_ASSERT_TRUE(nested_variant.get_type() == godot::Variant::DICTIONARY);
+        const godot::Dictionary win32 = static_cast<godot::Dictionary>(nested_variant);
+        GDEX_EXPECT_FALSE(win32.is_empty());
+        const char *win32_keys[] = {
+            "total_usec",
+            "renderer_gate_usec",
+            "preflight_usec",
+            "drive_probe_usec",
+            "runtime_load_usec",
+            "config_usec",
+            "factory_usec",
+            "staging_setup_usec",
+            "queue_setup_usec",
+            "thread_start_usec",
+            "ready_log_usec",
+        };
+        for (const char *key : win32_keys) {
+            GDEX_EXPECT_TRUE(win32.has(key));
+            GDEX_EXPECT_GE(static_cast<int64_t>(win32.get(key, -1)), 0);
+        }
+    }
+}
+
 GDEX_TEST_T(context_lifecycle, backend_selection_is_sane, TAG_INTEGRATION) {
     godot::Object *ds = require_singleton(ctx, "DSContext");
     const godot::String backend = static_cast<godot::String>(

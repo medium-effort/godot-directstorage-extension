@@ -285,6 +285,26 @@ private:
 	// be running; readers must not release device resources in that case.
 	// Atomic like the neighbouring flags: the accessor takes no lock.
 	std::atomic<bool> last_shutdown_drained{ true };
+	// Per-stage microseconds recorded by initialize() for startup attribution.
+	// POD so no engine object lives past module teardown; copied under the lock
+	// by get_startup_timings().
+	struct StartupTimings {
+		uint64_t total_usec = 0;
+		uint64_t renderer_gate_usec = 0;
+		uint64_t preflight_usec = 0;
+		uint64_t drive_probe_usec = 0;
+		uint64_t runtime_load_usec = 0;
+		uint64_t config_usec = 0;
+		uint64_t factory_usec = 0;
+		uint64_t staging_setup_usec = 0;
+		uint64_t queue_setup_usec = 0;
+		uint64_t thread_start_usec = 0;
+		uint64_t ready_log_usec = 0;
+		bool succeeded = false;
+		bool recorded = false;
+	};
+	mutable std::mutex startup_timings_mutex;
+	StartupTimings last_startup_timings;
 	// Set when the last shutdown drain could not arm a completion event. Only
 	// written by drain_all_queues() and read immediately afterwards by shutdown(),
 	// both on the shutdown thread; plain bool for that reason. Not a lock-free
@@ -463,6 +483,13 @@ public:
 
 	bool initialize() override;
 	bool initialize(const String &p_path);
+	// Per-stage microseconds for the most recent initialize() call (all keys are
+	// int64). Keys: total_usec, renderer_gate_usec, preflight_usec,
+	// drive_probe_usec, runtime_load_usec, config_usec, factory_usec,
+	// staging_setup_usec, queue_setup_usec, thread_start_usec, ready_log_usec,
+	// succeeded (bool). Empty before the first initialize() or on non-Windows
+	// builds where initialize() never reaches the Win32 stages.
+	Dictionary get_startup_timings() const;
 	void shutdown() override;
 	bool was_drain_clean() const override;
 	Dictionary get_backend_diagnostics() const override;

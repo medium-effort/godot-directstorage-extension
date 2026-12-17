@@ -34,6 +34,8 @@ static func build_data(node: Node = null) -> Dictionary:
 
 	var cap: Dictionary = _get_capability_report(ctx)
 	var drive: Dictionary = _get_drive_info(ctx)
+	var startup_variant: Variant = cap.get("startup_timings", {})
+	var startup: Dictionary = startup_variant if startup_variant is Dictionary else {}
 	var report := _build_report_from(singletons, cap, drive, runtime_node)
 
 	var sections: Array[Dictionary] = []
@@ -211,6 +213,8 @@ static func build_data(node: Node = null) -> Dictionary:
 		"prewarm_source": str(_call(cache, "get_last_prewarm_source", "")),
 		"cpu_fallback_total": fallback_total,
 		"cpu_fallbacks": fallbacks,
+		"startup_total_ms": float(int(startup.get("total_usec", 0))) / 1000.0,
+		"startup_timings": startup,
 		"has_error": has_error,
 		"last_error": last_error,
 	}
@@ -461,7 +465,48 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 		_add(lines, "last_error: %s" % str(_call(errors, "get_last_error", "")))
 		_add(lines, "note: only the last error is retained; use the Clear error button to acknowledge")
 
+	_section(lines, "7. Startup timings")
+	var startup_variant: Variant = report.get("startup_timings", {})
+	var startup: Dictionary = startup_variant if startup_variant is Dictionary else {}
+	if startup.is_empty():
+		_add(lines, "unavailable (DSContext initialization has not run in this process)")
+	else:
+		_add_startup_timings(lines, startup)
+
 	return "\n".join(lines) + "\n"
+
+
+static func _add_startup_timings(lines: PackedStringArray, p_timings: Dictionary) -> void:
+	_add(lines, "total: %s" % _fmt_msec(float(p_timings.get("total_usec", 0))))
+	var context_keys: Array = [
+		"settings_usec",
+		"adapter_autotune_usec",
+		"vram_guard_usec",
+		"win32_attempt_usec",
+		"win32_cleanup_usec",
+		"publish_usec",
+		"fallback_usec",
+	]
+	for key in context_keys:
+		_add(lines, "%s: %s" % [str(key).trim_suffix("_usec"), _fmt_msec(float(p_timings.get(key, 0)))])
+	var win32_variant: Variant = p_timings.get("win32", {})
+	var win32: Dictionary = win32_variant if win32_variant is Dictionary else {}
+	if not win32.is_empty():
+		_add(lines, "Win32Backend total: %s" % _fmt_msec(float(win32.get("total_usec", 0))))
+		var win32_keys: Array = [
+			"renderer_gate_usec",
+			"preflight_usec",
+			"drive_probe_usec",
+			"runtime_load_usec",
+			"config_usec",
+			"factory_usec",
+			"staging_setup_usec",
+			"queue_setup_usec",
+			"thread_start_usec",
+			"ready_log_usec",
+		]
+		for key in win32_keys:
+			_add(lines, "Win32Backend %s: %s" % [str(key).trim_suffix("_usec"), _fmt_msec(float(win32.get(key, 0)))])
 
 
 static func _call(obj: Object, method: String, fallback: Variant) -> Variant:

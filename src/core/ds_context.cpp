@@ -68,6 +68,51 @@ static RenderingServer *safe_get_rendering_server() {
 	return RenderingServer::get_singleton();
 }
 
+static uint64_t ds_startup_ticks_usec() {
+	Time *time = Time::get_singleton();
+	return time ? static_cast<uint64_t>(time->get_ticks_usec()) : 0;
+}
+
+static int64_t ds_timing_usec(const Dictionary &p_timings, const char *p_key) {
+	return static_cast<int64_t>(p_timings.get(p_key, static_cast<int64_t>(0)));
+}
+
+static String ds_timing_ms_text(int64_t p_usec) {
+	return String::num(static_cast<double>(p_usec) / 1000.0, 2);
+}
+
+// One parseable startup line for benchmark logs; the same values are exposed
+// through DSContext.get_startup_timings() and DSDiagnosticsSnapshot.
+static String ds_format_startup_timings(const Dictionary &p_timings) {
+	if (p_timings.is_empty()) {
+		return String();
+	}
+	String text = String(dsgd_log::EXTENSION_PREFIX) + "Startup timings (ms): total=" +
+			ds_timing_ms_text(ds_timing_usec(p_timings, "total_usec")) +
+			", settings=" + ds_timing_ms_text(ds_timing_usec(p_timings, "settings_usec")) +
+			", adapter_autotune=" + ds_timing_ms_text(ds_timing_usec(p_timings, "adapter_autotune_usec")) +
+			", vram_guard=" + ds_timing_ms_text(ds_timing_usec(p_timings, "vram_guard_usec")) +
+			", win32_attempt=" + ds_timing_ms_text(ds_timing_usec(p_timings, "win32_attempt_usec")) +
+			", win32_cleanup=" + ds_timing_ms_text(ds_timing_usec(p_timings, "win32_cleanup_usec")) +
+			", publish=" + ds_timing_ms_text(ds_timing_usec(p_timings, "publish_usec")) +
+			", fallback=" + ds_timing_ms_text(ds_timing_usec(p_timings, "fallback_usec"));
+	const Dictionary win32 = static_cast<Dictionary>(p_timings.get("win32", Dictionary()));
+	if (!win32.is_empty()) {
+		text += " | Win32Backend: total=" + ds_timing_ms_text(ds_timing_usec(win32, "total_usec")) +
+				", renderer_gate=" + ds_timing_ms_text(ds_timing_usec(win32, "renderer_gate_usec")) +
+				", preflight=" + ds_timing_ms_text(ds_timing_usec(win32, "preflight_usec")) +
+				", drive_probe=" + ds_timing_ms_text(ds_timing_usec(win32, "drive_probe_usec")) +
+				", runtime_load=" + ds_timing_ms_text(ds_timing_usec(win32, "runtime_load_usec")) +
+				", config=" + ds_timing_ms_text(ds_timing_usec(win32, "config_usec")) +
+				", factory=" + ds_timing_ms_text(ds_timing_usec(win32, "factory_usec")) +
+				", staging_setup=" + ds_timing_ms_text(ds_timing_usec(win32, "staging_setup_usec")) +
+				", queue_setup=" + ds_timing_ms_text(ds_timing_usec(win32, "queue_setup_usec")) +
+				", thread_start=" + ds_timing_ms_text(ds_timing_usec(win32, "thread_start_usec")) +
+				", ready_log=" + ds_timing_ms_text(ds_timing_usec(win32, "ready_log_usec"));
+	}
+	return text;
+}
+
 // Derive the flush mode from the thread that actually executes it. The
 // DSRuntime gate is a snapshot taken earlier on the main thread: a GPU
 // destination staged after that check must not be processed by a worker,
@@ -758,6 +803,33 @@ Dictionary DSContext::get_loader_stats() const {
 	return stats;
 }
 
+Dictionary DSContext::get_startup_timings() const {
+	StartupTimings timings;
+	Dictionary win32;
+	{
+		std::lock_guard<std::mutex> lock(startup_timings_mutex);
+		timings = startup_timings;
+		win32 = win32_startup_timings;
+	}
+	Dictionary out;
+	if (!timings.recorded) {
+		return out;
+	}
+	out["total_usec"] = static_cast<int64_t>(timings.total_usec);
+	out["settings_usec"] = static_cast<int64_t>(timings.settings_usec);
+	out["adapter_autotune_usec"] = static_cast<int64_t>(timings.adapter_autotune_usec);
+	out["vram_guard_usec"] = static_cast<int64_t>(timings.vram_guard_usec);
+	out["win32_attempt_usec"] = static_cast<int64_t>(timings.win32_attempt_usec);
+	out["win32_cleanup_usec"] = static_cast<int64_t>(timings.win32_cleanup_usec);
+	out["publish_usec"] = static_cast<int64_t>(timings.publish_usec);
+	out["fallback_usec"] = static_cast<int64_t>(timings.fallback_usec);
+	out["succeeded"] = timings.succeeded;
+	if (!win32.is_empty()) {
+		out["win32"] = win32;
+	}
+	return out;
+}
+
 Dictionary DSContext::get_capability_report() const {
 	Dictionary report;
 	int gpu_tier = get_gpu_decompression_support_tier();
@@ -823,6 +895,7 @@ Dictionary DSContext::get_capability_report() const {
 	report["loader_cache_hits"] = loader_stats["loader_cache_hits"];
 	report["loader_double_loads"] = loader_stats["loader_double_loads"];
 	report["loader_cpu_fallbacks"] = loader_stats["loader_cpu_fallbacks"];
+	report["startup_timings"] = get_startup_timings();
 	// Expose the backend's render-thread handoff telemetry when it has any.
 	// A backend without rendezvous (fallback, or Win32 on a single-thread model)
 	// returns an empty Dictionary and the key is left out entirely.
@@ -1183,6 +1256,28 @@ bool DSContext::initialize_ds_locked() {
 	// falls back to software must not fire the hook a second time.
 	bool initialization_window_opened = false;
 #endif
+	// Lightweight sub-timers (microseconds) around each initialization stage so
+	// the startup breakdown can attribute boot CPU time. They do not gate or
+	// reorder any work; the measured values are published through
+	// get_startup_timings(), DSDiagnosticsSnapshot, and one startup log line.
+	const uint64_t overall_start = ds_startup_ticks_usec();
+	uint64_t stage_start = overall_start;
+	StartupTimings init_timings;
+	Dictionary win32_timings;
+	auto mark_phase = [&init_timings, &stage_start](uint64_t &r_target) {
+		const uint64_t now = ds_startup_ticks_usec();
+		r_target = now >= stage_start ? now - stage_start : 0;
+		stage_start = now;
+	};
+	auto record_timings = [this, &init_timings, &win32_timings, overall_start](bool p_ok) {
+		const uint64_t now = ds_startup_ticks_usec();
+		init_timings.total_usec = now >= overall_start ? now - overall_start : 0;
+		init_timings.succeeded = p_ok;
+		init_timings.recorded = true;
+		std::lock_guard<std::mutex> lock(startup_timings_mutex);
+		startup_timings = init_timings;
+		win32_startup_timings = win32_timings;
+	};
 
 	// Load settings from ProjectSettings or set defaults. An explicit runtime
 	// setter latches its bit and wins over ProjectSettings on re-init; callers
@@ -1219,6 +1314,7 @@ bool DSContext::initialize_ds_locked() {
 			auto_tune_for_low_vram_gpu.store(static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")));
 		}
 	}
+	mark_phase(init_timings.settings_usec);
 
 #ifdef _WIN32
 	// Staging auto-tune is two independent, reduction-only policies, each with
@@ -1274,9 +1370,11 @@ bool DSContext::initialize_ds_locked() {
 		queue_capacity.store(clamped_queue);
 	}
 #endif
+	mark_phase(init_timings.adapter_autotune_usec);
 	if (DSTextureCache *cache = DSTextureCache::get_singleton()) {
 		cache->apply_vram_budget_guard();
 	}
+	mark_phase(init_timings.vram_guard_usec);
 
 #ifdef _WIN32
 	// Release-available override (dsgd_extension/force_software_fallback) plus the
@@ -1307,6 +1405,13 @@ bool DSContext::initialize_ds_locked() {
 		// object is published only after it reports success, under the same unique
 		// lock the shutdown paths use to clear it.
 		bool backend_initialized = initialization_path.is_empty() ? backend->initialize() : backend->initialize(initialization_path);
+		{
+			Dictionary backend_timings = backend->get_startup_timings();
+			if (!backend_timings.is_empty()) {
+				win32_timings = backend_timings;
+			}
+		}
+		mark_phase(init_timings.win32_attempt_usec);
 		if (backend_initialized) {
 			{
 				std::unique_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
@@ -1316,11 +1421,15 @@ bool DSContext::initialize_ds_locked() {
 			}
 			init_status.store(INIT_STATUS_DIRECTSTORAGE_D3D12, std::memory_order_release);
 			initialized.store(true, std::memory_order_release);
+			mark_phase(init_timings.publish_usec);
+			record_timings(true);
 			UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialized with Win32Backend.");
+			UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 			return true;
 		} else {
 			// Never published, so there is nothing to un-publish.
 			memdelete(backend);
+			mark_phase(init_timings.win32_cleanup_usec);
 			UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "Win32DirectStorage initialization failed or unavailable. Falling back to FallbackBackend.");
 		}
 	} else if (force_software_fallback.load(std::memory_order_acquire)) {
@@ -1338,7 +1447,10 @@ bool DSContext::initialize_ds_locked() {
 	if (!fallback_backend->initialize()) {
 		memdelete(fallback_backend);
 		init_status.store(INIT_STATUS_FAILED, std::memory_order_release);
+		mark_phase(init_timings.fallback_usec);
+		record_timings(false);
 		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialization failed: FallbackBackend could not start.");
+		UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 		return false;
 	}
 	{
@@ -1365,7 +1477,10 @@ bool DSContext::initialize_ds_locked() {
 #endif
 	init_status.store(INIT_STATUS_SOFTWARE_FALLBACK, std::memory_order_release);
 	initialized.store(true, std::memory_order_release);
+	mark_phase(init_timings.fallback_usec);
+	record_timings(true);
 	UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialized with FallbackBackend.");
+	UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 	return true;
 }
 
@@ -2575,6 +2690,7 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_integrated_gpu"), &DSContext::is_integrated_gpu);
 	ClassDB::bind_method(D_METHOD("is_uma"), &DSContext::is_uma);
 	ClassDB::bind_method(D_METHOD("get_capability_report"), &DSContext::get_capability_report);
+	ClassDB::bind_method(D_METHOD("get_startup_timings"), &DSContext::get_startup_timings);
 	ClassDB::bind_method(D_METHOD("get_runtime_info"), &DSContext::get_runtime_info);
 	ClassDB::bind_method(D_METHOD("is_current_drive_supported"), &DSContext::is_current_drive_supported);
 	ClassDB::bind_method(D_METHOD("is_path_supported", "path"), &DSContext::is_path_supported);

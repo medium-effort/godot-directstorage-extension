@@ -171,5 +171,8 @@ func test_diagnostics_exposes_observable_loader_split() -> void:
 	assert_true(summary.has("loader_hits"), "summary exposes loader_hits")
 	assert_true(summary.has("double_loads"), "summary exposes double_loads")
 	assert_eq(int(summary.get("prewarm_origin_served", 0)), -1, "prewarm_origin_served is marked unavailable")
+	assert_true(summary.has("startup_total_ms"), "summary exposes startup_total_ms")
 	var compact: String = DSDiagnosticsSnapshot.build_compact_report()
 	assert_true(compact.find("double") != -1, "compact report shows double-load counts")
+	var report: String = DSDiagnosticsSnapshot.build_report()
+	assert_true(report.find("[7. Startup timings]") != -1, "report shows the startup timings section")

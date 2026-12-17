@@ -150,6 +150,25 @@ private:
 	// Last pacing config pushed from DSRuntime; applied if a driver is created later.
 	Dictionary stream_pacing_config;
 	bool stream_slice_debug = false;
+	// Per-stage microseconds recorded by initialize_ds_locked() for startup
+	// attribution. POD so the getter can copy it under the mutex without
+	// touching engine objects while holding a lock; win32_startup_timings is
+	// the nested Win32Backend breakdown copied only when that backend ran.
+	struct StartupTimings {
+		uint64_t total_usec = 0;
+		uint64_t settings_usec = 0;
+		uint64_t adapter_autotune_usec = 0;
+		uint64_t vram_guard_usec = 0;
+		uint64_t win32_attempt_usec = 0;
+		uint64_t win32_cleanup_usec = 0;
+		uint64_t publish_usec = 0;
+		uint64_t fallback_usec = 0;
+		bool succeeded = false;
+		bool recorded = false;
+	};
+	mutable std::mutex startup_timings_mutex;
+	StartupTimings startup_timings;
+	Dictionary win32_startup_timings;
 	// Backends whose shutdown() could not drain: their completion thread was detached
 	// and still holds `this`, so the object must never be freed. Parked here for the
 	// life of the process on purpose - a deliberate leak, reported through
@@ -346,6 +365,14 @@ public:
 	// reports UMA == TRUE (shared system memory architecture).
 	bool is_uma() const;
 	Dictionary get_capability_report() const;
+	// Per-stage microseconds recorded by the most recent initialize_ds_locked()
+	// call (all values int64; total/settings/adapter_autotune/vram_guard/
+	// win32_attempt/win32_cleanup/publish/fallback plus succeeded bool). When
+	// the Win32 backend was attempted, [code]win32[/code] holds its nested
+	// Win32Backend breakdown: total, renderer_gate, preflight, drive_probe,
+	// runtime_load, config, factory, staging_setup, queue_setup, thread_start,
+	// ready_log and succeeded. Empty before the first initialization.
+	Dictionary get_startup_timings() const;
 	// Resource-loader load-outcome counters. The loader records
 	// every texture load so the capability report can distinguish "the GPU path is
 	// configured" from "the GPU path is configured but this load took the CPU
