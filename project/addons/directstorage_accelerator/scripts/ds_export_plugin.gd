@@ -1538,8 +1538,44 @@ static func _resolve_scene_dep_path(raw_dep: String) -> String:
 	return path
 
 
+const SCRIPT_PRELOAD_PATTERN: String = "preload\\s*\\(\\s*(['\"])((?:res|uid)://[^'\"\\n]+)\\1\\s*\\)"
+
+
+## Godot 4.x GDScriptParser::get_dependencies() is a stub, so
+## ResourceLoader.get_dependencies() reports nothing for .gd scripts. Scan literal
+## preload() paths directly so resources behind a script (SpriteFrames .tres and
+## their textures) remain reachable from a scene's dependency walk.
+static func _script_preload_paths(script_path: String) -> PackedStringArray:
+	var file: FileAccess = FileAccess.open(script_path, FileAccess.READ)
+	if file == null:
+		return PackedStringArray()
+	var source: String = file.get_as_text()
+	file.close()
+	if source.is_empty():
+		return PackedStringArray()
+	var regex: RegEx = RegEx.new()
+	var compile_error: Error = regex.compile(SCRIPT_PRELOAD_PATTERN)
+	if compile_error != OK:
+		push_warning("[dsgd Extension] Preload scan pattern failed to compile for '" + script_path + "': " + error_string(compile_error) + ".")
+		return PackedStringArray()
+	var out := PackedStringArray()
+	for entry in regex.search_all(source):
+		var match_start: int = entry.get_start()
+		var line_start: int = source.rfind("\n", maxi(0, match_start - 1)) + 1
+		if source.substr(line_start, match_start - line_start).strip_edges().begins_with("#"):
+			continue
+		var dep := _resolve_scene_dep_path(entry.get_string(2))
+		if not dep.is_empty():
+			out.append(dep)
+	return out
+
+
 func _collect_scene_archive_deps(scene_path: String) -> PackedStringArray:
-	const TRAVERSABLE_EXTS: PackedStringArray = ["tscn", "scn", "tres", "res", "material", "godot", "glb", "gltf", "lmbake"]
+	return _collect_archive_deps(scene_path, _archive_entries)
+
+
+static func _collect_archive_deps(scene_path: String, archive_entries: Dictionary) -> PackedStringArray:
+	const TRAVERSABLE_EXTS: PackedStringArray = ["tscn", "scn", "tres", "res", "material", "godot", "glb", "gltf", "lmbake", "gd"]
 	var found: Dictionary = {}
 	var visited: Dictionary = {}
 	var stack: Array[String] = [_resolve_scene_dep_path(scene_path)]
@@ -1550,11 +1586,20 @@ func _collect_scene_archive_deps(scene_path: String) -> PackedStringArray:
 		visited[current] = true
 		if not ResourceLoader.exists(current):
 			continue
+		var dep_paths := PackedStringArray()
 		for dep in ResourceLoader.get_dependencies(current):
-			var dep_path := _resolve_scene_dep_path(dep)
+			dep_paths.append(_resolve_scene_dep_path(String(dep)))
+		var engine_dep_count: int = dep_paths.size()
+		if current.get_extension().to_lower() == "gd":
+			dep_paths.append_array(_script_preload_paths(current))
+		for i in range(dep_paths.size()):
+			var dep_path: String = dep_paths[i]
 			if dep_path.is_empty() or visited.has(dep_path):
 				continue
-			if _archive_entries.has(dep_path):
+			if i >= engine_dep_count and not ResourceLoader.exists(dep_path):
+				push_warning("[dsgd Extension] Preload target '" + dep_path + "' from '" + current + "' does not exist; skipping.")
+				continue
+			if archive_entries.has(dep_path):
 				found[dep_path] = true
 			elif TRAVERSABLE_EXTS.has(dep_path.get_extension().to_lower()):
 				stack.push_back(dep_path)
