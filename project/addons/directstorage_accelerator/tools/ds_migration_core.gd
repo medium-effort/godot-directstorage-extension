@@ -21,6 +21,7 @@ extends RefCounted
 
 const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
 const LAYERED_IMPORTER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_layered_importer.gd")
+const NORMAL_DETECTOR = preload("res://addons/directstorage_accelerator/tools/ds_normal_map_detector.gd")
 const TARGET_IMPORTER := "directstorage_texture"
 const LAYERED_IMPORTER := "directstorage_texture_2d_array"
 const LAYERED_TYPE := "Texture2DArray"
@@ -337,58 +338,71 @@ static func _existing_ds_params(cp: ConfigFile) -> Dictionary:
 ## Large Lossless textures (>= TIER_LARGE_BYTES) are promoted to DirectStorage
 ## Uncompressed so 2D/mobile projects can stream heavy assets without BC7 padding.
 ## Medium Lossless textures become eligible only under an opt-in lossless policy.
+## `detection` is an optional DSNormalMapDetector.detect() result for a sidecar
+## with compress/normal_map == "0" ("Detect"); when it reports a normal map the
+## mapped parameters select the normal-map colour triple and the action becomes
+## ACTION_NORMAL_MAP so the UI can surface the manual-review warning.
 static func map_texture_params(
 		params: Dictionary,
 		estimated_bytes: int = 0,
 		lossless_policy: int = DEFAULT_LOSSLESS_POLICY,
-		src_res: String = ""
+		src_res: String = "",
+		detection: Dictionary = {}
 ) -> Array:
 	var mode := str(params.get("compress/mode", "2")).strip_edges()
 	var mapped := DS_DEFAULTS.duplicate()
 
 	# Godot's ResourceImporterTexture reuses these key names with different enum values for
-	# compress/normal_map (Detect/Enable/Disabled = 0/1/2 there, Disabled/Enabled = 0/1 here),
-	# so only Enable translates to "normal map". Detect cannot be resolved at migration time.
+	# compress/normal_map (Detect/Enable/Disabled = 0/1/2 there, Disabled/Enabled = 0/1 here).
+	# Enable translates directly; Detect is resolved by the detector heuristics and the UI
+	# flags those entries for manual review.
 	var src_normal := str(params.get("compress/normal_map", "0")).strip_edges()
+	var auto_normal := src_normal == "0" and bool(detection.get("is_normal", false))
+	var is_normal := src_normal == "1" or auto_normal
 	var src_channel := str(params.get("compress/channel_pack", "0")).strip_edges()
 	var src_hq := str(params.get("compress/high_quality", "false")).strip_edges()
-	mapped.merge(_color_options(src_normal == "1", src_channel == "1"), true)
+	mapped.merge(_color_options(is_normal, src_channel == "1" or auto_normal), true)
+
+	var auto_note := ""
+	if auto_normal:
+		var confidence := str(detection.get("confidence", "name_only"))
+		auto_note = " (auto-detected Normal Map: %s - verify)" % confidence
 
 	# compress/mode: 0=Lossless, 1=Lossy, 2=VRAM Compressed, 3=VRAM Uncompressed, 4=BasisUniversal, 5=BPTC
 	if mode == "2":
 		mapped["compression/mode"] = "0"
 		mapped["compression/high_quality"] = "true" if src_hq == "true" else "false"
-		return [mapped, "VRAM Compressed (S3TC) -> DirectStorage VRAM Compressed", true]
+		return [mapped, "VRAM Compressed (S3TC) -> DirectStorage VRAM Compressed%s" % auto_note, true]
 	elif mode == "3":
 		mapped["compression/mode"] = "1"
 		mapped["compression/high_quality"] = "false"
-		return [mapped, "VRAM Uncompressed -> DirectStorage Uncompressed", true]
+		return [mapped, "VRAM Uncompressed -> DirectStorage Uncompressed%s" % auto_note, true]
 	elif mode == "5":
 		mapped["compression/mode"] = "0"
 		mapped["compression/high_quality"] = "true"
-		return [mapped, "VRAM Compressed (BPTC) -> DirectStorage VRAM Compressed (BC7 via compression/high_quality)", true]
+		return [mapped, "VRAM Compressed (BPTC) -> DirectStorage VRAM Compressed (BC7 via compression/high_quality)%s" % auto_note, true]
 	elif mode == "0":
 		if estimated_bytes >= TIER_LARGE_BYTES:
 			mapped["compression/mode"] = "1"
 			mapped["compression/high_quality"] = "false"
-			return [mapped, "Large Lossless (>= 16 MiB) -> DirectStorage Uncompressed", true]
+			return [mapped, "Large Lossless (>= 16 MiB) -> DirectStorage Uncompressed%s" % auto_note, true]
 		if lossless_policy in [LOSSLESS_POLICY_MIGRATE_LOSSLESS, LOSSLESS_POLICY_LOSSLESS_TO_LOSSY]:
 			if estimated_bytes < TIER_MEDIUM_BYTES:
-				return [null, "Lossless below 512 KiB - kept on .ctex (override via Action)", false]
+				return [null, "Lossless below 512 KiB - kept on .ctex (override via Action)%s" % auto_note, false]
 			if is_ui_asset_path(src_res):
-				return [null, "Lossless in UI/icon path - kept on .ctex (override via Action)", false]
+				return [null, "Lossless in UI/icon path - kept on .ctex (override via Action)%s" % auto_note, false]
 			mapped["compression/high_quality"] = "false"
 			if lossless_policy == LOSSLESS_POLICY_MIGRATE_LOSSLESS:
 				mapped["compression/mode"] = "1"
-				return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage Uncompressed", true]
+				return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage Uncompressed%s" % auto_note, true]
 			mapped["compression/mode"] = "0"
-			return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage VRAM Compressed (lossy)", true]
-		return [null, "Small/medium Lossless (< 16 MiB) - better kept on .ctex (override via Action)", false]
+			return [mapped, "Medium Lossless (>= 512 KiB) -> DirectStorage VRAM Compressed (lossy)%s" % auto_note, true]
+		return [null, "Small/medium Lossless (< 16 MiB) - better kept on .ctex (override via Action)%s" % auto_note, false]
 	elif mode in ["1", "4"]:
 		var mode_name := "Lossy" if mode == "1" else "Basis Universal"
-		return [null, "Incompatible compress/mode=%s (%s) — requires default importer" % [mode, mode_name], false]
+		return [null, "Incompatible compress/mode=%s (%s) - requires default importer%s" % [mode, mode_name, auto_note], false]
 
-	return [mapped, "Default DirectStorage parameters applied", true]
+	return [mapped, "Default DirectStorage parameters applied%s" % auto_note, true]
 
 
 ## Checks whether a .dds file is a 2D texture in a pixel format supported by DirectStorage Texture.
@@ -589,6 +603,10 @@ static func lossy_review_summary(
 		"lossy_lossless_bytes": 0,
 		"possible_normal_map_count": 0,
 		"possible_normal_map_bytes": 0,
+		"auto_normal_map_count": 0,
+		"auto_normal_map_bytes": 0,
+		"lossy_normal_map_count": 0,
+		"lossy_normal_map_bytes": 0,
 		"estimated_vram_savings_bytes": 0,
 	}
 	for raw in selected_entries:
@@ -600,6 +618,13 @@ static func lossy_review_summary(
 		var bytes := int(entry.get("estimated_bytes", 0))
 		out["lossy_lossless_count"] = int(out["lossy_lossless_count"]) + 1
 		out["lossy_lossless_bytes"] = int(out["lossy_lossless_bytes"]) + bytes
+		var mapped: Dictionary = entry.get("mapped_params", {})
+		if str(mapped.get("compress/normal_map", "0")).strip_edges() == "1":
+			out["lossy_normal_map_count"] = int(out["lossy_normal_map_count"]) + 1
+			out["lossy_normal_map_bytes"] = int(out["lossy_normal_map_bytes"]) + bytes
+		if bool(entry.get("normal_map_inferred", false)):
+			out["auto_normal_map_count"] = int(out["auto_normal_map_count"]) + 1
+			out["auto_normal_map_bytes"] = int(out["auto_normal_map_bytes"]) + bytes
 		if is_possible_detect_normal_map(entry):
 			out["possible_normal_map_count"] = int(out["possible_normal_map_count"]) + 1
 			out["possible_normal_map_bytes"] = int(out["possible_normal_map_bytes"]) + bytes
@@ -654,7 +679,9 @@ static func _apply_lossless_mapping(
 				map_policy = LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
 			elif map_policy == LOSSLESS_POLICY_ONLY_LOSSY:
 				map_policy = LOSSLESS_POLICY_LOSSLESS_TO_LOSSY
-	var lres := map_texture_params(lossless_params, map_bytes, map_policy, map_src)
+	var detection: Dictionary = out.get("_normal_detection", {})
+	var lres := map_texture_params(lossless_params, map_bytes, map_policy, map_src, detection)
+	_apply_normal_detection(out, detection)
 	var eligible := bool(lres[2])
 	out["mode"] = "adopt" if eligible else "skip"
 	out["base_mode"] = "adopt" if eligible else "skip"
@@ -840,7 +867,8 @@ static func _import_value_to_string(p_value: Variant) -> String:
 ## Each entry carries estimated_bytes for the selection presets and tier notes.
 static func scan(excludes: Array = [], lossless_policy: int = DEFAULT_LOSSLESS_POLICY) -> Array[Dictionary]:
 	var plan: Array[Dictionary] = []
-	_walk_dir("res://", excludes, plan)
+	var normal_index := NORMAL_DETECTOR.build_project_index(excludes)
+	_walk_dir("res://", excludes, plan, normal_index)
 
 	var cache := _load_footprint_cache()
 	var cached_entries: Dictionary = cache.get("entries", {})
@@ -859,9 +887,11 @@ static func scan(excludes: Array = [], lossless_policy: int = DEFAULT_LOSSLESS_P
 			dirty = true
 		if entry.has("_lossless_params"):
 			var lparams: Dictionary = entry["_lossless_params"]
+			var ldetection: Dictionary = entry.get("_normal_detection", {})
 			var lbytes := int(entry["estimated_bytes"])
-			var lres := map_texture_params(lparams, lbytes, lossless_policy, src)
+			var lres := map_texture_params(lparams, lbytes, lossless_policy, src, ldetection)
 			entry["lossless_policy"] = lossless_policy_name(lossless_policy)
+			_apply_normal_detection(entry, ldetection)
 			if bool(lres[2]):
 				entry["mode"] = "adopt"
 				entry["base_mode"] = "adopt"
@@ -889,7 +919,20 @@ static func scan(excludes: Array = [], lossless_policy: int = DEFAULT_LOSSLESS_P
 	return plan
 
 
-static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary]) -> void:
+## Copies detector results onto a plan entry so the UI can warn on inferred normals.
+static func _apply_normal_detection(entry: Dictionary, detection: Dictionary) -> void:
+	entry["normal_map_inferred"] = bool(detection.get("is_normal", false))
+	entry["normal_map_confidence"] = str(detection.get("confidence", "")) if bool(detection.get("is_normal", false)) else ""
+	entry["normal_map_rejected"] = bool(detection.get("rejected", false))
+	var evidence: Array = []
+	var raw: Variant = detection.get("evidence", [])
+	if raw is Array:
+		for item in raw:
+			evidence.append(str(item))
+	entry["normal_map_evidence"] = evidence
+
+
+static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary], project_index: Dictionary = {}) -> void:
 	var rel := dir_res.trim_prefix("res://").trim_prefix("/").trim_prefix("\\")
 	if rel != "" and _should_skip_dir(rel, excludes):
 		return
@@ -902,7 +945,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 		return
 
 	for d in da.get_directories():
-		_walk_dir(dir_res.path_join(d), excludes, plan)
+		_walk_dir(dir_res.path_join(d), excludes, plan, project_index)
 
 	for fn in da.get_files():
 		var ext := fn.get_extension().to_lower()
@@ -1028,14 +1071,17 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					params[k] = _import_value_to_string(cp.get_value("params", k, ""))
 
 			var mapped_res: Array
+			var detection := {}
 			if ext == "dds":
 				var compat := check_dds_compatibility(src_res)
 				if not bool(compat.get("compatible", false)):
-					mapped_res = [null, str(compat.get("reason", "Incompatible DDS — kept on Godot's importer")), false]
+					mapped_res = [null, str(compat.get("reason", "Incompatible DDS - kept on Godot's importer")), false]
 				else:
 					mapped_res = map_dds_params(params, compat)
 			else:
-				mapped_res = map_texture_params(params)
+				if str(params.get("compress/normal_map", "0")).strip_edges() == "0":
+					detection = NORMAL_DETECTOR.detect(src_res, params, project_index)
+				mapped_res = map_texture_params(params, 0, DEFAULT_LOSSLESS_POLICY, src_res, detection)
 
 			var mapped_dict = mapped_res[0]
 			var reason_str: String = mapped_res[1]
@@ -1062,9 +1108,11 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 				}
 				if ext != "dds" and str(params.get("compress/mode", "2")).strip_edges() == "0":
 					skip_entry["_lossless_params"] = params
+					skip_entry["_normal_detection"] = detection
+				_apply_normal_detection(skip_entry, detection)
 				plan.append(skip_entry)
 			else:
-				plan.append({
+				var adopt_entry := {
 					"source": src_res,
 					"mode": "adopt",
 					"base_mode": "adopt",
@@ -1076,7 +1124,9 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary])
 					"uid": uid,
 					"old_dests": old_dests,
 					"mapped_params": mapped_dict if mapped_dict is Dictionary else DS_DEFAULTS.duplicate(),
-				})
+				}
+				_apply_normal_detection(adopt_entry, detection)
+				plan.append(adopt_entry)
 		elif ext == "dds" and not bool(check_dds_compatibility(src_res).get("compatible", false)):
 			var dds_compat := check_dds_compatibility(src_res)
 			plan.append({

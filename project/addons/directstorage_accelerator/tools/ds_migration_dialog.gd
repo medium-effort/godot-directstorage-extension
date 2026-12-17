@@ -32,10 +32,14 @@ const HOVER_REARM_DISTANCE_PX := 4.0
 const CONFIRM_RESTORE := "restore"
 const CONFIRM_RESTART := "restart"
 const CONFIRM_LOSSY_MIGRATE := "lossy_migrate"
+const CONFIRM_AUTO_NORMAL := "auto_normal"
 ## Upper bound for letting the editor's own scan/import settle before restarting.
 const RESTART_SETTLE_TIMEOUT_MS := 30000
 ## Cancel button of the restart prompt: declining the restart reimports in-session.
 const RESTART_CANCEL_TEXT := "Reimport without restarting"
+const AUTO_NORMAL_ACTION_SUFFIX := " (auto - verify)"
+const REJECTED_NORMAL_ACTION_SUFFIX := " (check normal)"
+const AUTO_NORMAL_CONFIRM_MAX_NAMES := 15
 const ACTION_LABELS := [
 	"Skip (Keep Texture2D)",
 	"Migrate - VRAM Compressed",
@@ -191,6 +195,8 @@ func _setup_status_options() -> void:
 	_status_filter_option.add_item("Upgrade Only", 3)
 	_status_filter_option.add_item("Up to Date Only", 4)
 	_status_filter_option.add_item("Skipped Only", 5)
+	_status_filter_option.add_item("Auto-Detected Normal Maps Only", 6)
+	_status_filter_option.add_item("Normal-Name Review Only", 7)
 
 
 func _setup_preset_options() -> void:
@@ -324,10 +330,9 @@ func _update_detail_panel(item: TreeItem) -> void:
 			var format_desc := reason.split(" -> ")[0]
 			lines.append("Current format: %s" % _escape_bbcode(format_desc))
 		_append_format_detail(lines, entry)
+		_append_normal_detection_detail(lines, entry, true)
 		if CORE.is_lossy_lossless_entry(entry):
-			lines.append(_warning_bbcode_line(
-				"Quality risk: Lossy VRAM Compressed (S3TC BC1/BC3). Normal maps, smooth gradients, fine detail, and alpha sprites can visibly degrade; use Action > Migrate - Normal Map, Migrate - VRAM Uncompressed, or Skip for this row."
-			))
+			lines.append(_warning_bbcode_line(_lossy_lossless_warning_text(entry)))
 		if CORE.is_possible_detect_normal_map(entry):
 			lines.append(_warning_bbcode_line(
 				"Possible normal map: filename suggests normal data while the sidecar uses Detect; default lossy uses generic BC1. Choose Action > Migrate - Normal Map (BC5), Migrate - VRAM Uncompressed, or Skip."
@@ -337,6 +342,7 @@ func _update_detail_panel(item: TreeItem) -> void:
 		_append_format_detail(lines, entry)
 		if not reason.is_empty():
 			lines.append("Reason: %s" % _escape_bbcode(reason))
+		_append_normal_detection_detail(lines, entry, false)
 	lines.append("Path: %s" % _escape_bbcode(src))
 	var uid := str(entry.get("uid", ""))
 	if not uid.is_empty():
@@ -344,6 +350,46 @@ func _update_detail_panel(item: TreeItem) -> void:
 
 	_detail_title.text = src.get_file()
 	_detail_body.text = "\n".join(PackedStringArray(lines))
+
+
+func _normal_detection_evidence_text(entry: Dictionary) -> String:
+	var evidence_raw: Variant = entry.get("normal_map_evidence", [])
+	if not evidence_raw is Array:
+		return ""
+	var evidence_strings: Array[String] = []
+	for ev in evidence_raw:
+		evidence_strings.append(str(ev))
+	return "; ".join(PackedStringArray(evidence_strings))
+
+
+func _append_normal_detection_detail(lines: Array[String], entry: Dictionary, eligible: bool) -> void:
+	if bool(entry.get("normal_map_inferred", false)):
+		var confidence := str(entry.get("normal_map_confidence", "name_only"))
+		var guidance := "Verify this is really a normal map; if it is a regular asset choose \"Migrate - VRAM Compressed\"."
+		if not eligible:
+			guidance = "Verify this is really a normal map before choosing Action > Migrate - Normal Map."
+		lines.append(_warning_bbcode_line(
+			"Normal map auto-detected (%s). %s" % [confidence, guidance]
+		))
+		var evidence_text := _normal_detection_evidence_text(entry)
+		if not evidence_text.is_empty():
+			lines.append("Evidence: %s" % _escape_bbcode(evidence_text))
+	elif bool(entry.get("normal_map_rejected", false)):
+		lines.append(_warning_bbcode_line(
+			"Normal-map filename matched, but pixel analysis rejected normal-map content. Confirm manually; if this is really a normal map choose Action > Migrate - Normal Map."
+		))
+
+
+func _normal_detection_action_tooltip(entry: Dictionary, base_tooltip: String) -> String:
+	if bool(entry.get("normal_map_inferred", false)):
+		return "Auto-detected normal map (%s). Evidence: %s. %s" % [
+			str(entry.get("normal_map_confidence", "name_only")),
+			_normal_detection_evidence_text(entry),
+			base_tooltip,
+		]
+	if bool(entry.get("normal_map_rejected", false)):
+		return "Normal-map filename matched, but pixel analysis rejected normal-map content. Review manually; choose Migrate - Normal Map if it really is a normal map."
+	return base_tooltip
 
 
 func _mapped_is_layered(mapped: Dictionary) -> bool:
@@ -361,14 +407,32 @@ func _mapped_compression_mode(mapped: Dictionary) -> String:
 	return str(mapped.get("compression/mode", CORE.DS_DEFAULTS.get("compression/mode", "0"))).strip_edges()
 
 
+func _mapped_is_normal_map(mapped: Dictionary) -> bool:
+	return str(mapped.get("compress/normal_map", CORE.DS_DEFAULTS.get("compress/normal_map", "0"))).strip_edges() == "1"
+
+
+func _mapped_is_high_quality(mapped: Dictionary) -> bool:
+	return str(mapped.get("compression/high_quality", CORE.DS_DEFAULTS.get("compression/high_quality", "false"))).strip_edges().to_lower() == "true"
+
+
+func _lossy_lossless_warning_text(entry: Dictionary) -> String:
+	var mapped: Dictionary = entry.get("mapped_params", {})
+	if _mapped_is_normal_map(mapped):
+		var codec := "BC7" if _mapped_is_high_quality(mapped) else "BC5"
+		return "Quality risk: Lossy VRAM Compressed (%s normal map). Normal data is block-compressed; verify visual quality before migrating. Use Action > Migrate - VRAM Uncompressed or Skip for lossless fidelity." % codec
+	if _mapped_is_high_quality(mapped):
+		return "Quality risk: Lossy VRAM Compressed (BPTC BC7). Smooth gradients, fine detail, and alpha sprites can visibly degrade; use Action > Migrate - Normal Map, Migrate - VRAM Uncompressed, or Skip for this row."
+	return "Quality risk: Lossy VRAM Compressed (S3TC BC1/BC3). Normal maps, smooth gradients, fine detail, and alpha sprites can visibly degrade; use Action > Migrate - Normal Map, Migrate - VRAM Uncompressed, or Skip for this row."
+
+
 func _append_format_detail(lines: Array[String], entry: Dictionary) -> void:
 	var mapped: Dictionary = entry.get("mapped_params", {})
 	if mapped.is_empty():
 		return
 	var layered := _mapped_is_layered(mapped)
 	var mode := _mapped_compression_mode(mapped)
-	var high_quality := str(mapped.get("compression/high_quality", CORE.DS_DEFAULTS.get("compression/high_quality", "false"))).strip_edges().to_lower() == "true"
-	var normal_map := str(mapped.get("compress/normal_map", CORE.DS_DEFAULTS.get("compress/normal_map", "0"))).strip_edges() == "1"
+	var high_quality := _mapped_is_high_quality(mapped)
+	var normal_map := _mapped_is_normal_map(mapped)
 	var color_space := str(mapped.get("compression/color_space", CORE.DS_DEFAULTS.get("compression/color_space", "1"))).strip_edges()
 	var format_desc := "VRAM Uncompressed" if mode == "1" else "VRAM Compressed"
 	if mode != "1" and not layered:
@@ -487,6 +551,17 @@ func _on_scan_pressed() -> void:
 	_log("Scan finished. Discovered %d textures." % _plan.size())
 	if not _embedded_containers.is_empty():
 		_log("Embedded textures in %d .gltf/.glb container(s) are outside this tool's scope (listed in the coverage report)." % _embedded_containers.size())
+	var auto_normal_count := 0
+	var rejected_normal_count := 0
+	for entry in _plan:
+		if bool(entry.get("normal_map_inferred", false)):
+			auto_normal_count += 1
+		elif bool(entry.get("normal_map_rejected", false)):
+			rejected_normal_count += 1
+	if auto_normal_count > 0:
+		_log("[WARN] %d texture(s) auto-detected as normal maps; review them before migrating." % auto_normal_count)
+	if rejected_normal_count > 0:
+		_log("[WARN] %d normal-like filename(s) were rejected by pixel analysis; review them manually before migrating." % rejected_normal_count)
 
 
 func _get_folder_icon() -> Texture2D:
@@ -596,13 +671,25 @@ func _rebuild_tree() -> void:
 				var mapped_params: Dictionary = entry.get("mapped_params", {})
 				action_idx = CORE.action_for_params(mapped_params)
 
-				file_item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
+				var action_label: String = ACTION_LABELS[action_idx]
+				if action_idx == CORE.ACTION_NORMAL_MAP and bool(entry.get("normal_map_inferred", false)):
+					action_label += AUTO_NORMAL_ACTION_SUFFIX
+				elif bool(entry.get("normal_map_rejected", false)):
+					action_label += REJECTED_NORMAL_ACTION_SUFFIX
+				file_item.set_text(COL_ACTION, action_label)
+				file_item.set_tooltip_text(COL_ACTION, _normal_detection_action_tooltip(entry, "Click to choose migration action."))
 				file_item.set_checked(COL_ASSET, CORE.should_auto_check(est_bytes, _preset_index))
 				file_item.set_editable(COL_ASSET, true)
 				file_item.set_selectable(COL_ASSET, true)
 			else:
 				action_idx = 0 # Skip
-				file_item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
+				var skip_label: String = ACTION_LABELS[action_idx]
+				if bool(entry.get("normal_map_inferred", false)):
+					skip_label += AUTO_NORMAL_ACTION_SUFFIX
+				elif bool(entry.get("normal_map_rejected", false)):
+					skip_label += REJECTED_NORMAL_ACTION_SUFFIX
+				file_item.set_text(COL_ACTION, skip_label)
+				file_item.set_tooltip_text(COL_ACTION, _normal_detection_action_tooltip(entry, "Click to choose migration action."))
 				file_item.set_checked(COL_ASSET, false)
 				file_item.set_editable(COL_ASSET, false)
 				file_item.set_selectable(COL_ASSET, true)
@@ -662,6 +749,10 @@ func _apply_filters() -> void:
 				status_match = (mode == "up_to_date")
 			5: # Skipped Only
 				status_match = (mode == "skip")
+			6: # Auto-Detected Normal Maps Only
+				status_match = bool(entry.get("normal_map_inferred", false))
+			7: # Normal-Name Review Only
+				status_match = bool(entry.get("normal_map_rejected", false))
 
 		var visible := text_match and status_match
 		file_item.visible = visible
@@ -1029,6 +1120,10 @@ func _handle_action_selected(item: TreeItem, entry: Dictionary, action_idx: int)
 	if action_idx < 0 or action_idx >= ACTION_LABELS.size():
 		return
 	item.set_text(COL_ACTION, ACTION_LABELS[action_idx])
+	# An explicit user action confirms the row, so the auto-normal/review warnings no longer apply.
+	entry["normal_map_inferred"] = false
+	entry["normal_map_rejected"] = false
+	item.set_tooltip_text(COL_ACTION, "Click to choose migration action")
 	match action_idx:
 		CORE.ACTION_SKIP: # Skip (Keep Texture2D)
 			entry["eligible"] = false
@@ -1216,6 +1311,17 @@ func _update_summary_and_actions() -> void:
 	_summary_label.text = "Discovered: %d | Eligible: %d | Selected: %d | Up to date: %d | Skipped: %d" % [
 		total, eligible_count, selected_count, up_to_date_count, skip_count
 	]
+	var auto_normal_count := 0
+	var rejected_normal_count := 0
+	for entry in _plan:
+		if bool(entry.get("normal_map_inferred", false)):
+			auto_normal_count += 1
+		elif bool(entry.get("normal_map_rejected", false)):
+			rejected_normal_count += 1
+	if auto_normal_count > 0:
+		_summary_label.text += " | Auto-detected normals: %d" % auto_normal_count
+	if rejected_normal_count > 0:
+		_summary_label.text += " | Normal-name review: %d" % rejected_normal_count
 	_migrate_button.text = "Migrate Selected (%d)" % selected_count
 	_migrate_button.disabled = (_is_busy or selected_count == 0)
 	var selected_entries := _get_checked_entries()
@@ -1227,8 +1333,13 @@ func _update_summary_and_actions() -> void:
 	)
 	var coverage_summary := _format_coverage_summary(coverage)
 	var review := CORE.lossy_review_summary(selected_entries, CORE.DEFAULT_LOSSLESS_POLICY)
-	if int(review.get("lossy_lossless_count", 0)) > 0:
-		coverage_summary += " | Lossy S3TC: review normal maps/gradients/alpha sprites"
+	var lossy_total := int(review.get("lossy_lossless_count", 0))
+	if lossy_total > 0:
+		var lossy_normal := int(review.get("lossy_normal_map_count", 0))
+		if lossy_total > lossy_normal:
+			coverage_summary += " | Lossy S3TC: review normal maps/gradients/alpha sprites"
+		elif lossy_normal > 0:
+			coverage_summary += " | Lossy normal-map compression: review normal-map quality"
 	_coverage_label.text = coverage_summary
 	_update_detail_panel(_asset_tree.get_selected())
 
@@ -1365,6 +1476,11 @@ func _format_lossy_migration_warning(review: Dictionary) -> String:
 	var savings := int(review.get("estimated_vram_savings_bytes", 0))
 	var normal_count := int(review.get("possible_normal_map_count", 0))
 	var normal_bytes := int(review.get("possible_normal_map_bytes", 0))
+	var auto_normal_count := int(review.get("auto_normal_map_count", 0))
+	var auto_normal_bytes := int(review.get("auto_normal_map_bytes", 0))
+	var lossy_normal_count := int(review.get("lossy_normal_map_count", 0))
+	var lossy_normal_bytes := int(review.get("lossy_normal_map_bytes", 0))
+	var generic_lossy_count := maxi(0, count - lossy_normal_count)
 	var text := "About to migrate %d Lossless texture(s) (%s) to lossy VRAM Compressed.\n\n" % [
 		count, CORE._format_bytes(bytes)
 	]
@@ -1373,9 +1489,22 @@ func _format_lossy_migration_warning(review: Dictionary) -> String:
 		text += "Possible normal maps (filename suggests a normal map) still on Detect/generic BC1: %d (%s). Consider Action > Migrate - Normal Map (BC5), Migrate - VRAM Uncompressed, or Skip.\n" % [
 			normal_count, CORE._format_bytes(normal_bytes)
 		]
+	elif auto_normal_count > 0:
+		text += "Auto-detected normal maps in this selection: %d (%s); these use the Normal Map (BC5, linear) path, not generic BC1.\n" % [
+			auto_normal_count, CORE._format_bytes(auto_normal_bytes)
+		]
+	elif lossy_normal_count > 0:
+		text += "Normal-map compression in this selection: %d (%s). These use BC5/BC7 normal-map compression, not S3TC BC1/BC3.\n" % [
+			lossy_normal_count, CORE._format_bytes(lossy_normal_bytes)
+		]
 	else:
-		text += "No filename-identified normal-map risks were found; still review normal maps manually.\n"
-	text += "\nS3TC BC1/BC3 is lossy. Normal maps, smooth gradients, fine grain, and alpha sprites may show visible degradation.\n\nContinue with lossy migration?"
+		text += "No unconfirmed filename-identified normal-map risks were found; still review normal maps manually.\n"
+	if generic_lossy_count == 0 and lossy_normal_count > 0:
+		text += "\nBC5/BC7 normal-map compression is lossy; verify normal-map quality before migrating.\n\nContinue with lossy migration?"
+	elif generic_lossy_count > 0 and lossy_normal_count > 0:
+		text += "\nGeneric lossy VRAM Compressed textures use S3TC BC1/BC3, which can visibly degrade smooth gradients, fine grain, and alpha sprites. Normal-map rows use BC5/BC7.\n\nContinue with lossy migration?"
+	else:
+		text += "\nS3TC BC1/BC3 is lossy. Normal maps, smooth gradients, fine grain, and alpha sprites may show visible degradation.\n\nContinue with lossy migration?"
 	return text
 
 
@@ -1400,7 +1529,46 @@ func _set_busy(busy: bool) -> void:
 	_progress_bar.visible = busy
 
 
-func _on_migrate_pressed() -> void:
+func _get_auto_detected_normal_entries(entries: Array) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	for entry in entries:
+		if entry is Dictionary and bool((entry as Dictionary).get("normal_map_inferred", false)):
+			out.append(entry as Dictionary)
+	return out
+
+
+func _build_auto_normal_confirmation_text(entries: Array) -> String:
+	var names: Array[String] = []
+	for entry in entries:
+		if entry is Dictionary:
+			names.append(str((entry as Dictionary).get("source", "")).get_file())
+	var shown: Array = names.slice(0, min(names.size(), AUTO_NORMAL_CONFIRM_MAX_NAMES))
+	var lines: PackedStringArray = PackedStringArray([
+		"%d selected texture(s) were auto-detected as normal maps." % entries.size(),
+		"Please verify they are really normal maps and not regular assets (for example a UI or idle texture whose name contains \"_normal\").",
+		"",
+	])
+	for line in shown:
+		lines.append("  - " + line)
+	if names.size() > shown.size():
+		lines.append("  ... and %d more (use the Auto-Detected Normal Maps Only filter to review all)" % (names.size() - shown.size()))
+	lines.append("")
+	lines.append("Continue migrating these as normal maps (BC5 / RGTC_RG)?")
+	return "\n".join(lines)
+
+
+func _prepare_auto_normal_confirmation(entries: Array) -> bool:
+	var auto_normals := _get_auto_detected_normal_entries(entries)
+	if auto_normals.is_empty():
+		return false
+	_pending_action = CONFIRM_AUTO_NORMAL
+	_confirm_dialog.ok_button_text = "Migrate Anyway"
+	_confirm_dialog.cancel_button_text = "Cancel"
+	_confirm_dialog.dialog_text = _build_auto_normal_confirmation_text(auto_normals)
+	return true
+
+
+func _on_migrate_pressed(auto_normal_confirmed: bool = false) -> void:
 	if _is_busy:
 		return
 	var selected := _get_checked_entries()
@@ -1410,6 +1578,10 @@ func _on_migrate_pressed() -> void:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null and fs.is_scanning():
 		_log("[WARN] Cannot start migration: EditorFileSystem is currently scanning. Please wait and retry.")
+		return
+
+	if not auto_normal_confirmed and _prepare_auto_normal_confirmation(selected):
+		_confirm_dialog.popup_centered()
 		return
 
 	var review := CORE.lossy_review_summary(selected, CORE.DEFAULT_LOSSLESS_POLICY)
@@ -1565,6 +1737,12 @@ func _on_restore_file_selected(path: String) -> void:
 
 
 func _on_confirm_dialog_confirmed() -> void:
+	if _pending_action == CONFIRM_AUTO_NORMAL:
+		_pending_action = ""
+		_confirm_dialog.ok_button_text = "OK"
+		_confirm_dialog.cancel_button_text = "Cancel"
+		_on_migrate_pressed(true)
+		return
 	if _pending_action == CONFIRM_RESTART:
 		_pending_action = ""
 		_confirm_dialog.ok_button_text = "OK"
@@ -1681,6 +1859,11 @@ func _on_confirm_dialog_canceled() -> void:
 	if _pending_action == CONFIRM_LOSSY_MIGRATE:
 		_pending_action = ""
 		_pending_migration_entries = []
+		_confirm_dialog.ok_button_text = "OK"
+		_confirm_dialog.cancel_button_text = "Cancel"
+		return
+	if _pending_action == CONFIRM_AUTO_NORMAL:
+		_pending_action = ""
 		_confirm_dialog.ok_button_text = "OK"
 		_confirm_dialog.cancel_button_text = "Cancel"
 		return

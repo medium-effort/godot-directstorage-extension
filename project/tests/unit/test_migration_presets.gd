@@ -884,3 +884,33 @@ func test_lossy_warning_details_confirmation_and_coverage_note() -> void:
 	assert_eq(dialog._pending_migration_entries.size(), 0)
 	assert_eq(dialog._confirm_dialog.ok_button_text, "OK")
 
+
+func test_explicit_normal_map_action_warning_uses_bc5_not_s3tc() -> void:
+	var dialog = DIALOG_SCENE.instantiate()
+	add_child_autofree(dialog)
+	var medium := 6 * 1024 * 1024
+	var entry := _lossless_entry("res://art/cliff_normal_01.png", medium, false)
+	var plan: Array[Dictionary] = [entry]
+	dialog._plan = plan
+	dialog._rebuild_tree()
+	var item := _file_item_for(dialog, "res://art/cliff_normal_01.png")
+	assert_not_null(item)
+	dialog._handle_action_selected(item, entry, CORE.ACTION_NORMAL_MAP)
+	dialog._update_detail_panel(item)
+	var detail: String = dialog._detail_body.text
+	assert_true(detail.contains("DirectStorage format: VRAM Compressed (BC5)"), detail)
+	assert_true(detail.contains("Quality risk: Lossy VRAM Compressed (BC5 normal map)"), detail)
+	assert_false(detail.contains("S3TC BC1/BC3"), detail)
+	assert_false(detail.contains("use Action > Migrate - Normal Map"), detail)
+
+	var review := CORE.lossy_review_summary([entry], CORE.DEFAULT_LOSSLESS_POLICY)
+	assert_eq(int(review.get("lossy_normal_map_count", 0)), 1)
+	assert_eq(int(review.get("lossy_normal_map_bytes", 0)), medium)
+	dialog._update_summary_and_actions()
+	assert_true(dialog._coverage_label.text.contains("Lossy normal-map compression"), dialog._coverage_label.text)
+	assert_false(dialog._coverage_label.text.contains("Lossy S3TC"), dialog._coverage_label.text)
+	var warning: String = dialog._format_lossy_migration_warning(review)
+	assert_true(warning.contains("BC5/BC7 normal-map compression"), warning)
+	assert_false(warning.contains("S3TC BC1/BC3 is lossy"), warning)
+	assert_false(warning.contains("Possible normal maps"), warning)
+
