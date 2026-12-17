@@ -1207,16 +1207,31 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary],
 # Coverage Reporting & Embedded Texture Containers
 # ==============================================================================
 
-## Finds .gltf/.glb containers respecting the scanner's skip rules so the coverage
-## report can list textures embedded in files this migration tool cannot rewrite.
-static func discover_embedded_texture_containers(excludes: Array = []) -> Array[String]:
-	var out: Array[String] = []
+## Finds .gltf/.glb containers respecting the scanner's skip rules and returns
+## structured metadata for those that actually contain embedded images. Each
+## entry: {"source", "embedded_image_count", "embedded_normal_texture_count"}.
+## `embedded_normal_texture_count` counts material normalTexture slots whose
+## image is embedded (metadata only, no pixel decoding).
+static func inspect_embedded_texture_containers(excludes: Array = []) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
 	_walk_embedded_containers("res://", excludes, out)
-	out.sort()
+	out.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
+		return str(a.get("source", "")) < str(b.get("source", ""))
+	)
 	return out
 
 
-static func _walk_embedded_containers(dir_res: String, excludes: Array, out: Array[String]) -> void:
+## Finds .gltf/.glb containers respecting the scanner's skip rules so the coverage
+## report can list textures embedded in files this migration tool cannot rewrite.
+## Containers without embedded images are omitted.
+static func discover_embedded_texture_containers(excludes: Array = []) -> Array[String]:
+	var out: Array[String] = []
+	for container in inspect_embedded_texture_containers(excludes):
+		out.append(str(container.get("source", "")))
+	return out
+
+
+static func _walk_embedded_containers(dir_res: String, excludes: Array, out: Array[Dictionary]) -> void:
 	var rel := dir_res.trim_prefix("res://").trim_prefix("/").trim_prefix("\\")
 	if rel != "" and _should_skip_dir(rel, excludes):
 		return
@@ -1229,7 +1244,87 @@ static func _walk_embedded_containers(dir_res: String, excludes: Array, out: Arr
 		_walk_embedded_containers(dir_res.path_join(d), excludes, out)
 	for fn in da.get_files():
 		if fn.get_extension().to_lower() in EMBEDDED_TEXTURE_CONTAINER_EXTS:
-			out.append(dir_res.path_join(fn))
+			var info := _inspect_embedded_texture_container(dir_res.path_join(fn))
+			if not info.is_empty():
+				out.append(info)
+
+
+static func _read_embedded_container_json(path: String) -> Variant:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return null
+	if path.get_extension().to_lower() == "gltf":
+		var text := f.get_as_text()
+		f.close()
+		return JSON.parse_string(text)
+	var header := f.get_buffer(20)
+	if header.size() < 20:
+		f.close()
+		return null
+	if header.decode_u32(0) != 0x46546C67 or header.decode_u32(16) != 0x4E4F534A:
+		f.close()
+		return null
+	var chunk_len := int(header.decode_u32(12))
+	if chunk_len <= 0 or 20 + chunk_len > int(f.get_length()):
+		f.close()
+		return null
+	f.seek(20)
+	var chunk := f.get_buffer(chunk_len)
+	f.close()
+	return JSON.parse_string(chunk.get_string_from_utf8())
+
+
+static func _inspect_embedded_texture_container(path: String) -> Dictionary:
+	var doc: Variant = _read_embedded_container_json(path)
+	if not doc is Dictionary:
+		return {}
+	var doc_dict: Dictionary = doc
+	var images_raw: Variant = doc_dict.get("images", [])
+	if not images_raw is Array:
+		return {}
+	var images: Array = images_raw
+	if images.is_empty():
+		return {}
+	var embedded_indices := {}
+	var embedded_image_count := 0
+	for i in range(images.size()):
+		var img_raw: Variant = images[i]
+		if not img_raw is Dictionary:
+			continue
+		var img: Dictionary = img_raw
+		var uri := str(img.get("uri", ""))
+		if img.has("bufferView") or uri.begins_with("data:"):
+			embedded_indices[i] = true
+			embedded_image_count += 1
+	if embedded_image_count == 0:
+		return {}
+	var embedded_normal_texture_count := 0
+	var textures_raw: Variant = doc_dict.get("textures", [])
+	var materials_raw: Variant = doc_dict.get("materials", [])
+	if textures_raw is Array and materials_raw is Array:
+		var textures: Array = textures_raw
+		var materials: Array = materials_raw
+		for mat_raw in materials:
+			if not mat_raw is Dictionary:
+				continue
+			var mat: Dictionary = mat_raw
+			var normal_raw: Variant = mat.get("normalTexture", null)
+			if not normal_raw is Dictionary:
+				continue
+			var tex_index := int((normal_raw as Dictionary).get("index", -1))
+			if tex_index < 0 or tex_index >= textures.size():
+				continue
+			var tex_raw: Variant = textures[tex_index]
+			if not tex_raw is Dictionary:
+				continue
+			var source_index := int((tex_raw as Dictionary).get("source", -1))
+			if embedded_indices.has(source_index):
+				embedded_normal_texture_count += 1
+	return {
+		"source": path,
+		"embedded_image_count": embedded_image_count,
+		"embedded_normal_texture_count": embedded_normal_texture_count,
+	}
 
 
 ## Builds a pure coverage report for a scan plan and the entries selected for migration.
@@ -1306,9 +1401,26 @@ static func build_coverage_report(
 		skipped_candidates.resize(COVERAGE_MAX_LARGEST_SKIPPED)
 
 	var container_files: Array[String] = []
+	var container_embedded_images := 0
+	var container_normal_refs := 0
+	var has_container_details := false
 	for container in embedded_containers:
-		container_files.append(str(container))
+		if container is Dictionary:
+			var info: Dictionary = container
+			container_files.append(str(info.get("source", "")))
+			container_embedded_images += int(info.get("embedded_image_count", 0))
+			container_normal_refs += int(info.get("embedded_normal_texture_count", 0))
+			has_container_details = true
+		else:
+			container_files.append(str(container))
 	container_files.sort()
+	var embedded_report := {
+		"count": container_files.size(),
+		"files": container_files,
+	}
+	if has_container_details:
+		embedded_report["embedded_image_count"] = container_embedded_images
+		embedded_report["embedded_normal_texture_count"] = container_normal_refs
 
 	var ratio := 0.0
 	if total_bytes > 0:
@@ -1330,10 +1442,7 @@ static func build_coverage_report(
 		"largest_skipped": skipped_candidates,
 		"projected_vram_delta_bytes": projected_vram_delta,
 		"projected_vram_compressed_bytes": projected_vram_compressed,
-		"embedded_containers": {
-			"count": container_files.size(),
-			"files": container_files,
-		},
+		"embedded_containers": embedded_report,
 	}
 
 
@@ -1772,7 +1881,7 @@ static func apply_migration(
 		result["coverage"] = build_coverage_report(
 			full_plan,
 			entries,
-			discover_embedded_texture_containers(),
+			inspect_embedded_texture_containers(),
 			lossless_policy
 		)
 	return result

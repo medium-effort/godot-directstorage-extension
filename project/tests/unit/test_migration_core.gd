@@ -478,6 +478,20 @@ func _write_text(path: String, text: String) -> void:
 	f.close()
 
 
+func _make_glb_bytes(json_text: String) -> PackedByteArray:
+	var json_bytes := json_text.to_utf8_buffer()
+	while json_bytes.size() % 4 != 0:
+		json_bytes.append(0x20)
+	var header := PackedByteArray()
+	header.resize(20)
+	header.encode_u32(0, 0x46546C67) # "glTF"
+	header.encode_u32(4, 2)
+	header.encode_u32(8, 20 + json_bytes.size())
+	header.encode_u32(12, json_bytes.size())
+	header.encode_u32(16, 0x4E4F534A) # "JSON"
+	return header + json_bytes
+
+
 func _write_fake_ctex_at(path: String, width: int, height: int, extra_mips: int, format: int) -> void:
 	var data := PackedByteArray()
 	data.resize(52)
@@ -846,7 +860,12 @@ func test_lossless_policy_coverage_report_and_apply_attachment() -> void:
 		tiny_src, tiny_ctex, "0", "0", 64, 64, 0, 5, "uid://ds_cover_tiny"
 	)
 	var model_path := TEST_DIR + "/model.gltf"
-	_write_text(model_path, "{}")
+	_write_text(model_path, JSON.stringify({
+		"asset": {"version": "2.0"},
+		"images": [{"uri": "data:image/png;base64,AAAA"}],
+		"textures": [{"source": 0}],
+		"materials": [{"normalTexture": {"index": 0}}],
+	}))
 
 	var base_plan: Array[Dictionary] = CORE.scan()
 	var base_normal := _find_entry(base_plan, normal_src)
@@ -890,9 +909,17 @@ func test_lossless_policy_coverage_report_and_apply_attachment() -> void:
 
 	var containers := CORE.discover_embedded_texture_containers()
 	assert_true(containers.has(model_path))
+	var container_info := CORE.inspect_embedded_texture_containers()
+	var model_info := {}
+	for container_entry in container_info:
+		if str(container_entry.get("source", "")) == model_path:
+			model_info = container_entry
+	assert_false(model_info.is_empty(), str(container_info))
+	assert_eq(int(model_info.get("embedded_image_count", 0)), 1)
+	assert_eq(int(model_info.get("embedded_normal_texture_count", 0)), 1)
 	var selected_uc: Array[Dictionary] = [uc_normal]
 	var report_uc := CORE.build_coverage_report(
-		uc_plan, selected_uc, containers, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+		uc_plan, selected_uc, container_info, CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
 	)
 	assert_eq(int(report_uc.get("schema", 0)), CORE.COVERAGE_SCHEMA)
 	assert_eq(str(report_uc.get("lossless_policy", "")), "migrate_lossless")
@@ -932,6 +959,8 @@ func test_lossless_policy_coverage_report_and_apply_attachment() -> void:
 	var embedded: Dictionary = report_uc.get("embedded_containers", {})
 	assert_true(int(embedded.get("count", 0)) >= 1)
 	assert_true((embedded.get("files", []) as Array).has(model_path))
+	assert_eq(int(embedded.get("embedded_image_count", -1)), 1)
+	assert_eq(int(embedded.get("embedded_normal_texture_count", -1)), 1)
 	var vram_uc := int(report_uc.get("projected_vram_delta_bytes", 0))
 	assert_eq(vram_uc, normal_bytes)
 	assert_eq(
@@ -1174,3 +1203,68 @@ func test_preloader_exr_eligibility_and_dependency_resolution() -> void:
 		Preloader._resolve_dependency_path("uid://abc123::CompressedTexture2DArray::res://baked.exr"),
 		"res://baked.exr"
 	)
+
+
+func test_embedded_texture_container_discovery_requires_embedded_images() -> void:
+	var data_uri_path := TEST_DIR + "/data_uri.gltf"
+	_write_text(data_uri_path, JSON.stringify({
+		"asset": {"version": "2.0"},
+		"images": [{"uri": "data:image/png;base64,AAAA"}],
+		"textures": [{"source": 0}],
+		"materials": [{"normalTexture": {"index": 0}}],
+	}))
+	var external_only_path := TEST_DIR + "/external_only.gltf"
+	_write_text(external_only_path, JSON.stringify({
+		"asset": {"version": "2.0"},
+		"images": [{"uri": "albedo.png"}],
+	}))
+	var empty_gltf_path := TEST_DIR + "/empty.gltf"
+	_write_text(empty_gltf_path, JSON.stringify({"asset": {"version": "2.0"}, "images": []}))
+	var broken_gltf_path := TEST_DIR + "/broken.gltf"
+	_write_text(broken_gltf_path, "{not json")
+	var glb_path := TEST_DIR + "/embedded.glb"
+	_write_bytes(glb_path, _make_glb_bytes(JSON.stringify({
+		"asset": {"version": "2.0"},
+		"images": [{"bufferView": 0, "mimeType": "image/png"}],
+		"textures": [{"source": 0}],
+		"materials": [{"normalTexture": {"index": 0}}],
+	})))
+	var empty_glb_path := TEST_DIR + "/empty.glb"
+	_write_bytes(empty_glb_path, _make_glb_bytes(JSON.stringify({"asset": {"version": "2.0"}})))
+	var broken_glb_path := TEST_DIR + "/broken.glb"
+	_write_bytes(broken_glb_path, PackedByteArray([1, 2, 3]))
+	var mixed_path := TEST_DIR + "/mixed.gltf"
+	_write_text(mixed_path, JSON.stringify({
+		"asset": {"version": "2.0"},
+		"images": [
+			{"uri": "data:image/png;base64,AAAA"},
+			{"uri": "external_normal.png"},
+		],
+		"textures": [{"source": 0}, {"source": 1}],
+		"materials": [{"normalTexture": {"index": 1}}],
+	}))
+
+	var containers := CORE.discover_embedded_texture_containers()
+	# Malformed fixture JSON/GLB logs engine parse errors; acknowledge them for GUT.
+	for tracked_error in get_errors():
+		tracked_error.handled = true
+	assert_true(containers.has(data_uri_path))
+	assert_true(containers.has(glb_path))
+	assert_true(containers.has(mixed_path))
+	assert_false(containers.has(external_only_path))
+	assert_false(containers.has(empty_gltf_path))
+	assert_false(containers.has(broken_gltf_path))
+	assert_false(containers.has(empty_glb_path))
+	assert_false(containers.has(broken_glb_path))
+
+	var by_source := {}
+	for container_entry in CORE.inspect_embedded_texture_containers():
+		by_source[str(container_entry.get("source", ""))] = container_entry
+	for tracked_error in get_errors():
+		tracked_error.handled = true
+	assert_eq(int(by_source.get(data_uri_path, {}).get("embedded_image_count", 0)), 1)
+	assert_eq(int(by_source.get(data_uri_path, {}).get("embedded_normal_texture_count", 0)), 1)
+	assert_eq(int(by_source.get(glb_path, {}).get("embedded_image_count", 0)), 1)
+	assert_eq(int(by_source.get(glb_path, {}).get("embedded_normal_texture_count", 0)), 1)
+	assert_eq(int(by_source.get(mixed_path, {}).get("embedded_image_count", 0)), 1)
+	assert_eq(int(by_source.get(mixed_path, {}).get("embedded_normal_texture_count", 0)), 0)

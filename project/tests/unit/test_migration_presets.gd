@@ -736,6 +736,22 @@ func test_coverage_report_formatting_helpers() -> void:
 	assert_false(joined.contains("Lossless to lossy"))
 	assert_false(joined.contains("Migrate lossless"))
 
+	var info_report := CORE.build_coverage_report(
+		plan,
+		plan,
+		[{
+			"source": "res://a/model.glb",
+			"embedded_image_count": 3,
+			"embedded_normal_texture_count": 2,
+		}],
+		CORE.LOSSLESS_POLICY_MIGRATE_LOSSLESS
+	)
+	var info_summary: String = dialog._format_coverage_summary(info_report)
+	assert_true(info_summary.contains("Embedded .gltf/.glb: 1 (2 normal-map refs)"), info_summary)
+	var info_lines := "\n".join(PackedStringArray(dialog._format_coverage_lines(info_report)))
+	assert_true(info_lines.contains("(3 embedded image(s), 2 normal-map texture reference(s))"), info_lines)
+	assert_true(info_lines.contains("res://a/model.glb"), info_lines)
+
 	# A lossless-source row mapped to VRAM Compressed only should not show the lossless VRAM metric.
 	var compressed_only: Array[Dictionary] = [
 		CORE.resolve_entry_for_policy(

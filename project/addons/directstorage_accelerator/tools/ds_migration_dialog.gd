@@ -96,6 +96,7 @@ const PRESET_HINTS := [
 
 var _plan: Array[Dictionary] = []
 var _embedded_containers: Array[String] = []
+var _embedded_container_info: Array[Dictionary] = []
 var _backup_sidecar_index: Dictionary = {}
 var _file_items: Array[TreeItem] = []
 var _preset_index := CORE.PRESET_DROP_IN
@@ -545,12 +546,24 @@ func _on_scan_pressed() -> void:
 		return
 	_log("Scanning project for textures...")
 	_plan = CORE.scan()
-	_embedded_containers = CORE.discover_embedded_texture_containers()
+	_embedded_container_info = CORE.inspect_embedded_texture_containers()
+	_embedded_containers.clear()
+	for container_info in _embedded_container_info:
+		_embedded_containers.append(str(container_info.get("source", "")))
 	_backup_sidecar_index = CORE.build_backup_sidecar_index()
 	_rebuild_tree()
 	_log("Scan finished. Discovered %d textures." % _plan.size())
 	if not _embedded_containers.is_empty():
-		_log("Embedded textures in %d .gltf/.glb container(s) are outside this tool's scope (listed in the coverage report)." % _embedded_containers.size())
+		var embedded_images := 0
+		var embedded_normals := 0
+		for container_info in _embedded_container_info:
+			embedded_images += int(container_info.get("embedded_image_count", 0))
+			embedded_normals += int(container_info.get("embedded_normal_texture_count", 0))
+		var embedded_detail := " (%d embedded image(s)" % embedded_images
+		if embedded_normals > 0:
+			embedded_detail += ", %d normal-map texture reference(s)" % embedded_normals
+		embedded_detail += ")"
+		_log("Embedded textures in %d .gltf/.glb container(s)%s are outside this tool's scope (listed in the coverage report)." % [_embedded_containers.size(), embedded_detail])
 	var auto_normal_count := 0
 	var rejected_normal_count := 0
 	for entry in _plan:
@@ -1328,7 +1341,7 @@ func _update_summary_and_actions() -> void:
 	var coverage := CORE.build_coverage_report(
 		_plan,
 		selected_entries,
-		_embedded_containers,
+		_embedded_container_info,
 		CORE.DEFAULT_LOSSLESS_POLICY
 	)
 	var coverage_summary := _format_coverage_summary(coverage)
@@ -1365,6 +1378,10 @@ func _format_coverage_summary(report: Dictionary) -> String:
 	var embedded_count := int(embedded.get("count", 0))
 	if embedded_count > 0:
 		summary += " | Embedded .gltf/.glb: %d" % embedded_count
+		if embedded.has("embedded_normal_texture_count"):
+			var embedded_normals := int(embedded.get("embedded_normal_texture_count", 0))
+			if embedded_normals > 0:
+				summary += " (%d normal-map refs)" % embedded_normals
 	return summary
 
 
@@ -1416,7 +1433,14 @@ func _format_coverage_lines(report: Dictionary) -> Array[String]:
 	var embedded_files: Array = embedded.get("files", [])
 	var embedded_count := int(embedded.get("count", embedded_files.size()))
 	if embedded_count > 0:
-		lines.append("Embedded textures in %d .gltf/.glb container(s) are not migrated by this tool:" % embedded_count)
+		var embedded_detail := ""
+		if embedded.has("embedded_image_count"):
+			embedded_detail = " (%d embedded image(s)" % int(embedded.get("embedded_image_count", 0))
+			var embedded_normals := int(embedded.get("embedded_normal_texture_count", 0))
+			if embedded_normals > 0:
+				embedded_detail += ", %d normal-map texture reference(s)" % embedded_normals
+			embedded_detail += ")"
+		lines.append("Embedded textures in %d .gltf/.glb container(s)%s are not migrated by this tool:" % [embedded_count, embedded_detail])
 		var shown := mini(embedded_files.size(), 10)
 		for i in shown:
 			lines.append("  - %s" % str(embedded_files[i]))
