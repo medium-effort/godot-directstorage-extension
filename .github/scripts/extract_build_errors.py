@@ -43,6 +43,14 @@ ERROR_PATTERNS = [
     re.compile(r"^\s*SCRIPT ERROR:", re.IGNORECASE),                     # Godot GDScript
     re.compile(r"^\s*ERROR:\s"),                                         # Godot engine error
     re.compile(r"\bcommand not found\b", re.IGNORECASE),                 # shell: missing tool in a bash step
+    re.compile(r"^\s*tar:\s+", re.IGNORECASE),                           # tar extraction failure
+    re.compile(r"^\s*curl:\s*\(\d+\)", re.IGNORECASE),                   # curl network/HTTP failure
+    re.compile(r"^\s*unzip:\s+", re.IGNORECASE),                         # unzip extraction failure
+    re.compile(r"^\s*fatal:\s+", re.IGNORECASE),                         # git fatal error
+    re.compile(r"^\s*ParserError:", re.IGNORECASE),                      # PowerShell parse error
+    re.compile(r"^\s*E:\s+"),                                           # apt-get error
+    re.compile(r"^\s*Error:\s+"),                                       # brew / CLI tool error
+    re.compile(r"^\s*Traceback \(most recent call last\):"),             # Python unhandled exception
     TEST_FAILURE_PATTERN,                                                # gdextest failing test
 ]
 
@@ -273,7 +281,7 @@ def extract_matching_diagnostics(context_log: str, locations: set, max_blocks: i
     return blocks
 
 
-def format_markdown(log_content: str, os_name: str, kind: str = "build", context_log: str = "") -> str:
+def format_markdown(log_content: str, os_name: str, kind: str = "build", context_log: str = "", step_name: str = "") -> str:
     labels = FAILURE_KINDS.get(kind, FAILURE_KINDS["build"])
     blocks, total_errors = extract_error_blocks(log_content, kind=kind)
     context_blocks = extract_matching_diagnostics(context_log, parse_failure_locations(log_content)) \
@@ -282,8 +290,9 @@ def format_markdown(log_content: str, os_name: str, kind: str = "build", context
     tail_lines = lines[-40:] if len(lines) > 40 else lines
     tail_text = "\n".join(tail_lines)
 
+    heading = f"### ❌ {labels['heading']} on {os_name} ({step_name})" if step_name else f"### ❌ {labels['heading']} on {os_name}"
     md = []
-    md.append(f"### ❌ {labels['heading']} on {os_name}")
+    md.append(heading)
     md.append("")
     if total_errors > 0:
         md.append(f"**{labels['diagnostics']}:** Found {total_errors} {labels['unit']}.")
@@ -311,7 +320,8 @@ def format_markdown(log_content: str, os_name: str, kind: str = "build", context
             md.append("**Notice:** No compiler diagnostics matched the failing test locations in the build log.")
         md.append("")
 
-    md.append(f"<details><summary><b>{labels['tail']} (Tail - Last 40 lines)</b></summary>")
+    tail_open = " open" if total_errors == 0 else ""
+    md.append(f"<details{tail_open}><summary><b>{labels['tail']} (Tail - Last 40 lines)</b></summary>")
     md.append("")
     md.append("```text")
     md.append(tail_text)
@@ -330,18 +340,24 @@ def main():
                         help="Which step failed; selects the summary heading and wording.")
     parser.add_argument("--context-log", default=None,
                         help="Build log to mine for compiler diagnostics at failing test locations (--kind test).")
+    parser.add_argument("--step", default="",
+                        help="Failing step name to include in the summary heading.")
+    parser.add_argument("--runner", default=None,
+                        help="Runner/matrix label to display instead of RUNNER_OS.")
     args = parser.parse_args()
 
     log_file = args.log_file
-    os_name = os.environ.get("RUNNER_OS") or args.os_name or "Unknown OS"
+    os_name = args.runner or os.environ.get("RUNNER_OS") or args.os_name or "Unknown OS"
+    step_name = args.step.strip()
     labels = FAILURE_KINDS[args.kind]
 
     if not os.path.exists(log_file):
         print(f"Warning: log file '{log_file}' not found.", file=sys.stderr)
         summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
         if summary_path:
+            heading = f"### ❌ {labels['heading']} on {os_name} ({step_name})" if step_name else f"### ❌ {labels['heading']} on {os_name}"
             with open(summary_path, "a", encoding="utf-8") as f:
-                f.write(f"### ❌ {labels['heading']} on {os_name}\n\nLog file `{log_file}` was not found.\n")
+                f.write(f"{heading}\n\nLog file `{log_file}` was not found.\n")
         sys.exit(0)
 
     with open(log_file, "r", encoding="utf-8", errors="replace") as f:
@@ -355,7 +371,7 @@ def main():
         else:
             print(f"Warning: context log file '{args.context_log}' not found.", file=sys.stderr)
 
-    markdown_output = format_markdown(log_content, os_name, args.kind, context_content)
+    markdown_output = format_markdown(log_content, os_name, args.kind, context_content, step_name)
 
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary_path:

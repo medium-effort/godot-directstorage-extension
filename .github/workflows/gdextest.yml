@@ -494,13 +494,37 @@ jobs:
         if: failure()
         shell: bash
         run: |
+          RUNNER_LABEL="${{ matrix.os }}"
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          ALL_FAILED=""
+          note_failed_step() {
+            ALL_FAILED="${ALL_FAILED:+$ALL_FAILED, }$1"
+          }
+          [ "${{ steps.checkout.outcome }}" = "failure" ] && note_failed_step "Checkout repository"
+          [ "${{ steps.checkout_submodules.outcome }}" = "failure" ] && note_failed_step "Checkout submodules"
+          [ "${{ steps.configure_compiler_linux.outcome }}" = "failure" ] && note_failed_step "Configure C++ compiler (Linux/Ubuntu)"
+          [ "${{ steps.configure_compiler_macos.outcome }}" = "failure" ] && note_failed_step "Configure C++ compiler (macOS)"
+          [ "${{ steps.configure_python.outcome }}" = "failure" ] && note_failed_step "Configure Python and SCons"
+          [ "${{ steps.fetch_ds.outcome }}" = "failure" ] && note_failed_step "Fetch DirectStorage SDK (Windows)"
+          [ "${{ steps.download_godot.outcome }}" = "failure" ] && note_failed_step "Download Godot 4.7.2"
+          [ "${{ steps.download_godot48.outcome }}" = "failure" ] && note_failed_step "Download Godot 4.8 (ubuntu)"
+          [ "${{ steps.verify_python.outcome }}" = "failure" ] && note_failed_step "Verify native ARM64 Python (Windows ARM64)"
+          [ "${{ steps.build.outcome }}" = "failure" ] && note_failed_step "Build extension and tests"
+          [ "${{ steps.gdscript.outcome }}" = "failure" ] && note_failed_step "Validate addon GDScripts"
+          [ "${{ steps.gdextest.outcome }}" = "failure" ] && note_failed_step "Run gdextest (C++ native tests)"
+          [ "${{ steps.gut.outcome }}" = "failure" ] && note_failed_step "Run GUT (Godot 4.7.2)"
+          [ "${{ steps.gut48.outcome }}" = "failure" ] && note_failed_step "Run GUT (Godot 4.8, ubuntu)"
+          [ "${{ steps.warp_smoke.outcome }}" = "failure" ] && note_failed_step "Run windowed D3D12 WARP smoke"
+          [ "${{ steps.verify_warp_smoke.outcome }}" = "failure" ] && note_failed_step "Verify WARP smoke proof"
+
           report_setup_failure() {
             local label="$1" log="$2"
             echo "Publishing setup failure summary from ${label}"
             if [ -f "$log" ]; then
-              python .github/scripts/extract_build_errors.py "$log" --kind setup
+              python .github/scripts/extract_build_errors.py "$log" --kind setup --runner "$RUNNER_LABEL" --step "$label"
             else
-              printf '### ❌ Setup Failure on %s\n\nThe `%s` step failed before the build and no step log was captured. Open that step in the Actions UI for the error.\n' "${RUNNER_OS:-Unknown OS}" "$label" >> "$GITHUB_STEP_SUMMARY"
+              printf '### ❌ Setup Failure on %s (%s)\n\nThe `%s` step failed before the build and no step log was captured. Open the [run logs](%s) for the error.\n\n' "$RUNNER_LABEL" "$label" "$label" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
             fi
           }
 
@@ -524,10 +548,10 @@ jobs:
             report_setup_failure "Verify native ARM64 Python (Windows ARM64)" "verify-python.log"
           elif [ "${{ steps.build.outcome }}" = "failure" ]; then
             echo "Publishing build failure summary from scons-build.log"
-            python .github/scripts/extract_build_errors.py scons-build.log --kind build
+            python .github/scripts/extract_build_errors.py scons-build.log --kind build --runner "$RUNNER_LABEL" --step "Build extension and tests"
           elif [ "${{ steps.gdscript.outcome }}" = "failure" ]; then
             echo "Publishing validation failure summary from gdscript-check.log"
-            python .github/scripts/extract_build_errors.py gdscript-check.log --kind validation
+            python .github/scripts/extract_build_errors.py gdscript-check.log --kind validation --runner "$RUNNER_LABEL" --step "Validate addon GDScripts"
           else
             FAILED_TEST=0
             if [ "${{ steps.gdextest.outcome }}" = "failure" ]; then
@@ -535,22 +559,26 @@ jobs:
               # Compiler diagnostics for the failing source lines live in the
               # build log, not the test log. Attach them so the summary carries
               # the root cause (e.g. Clang -Wdangling) without opening the run.
-              python .github/scripts/extract_build_errors.py gdextest.log --kind test --context-log scons-build.log
+              python .github/scripts/extract_build_errors.py gdextest.log --kind test --context-log scons-build.log --runner "$RUNNER_LABEL" --step "Run gdextest (C++ native tests)"
               FAILED_TEST=1
             fi
             if [ "${{ steps.gut.outcome }}" = "failure" ]; then
               echo "Publishing GUT failure summary from gut.log"
-              python .github/scripts/extract_build_errors.py gut.log --kind test
+              python .github/scripts/extract_build_errors.py gut.log --kind test --runner "$RUNNER_LABEL" --step "Run GUT (Godot 4.7.2)"
               FAILED_TEST=1
             fi
             if [ "${{ steps.gut48.outcome }}" = "failure" ]; then
               echo "Publishing GUT (Godot 4.8) failure summary from gut-4.8.log"
-              python .github/scripts/extract_build_errors.py gut-4.8.log --kind test
+              python .github/scripts/extract_build_errors.py gut-4.8.log --kind test --runner "$RUNNER_LABEL" --step "Run GUT (Godot 4.8, ubuntu)"
               FAILED_TEST=1
             fi
             if [ "$FAILED_TEST" -eq 0 ]; then
-              printf '### ❌ Job Failure on %s\n\nNo failed step with a captured log was found. Open the failing step in the Actions UI for details.\n' "${RUNNER_OS:-Unknown OS}" >> "$GITHUB_STEP_SUMMARY"
+              printf '### ❌ Job Failure on %s\n\nNo failed step with a captured log was found. Open the [run logs](%s) for details.\n\n' "$RUNNER_LABEL" "$RUN_URL" >> "$GITHUB_STEP_SUMMARY"
             fi
+          fi
+
+          if [[ "$ALL_FAILED" == *,* ]]; then
+            printf '**All failed steps:** %s\n\n' "$ALL_FAILED" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Show godot raw log head (crash diagnosis)
@@ -594,6 +622,13 @@ jobs:
         with:
           name: gdextest-results-${{ matrix.os }}
           path: |
+            checkout-submodules.log
+            configure-compiler.log
+            configure-python.log
+            fetch-directstorage.log
+            download-godot.log
+            download-godot48.log
+            verify-python.log
             test-results.json
             test-results.xml
             godot-raw.log
