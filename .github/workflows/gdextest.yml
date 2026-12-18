@@ -225,11 +225,12 @@ jobs:
           if [ ! -f godot.zip ]; then
             curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/${FILE}"
           fi
-          # Windows runners' Git Bash has no unzip on PATH, so use Windows' bsdtar
-          # there. Ubuntu ships GNU tar (which cannot read .zip), and macOS .app
-          # bundles need unzip to preserve symlinks and permissions.
+          # Windows runners' Git Bash has no unzip on PATH and its /usr/bin/tar
+          # is MSYS2 GNU tar (which precedes Windows' bsdtar and cannot read
+          # .zip), so use Python's zipfile module there. Linux and macOS use
+          # unzip to preserve Unix permissions and macOS .app symlinks.
           if [ "${{ runner.os }}" = "Windows" ]; then
-            tar -xf godot.zip
+            python -m zipfile -e godot.zip .
           else
             unzip -o godot.zip
           fi
