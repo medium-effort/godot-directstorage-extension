@@ -109,6 +109,9 @@ jobs:
     needs: resolve-runners
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
     env:
       # gdextest test library name; mirrors [gdextest.output] name in
       # .gdextest.toml. Referenced as $TEST_LIB_NAME in the bash steps.
@@ -134,8 +137,24 @@ jobs:
       - name: Checkout repository
         id: checkout
         uses: actions/checkout@v4
-        with:
-          submodules: recursive
+
+      - name: Checkout submodules
+        id: checkout_submodules
+        shell: bash
+        run: |
+          exec > >(tee checkout-submodules.log) 2>&1
+          git submodule sync --recursive
+          for attempt in 1 2 3 4; do
+            if git -c protocol.version=2 submodule update --init --force --depth=1 --recursive; then
+              exit 0
+            fi
+            echo "WARN: submodule checkout failed (attempt ${attempt}/4)"
+            if [ "$attempt" -lt 4 ]; then
+              sleep $((attempt * 5))
+            fi
+          done
+          echo "ERROR: submodule checkout failed after 4 attempts"
+          exit 1
 
       - name: Configure C++ compiler (Linux/Ubuntu)
         id: configure_compiler_linux
@@ -154,6 +173,7 @@ jobs:
           
       - name: Configure Python and SCons
         id: configure_python
+        shell: bash
         run: |
           exec > >(tee configure-python.log) 2>&1
           python -m pip install --upgrade pip setuptools wheel scons
@@ -205,9 +225,14 @@ jobs:
           if [ ! -f godot.zip ]; then
             curl -fsSL -o godot.zip "https://github.com/godotengine/godot-builds/releases/download/4.7.2-stable/${FILE}"
           fi
-          # Windows runners' bash has no unzip on PATH; tar (bsdtar) ships on all
-          # three runners and extracts .zip archives natively.
-          tar -xf godot.zip
+          # Windows runners' Git Bash has no unzip on PATH, so use Windows' bsdtar
+          # there. Ubuntu ships GNU tar (which cannot read .zip), and macOS .app
+          # bundles need unzip to preserve symlinks and permissions.
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            tar -xf godot.zip
+          else
+            unzip -o godot.zip
+          fi
           if [ "${{ runner.os }}" != "Windows" ]; then
             chmod +x "$BIN"
           fi
@@ -481,6 +506,8 @@ jobs:
 
           if [ "${{ steps.checkout.outcome }}" = "failure" ]; then
             report_setup_failure "Checkout repository" "checkout.log"
+          elif [ "${{ steps.checkout_submodules.outcome }}" = "failure" ]; then
+            report_setup_failure "Checkout submodules" "checkout-submodules.log"
           elif [ "${{ steps.configure_compiler_linux.outcome }}" = "failure" ]; then
             report_setup_failure "Configure C++ compiler (Linux/Ubuntu)" "configure-compiler.log"
           elif [ "${{ steps.configure_compiler_macos.outcome }}" = "failure" ]; then
@@ -646,6 +673,7 @@ jobs:
             ${{ steps.build.outcome == 'failure' && '--build-failed' || '' }}
 
       - name: Run windowed D3D12 WARP smoke
+        id: warp_smoke
         # Headless gdextest uses a dummy rasterizer, so GPU cases skip there.
         # gdextest.py test deletes the fixture after a successful run, so
         # regenerate it from the ARM64 test library this job already built,
@@ -670,7 +698,8 @@ jobs:
           ./.vscode/run_d3d12_windowed.ps1 -GodotExe $env:GODOT -Filter "gpu_*" -QuitAfterFrames 30 -TimeoutSec 300 -Verbose
 
       - name: Verify WARP smoke proof
-        if: always() && matrix.os == 'windows-11-arm'
+        id: verify_warp_smoke
+        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && steps.warp_smoke.outcome != 'skipped' }}
         shell: pwsh
         run: |
           ./.github/scripts/verify_warp_smoke.ps1 -StagingProofPath build/gdextest/project/warp_staging.txt -ResultsPath build/gdextest/project/d3d12_windowed.json -SummaryPath $env:GITHUB_STEP_SUMMARY
