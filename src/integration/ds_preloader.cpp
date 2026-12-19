@@ -54,6 +54,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace godot {
 
@@ -181,6 +182,7 @@ static std::mutex s_reaped_build_task_ids_mutex;
 static std::vector<int64_t> s_reaped_build_task_ids;
 std::mutex DSPreloader::s_reap_claim_mutex;
 std::function<void()> DSPreloader::s_reap_snapshot_hook;
+std::function<void(bool)> DSPreloader::s_scene_prep_publish_hook;
 std::unordered_set<DSPreloader::ScenePrepJob *> DSPreloader::s_reap_claimed_jobs;
 std::atomic<int> DSPreloader::s_reap_double_claim_count{ 0 };
 std::atomic<int> DSPreloader::s_reap_wait_count{ 0 };
@@ -1909,33 +1911,40 @@ int64_t DSPreloader::queue_scene_prep(int64_t p_scene_tag, const PackedStringArr
 	job->prefer_gpu = p_prefer_gpu;
 	job->max_chunk_bytes = p_max_chunk_bytes;
 	job->paced_cpu = p_paced_cpu;
-	{
-		std::lock_guard<std::mutex> lock(scene_prep_mutex);
-		scene_prep_jobs.push_back(job);
-	}
-	job->task_id = pool->add_native_task(&DSPreloader::scene_prep_entry, job, false, "DSScenePrewarmPrep");
-	if (job->task_id == static_cast<int64_t>(WorkerThreadPool::INVALID_TASK_ID)) {
-		std::lock_guard<std::mutex> lock(scene_prep_mutex);
-		std::vector<ScenePrepJob *>::iterator it = std::find(scene_prep_jobs.begin(), scene_prep_jobs.end(), job);
-		if (it != scene_prep_jobs.end()) {
-			scene_prep_jobs.erase(it);
-		}
-		job->task_id = -1;
+	// Claim the engine task id before the job becomes reachable from
+	// scene_prep_jobs: a worker may finish (and set done) as soon as it is
+	// dispatched, and any reaper must never see a done job with the -1 sentinel.
+	const int64_t task_id = pool->add_native_task(&DSPreloader::scene_prep_entry, job, false, "DSScenePrewarmPrep");
+	if (task_id == static_cast<int64_t>(WorkerThreadPool::INVALID_TASK_ID)) {
+		// The job was never published, so no reaper can hold this pointer.
 		delete job;
 		return -1;
 	}
-	return job->task_id;
+	{
+		std::lock_guard<std::mutex> lock(scene_prep_mutex);
+		job->task_id = task_id;
+		scene_prep_jobs.push_back(job);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		if (s_scene_prep_publish_hook) {
+			s_scene_prep_publish_hook(job->task_id != -1);
+		}
+#endif
+	}
+	return task_id;
 }
 
 void DSPreloader::reap_scene_prep_tasks() {
-	std::vector<ScenePrepJob *> finished;
+	// Pair each claimed pointer with its task id copied under the same lock as
+	// the claim, so the id has a single owner and is never read after the job
+	// could be deleted on another thread.
+	std::vector<std::pair<ScenePrepJob *, int64_t>> finished;
 	{
 		std::lock_guard<std::mutex> lock(scene_prep_mutex);
 		// Claim at selection: once a pointer is copied here it is no longer in
 		// scene_prep_jobs, so a second reaper cannot select and delete it too.
 		for (size_t i = 0; i < scene_prep_jobs.size();) {
 			if (scene_prep_jobs[i]->done.load()) {
-				finished.push_back(scene_prep_jobs[i]);
+				finished.push_back(std::make_pair(scene_prep_jobs[i], scene_prep_jobs[i]->task_id));
 				scene_prep_jobs.erase(scene_prep_jobs.begin() + i);
 			} else {
 				++i;
@@ -1954,7 +1963,7 @@ void DSPreloader::reap_scene_prep_tasks() {
 		}
 		std::lock_guard<std::mutex> claim_lock(s_reap_claim_mutex);
 		for (size_t i = 0; i < finished.size();) {
-			if (!s_reap_claimed_jobs.insert(finished[i]).second) {
+			if (!s_reap_claimed_jobs.insert(finished[i].first).second) {
 				s_reap_double_claim_count.fetch_add(1);
 				// Test-only suppression: keep the red leg crash-free so the
 				// ownership counter, not a double free, is the failing assert.
@@ -1970,13 +1979,14 @@ void DSPreloader::reap_scene_prep_tasks() {
 	}
 	WorkerThreadPool *pool = WorkerThreadPool::get_singleton();
 	for (size_t i = 0; i < finished.size(); i++) {
-		ScenePrepJob *job = finished[i];
-		if (pool != nullptr && job->task_id != -1) {
+		ScenePrepJob *job = finished[i].first;
+		const int64_t task_id = finished[i].second;
+		if (pool != nullptr && task_id != -1) {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 			s_reap_wait_count.fetch_add(1);
 #endif
 			// Never is_task_completed() after this: the id is retired.
-			pool->wait_for_task_completion(job->task_id);
+			pool->wait_for_task_completion(task_id);
 		}
 		std::lock_guard<std::mutex> lock(scene_prep_mutex);
 		CompletedScenePrep result;
@@ -3618,6 +3628,16 @@ void DSPreloader::_debug_set_reap_snapshot_hook_for_testing(const std::function<
 	// before the captured state dies. Never bound in _bind_methods().
 	std::lock_guard<std::mutex> lock(s_reap_claim_mutex);
 	s_reap_snapshot_hook = p_hook;
+}
+
+void DSPreloader::_debug_set_scene_prep_publish_hook_for_testing(const std::function<void(bool)> &p_hook) {
+	// Test-only seam. Called immediately after a job is inserted into
+	// scene_prep_jobs, while scene_prep_mutex is held. The callback receives
+	// whether task_id was already published and must not reap or call engine
+	// APIs, since it runs under the lock. Clears with an empty callback.
+	// Never bound in _bind_methods().
+	std::lock_guard<std::mutex> lock(scene_prep_mutex);
+	s_scene_prep_publish_hook = p_hook;
 }
 
 int DSPreloader::_debug_get_reap_double_claim_count_for_testing() {

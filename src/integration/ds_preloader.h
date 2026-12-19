@@ -361,6 +361,11 @@ public:
 	// scene_prep_mutex. The counters expose duplicate selection and the number of
 	// task waits. Never bound in _bind_methods(): no new GDScript API.
 	static void _debug_set_reap_snapshot_hook_for_testing(const std::function<void()> &p_hook);
+	// Test-only publication seam: called at the instant a job becomes visible
+	// to reapers, while scene_prep_mutex is held. Reports whether task_id was
+	// already published, so the test needs no access to the private job type.
+	// Never bound in _bind_methods().
+	static void _debug_set_scene_prep_publish_hook_for_testing(const std::function<void(bool)> &p_hook);
 	static int _debug_get_reap_double_claim_count_for_testing();
 	static int _debug_get_reap_wait_count_for_testing();
 	// Test-only: number of scene-prep cache-cap warnings emitted, so a suite
@@ -461,6 +466,9 @@ private:
 	// lets a test detect two reapers selecting the same job pointer.
 	static std::mutex s_reap_claim_mutex;
 	static std::function<void()> s_reap_snapshot_hook;
+	// Guarded by scene_prep_mutex, not by s_reap_claim_mutex. Lets a test
+	// observe task_id at the exact publication point.
+	static std::function<void(bool)> s_scene_prep_publish_hook;
 	static std::unordered_set<ScenePrepJob *> s_reap_claimed_jobs;
 	static std::atomic<int> s_reap_double_claim_count;
 	static std::atomic<int> s_reap_wait_count;

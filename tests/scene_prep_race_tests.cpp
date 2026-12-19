@@ -17,6 +17,7 @@
 #include <godot_cpp/variant/packed_string_array.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -212,5 +213,67 @@ GDEX_TEST_T(scene_prep_race, scene_prep_warns_once_when_over_cache_cap, TAG_UNIT
 	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_scene_prep_cap_warning_count_for_testing(), 1);
 #else
 	GDEX_SKIP("DEBUG/DEV scene-prep cap warning seam is not compiled in this build.");
+#endif
+}
+
+GDEX_TEST_T(scene_prep_race, task_id_is_published_before_a_reaper_can_claim, TAG_UNIT) {
+	(void)ctx;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	ctx.add_teardown([]() {
+		godot::DSPreloader::_debug_set_scene_prep_publish_hook_for_testing({});
+		godot::ScenePrepRaceTest::clear_all();
+	});
+
+	// Control leg: with no hook installed, a same-shape job reaps with exactly
+	// one wait and no duplicate claim. This passes at every revision.
+	godot::ScenePrepRaceTest::clear_all();
+	godot::PackedStringArray empty_paths;
+	const int64_t control_tag = 7001;
+	godot::DSPreloader::queue_scene_prep(control_tag, empty_paths, 16, false, 0, false);
+
+	std::vector<int64_t> control_tags;
+	bool control_done = false;
+	const auto control_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (std::chrono::steady_clock::now() < control_deadline) {
+		control_tags = godot::ScenePrepRaceTest::collect_tags();
+		if (std::find(control_tags.begin(), control_tags.end(), control_tag) != control_tags.end()) {
+			control_done = true;
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	GDEX_EXPECT_TRUE(control_done);
+	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_reap_wait_count_for_testing(), 1);
+	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_reap_double_claim_count_for_testing(), 0);
+
+	// Publication leg: the hook observes the job at the instant it becomes
+	// visible to reapers. At the unfixed tree the caller stores task_id only
+	// after this point, so a reaper can see a done job with the -1 sentinel.
+	// The callback only reads fields; it runs under scene_prep_mutex.
+	std::atomic<bool> saw_published_id{ false };
+	std::atomic<int> hook_hits{ 0 };
+	godot::DSPreloader::_debug_set_scene_prep_publish_hook_for_testing(
+			[&saw_published_id, &hook_hits](bool published) {
+				saw_published_id.store(published);
+				hook_hits.fetch_add(1);
+			});
+	godot::DSPreloader::queue_scene_prep(7002, empty_paths, 16, false, 0, false);
+	godot::DSPreloader::_debug_set_scene_prep_publish_hook_for_testing({});
+
+	// Failing assertion at the unfixed tree: task_id is still -1 at publication.
+	GDEX_EXPECT_EQ(hook_hits.load(), 1);
+	GDEX_EXPECT_TRUE(saw_published_id.load());
+
+	// The forced observation must not orphan the job: it still reaps with a wait.
+	const auto drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (godot::ScenePrepRaceTest::job_count() > 0 &&
+			std::chrono::steady_clock::now() < drain_deadline) {
+		godot::DSPreloader::take_completed_scene_preps();
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	GDEX_EXPECT_EQ(godot::ScenePrepRaceTest::job_count(), 0);
+	GDEX_EXPECT_EQ(godot::DSPreloader::_debug_get_reap_wait_count_for_testing(), 2);
+#else
+	GDEX_SKIP("DEBUG/DEV scene-prep publication seam is not compiled in this build.");
 #endif
 }
