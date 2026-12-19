@@ -14,6 +14,7 @@
 
 #include "gdextest/assert.h"
 #include "gdextest/registry.h"
+#include "gdextest/strings.h"
 
 #include "core/ds_context.h"
 #include "core/ds_request.h"
@@ -137,6 +138,18 @@ bool write_texture(const char *p_path, const godot::PackedByteArray &p_data, int
 			false, p_as_image_texture, 0, 0, 0, p_chunk_kb) == godot::OK;
 }
 
+void require_user_fixture_written(bool p_written, const char *p_path) {
+	if (p_written) {
+		return;
+	}
+	godot::ProjectSettings *settings = godot::ProjectSettings::get_singleton();
+	const godot::String global_path = settings != nullptr
+			? settings->globalize_path(godot::String(p_path))
+			: godot::String(p_path);
+	GDEX_ABORT_TEST("failed to write user:// test fixture " + ::gdextest::to_std_string(global_path) +
+			" (check free space on the Godot user data drive; this is an environment failure, not a test regression)");
+}
+
 godot::Ref<godot::Texture2D> load_texture(const char *p_path) {
 	godot::Ref<godot::DSResourceFormatLoader> loader;
 	loader.instantiate();
@@ -213,7 +226,7 @@ GDEX_TEST_T(staging_boundary, gpu_four_k_chunked_loads_at_default_32, TAG_INTEGR
 	// 64 MiB mip: the size the old 128 MiB default existed for, split into eight
 	// 8 MiB chunks by the import default.
 	const godot::PackedByteArray source = make_noise(kFourK, kFourK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_RGBA8, 1, 8192));
+	require_user_fixture_written(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_RGBA8, 1, 8192), path);
 	const godot::Ref<godot::Texture2D> texture = load_texture(path);
 	GDEX_ASSERT_TRUE(texture.is_valid());
 	GDEX_ASSERT_TRUE(gpu_readback_matches(texture, source));
@@ -232,7 +245,7 @@ GDEX_TEST_T(staging_boundary, gpu_two_k_chunked_loads_at_16, TAG_INTEGRATION | T
 	const char *path = "user://gdextest_staging_2k.dstex";
 	track_cleanup(ctx, path);
 	const godot::PackedByteArray source = make_noise(kTwoK, kTwoK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192));
+	require_user_fixture_written(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192), path);
 	const godot::Ref<godot::Texture2D> texture = load_texture(path);
 	GDEX_ASSERT_TRUE(texture.is_valid());
 	GDEX_ASSERT_TRUE(gpu_readback_matches(texture, source));
@@ -255,7 +268,7 @@ GDEX_TEST_T(staging_boundary, bc3_chunked_cpu_round_trip, TAG_INTEGRATION | TAG_
 	// per-chunk streams into the mip footprint. RD readback is format-sensitive
 	// for compressed textures, so this row asserts on the image data instead.
 	const godot::PackedByteArray source = make_noise(kFourK, kFourK, 1, godot::Image::FORMAT_DXT5);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_DXT5, 1, 1024, true));
+	require_user_fixture_written(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_DXT5, 1, 1024, true), path);
 	const godot::Ref<godot::Texture2D> texture = load_texture(path);
 	GDEX_ASSERT_TRUE(texture.is_valid());
 	godot::Ref<godot::ImageTexture> image_texture = texture;
@@ -280,7 +293,7 @@ GDEX_TEST_T(staging_boundary, chunk_larger_than_staging_fails, TAG_INTEGRATION |
 	const char *path = "user://gdextest_staging_fail.dstex";
 	track_cleanup(ctx, path);
 	const godot::PackedByteArray source = make_noise(kTwoK, kTwoK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192));
+	require_user_fixture_written(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192), path);
 	godot::Ref<godot::DSTex> dstex;
 	dstex.instantiate();
 	const godot::Dictionary header = dstex->read_header(godot::String(path));
@@ -316,7 +329,7 @@ GDEX_TEST_T(staging_boundary, legacy_requirement_exceeds_default, TAG_INTEGRATIO
 	const char *path = "user://gdextest_staging_legacy.dstex";
 	track_cleanup(ctx, path);
 	const godot::PackedByteArray source = make_noise(kFourK, kFourK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_RGBA8, 1, 0));
+	require_user_fixture_written(write_texture(path, source, kFourK, kFourK, godot::Image::FORMAT_RGBA8, 1, 0), path);
 	godot::Ref<godot::DSTex> dstex;
 	dstex.instantiate();
 	const godot::Dictionary header = dstex->read_header(godot::String(path));
@@ -355,7 +368,7 @@ GDEX_TEST_T(staging_boundary, archive_chunked_loads_at_default_32, TAG_INTEGRATI
 	// 16 MiB source, two 8 MiB chunks, packaged into a v5 archive as the
 	// exporter would, then loaded through the archive consumer at 32 MiB staging.
 	const godot::PackedByteArray source = make_noise(kTwoK, kTwoK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(dstex_path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192));
+	require_user_fixture_written(write_texture(dstex_path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192), dstex_path);
 	godot::Ref<godot::DSPkg> builder;
 	builder.instantiate();
 	GDEX_ASSERT_EQ(builder->create(godot::String("res://textures.dspkg")), godot::OK);
@@ -384,7 +397,7 @@ GDEX_TEST_T(staging_boundary, cpu_two_k_chunked_loads_at_default, TAG_INTEGRATIO
 	const char *path = "user://gdextest_staging_cpu.dstex";
 	track_cleanup(ctx, path);
 	const godot::PackedByteArray source = make_noise(kTwoK, kTwoK, 1, godot::Image::FORMAT_RGBA8);
-	GDEX_ASSERT_TRUE(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192, true));
+	require_user_fixture_written(write_texture(path, source, kTwoK, kTwoK, godot::Image::FORMAT_RGBA8, 1, 8192, true), path);
 	const godot::Ref<godot::Texture2D> texture = load_texture(path);
 	GDEX_ASSERT_TRUE(texture.is_valid());
 	godot::Ref<godot::ImageTexture> image_texture = texture;

@@ -11,6 +11,7 @@
 
 #include "gdextest/assert.h"
 #include "gdextest/registry.h"
+#include "gdextest/strings.h"
 
 #include "formats/dspkg_format.h"
 #include "monocypher.h"
@@ -44,6 +45,18 @@ void remove_user_file(const char *p_path) {
 		return;
 	}
 	godot::DirAccess::remove_absolute(settings->globalize_path(godot::String(p_path)));
+}
+
+void require_user_fixture_written(bool p_written, const char *p_path) {
+	if (p_written) {
+		return;
+	}
+	godot::ProjectSettings *settings = godot::ProjectSettings::get_singleton();
+	const godot::String global_path = settings != nullptr
+			? settings->globalize_path(godot::String(p_path))
+			: godot::String(p_path);
+	GDEX_ABORT_TEST("failed to write user:// test fixture " + ::gdextest::to_std_string(global_path) +
+			" (check free space on the Godot user data drive; this is an environment failure, not a test regression)");
 }
 
 // Writes the hostile fixture described at the top of the file.
@@ -218,7 +231,7 @@ GDEX_TEST_T(dspkg_hostile_toc, preauth_toc_single_buffer, TAG_INTEGRATION) {
 	GDEX_ASSERT_TRUE(godot::DSPkg::set_global_encryption_key(godot::String(kKeyHex)) == godot::OK);
 	const godot::String key_id_before = godot::DSPkg::get_global_encryption_key_id();
 
-	GDEX_ASSERT_TRUE(write_hostile_archive());
+	require_user_fixture_written(write_hostile_archive(), kHostilePath);
 
 	godot::Ref<godot::DSPkg> reader;
 	reader.instantiate();
@@ -252,7 +265,7 @@ GDEX_TEST_T(dspkg_hostile_toc, legacy_v3_oversized_toc_rejected_before_alloc, TA
 		remove_user_file(kLegacyHostilePath);
 	});
 
-	GDEX_ASSERT_TRUE(write_legacy_v3_hostile_archive());
+	require_user_fixture_written(write_legacy_v3_hostile_archive(), kLegacyHostilePath);
 
 	godot::Ref<godot::DSPkg> reader;
 	reader.instantiate();
@@ -281,7 +294,7 @@ GDEX_TEST_T(dspkg_hostile_toc, legacy_v3_valid_toc_opens, TAG_INTEGRATION) {
 		remove_user_file(kLegacyValidPath);
 	});
 
-	GDEX_ASSERT_TRUE(write_legacy_v3_valid_archive(kEntryPath));
+	require_user_fixture_written(write_legacy_v3_valid_archive(kEntryPath), kLegacyValidPath);
 
 	godot::Ref<godot::DSPkg> reader;
 	reader.instantiate();

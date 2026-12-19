@@ -53,6 +53,7 @@ param(
     [int]$WarmupTimeoutSec = 60,
     [int]$RunTimeoutSec = 180,
     [int]$MinFreeDiskMB = 256,
+    [int]$MinUserDataFreeMB = 512,
     [switch]$Verbose,
     [switch]$NoGlobalGuard
 )
@@ -116,34 +117,6 @@ function Show-StepFailure {
     Write-ReportText "================================================================================" -ForegroundColor Red -IsError
     Write-ReportText "" -IsError
     exit $Code
-}
-
-function Test-FixtureDiskSpace {
-    param(
-        [string]$Path,
-        [int]$MinFreeMB = 256
-    )
-    if ($MinFreeMB -le 0) {
-        return @{ Ok = $true; Drive = ""; FreeMB = 0; RequiredMB = $MinFreeMB }
-    }
-    try {
-        $full = [System.IO.Path]::GetFullPath($Path)
-        $root = [System.IO.Path]::GetPathRoot($full)
-        if (-not $root) {
-            return @{ Ok = $true; Drive = ""; FreeMB = 0; RequiredMB = $MinFreeMB }
-        }
-        $drive = [System.IO.DriveInfo]::new($root)
-        if (-not $drive.IsReady) {
-            return @{ Ok = $true; Drive = $root; FreeMB = 0; RequiredMB = $MinFreeMB }
-        }
-        $freeBytes = [int64]$drive.AvailableFreeSpace
-        $freeMB = [int][Math]::Floor($freeBytes / 1MB)
-        $requiredBytes = [int64]$MinFreeMB * 1MB
-        return @{ Ok = ($freeBytes -ge $requiredBytes); Drive = $root; FreeMB = $freeMB; RequiredMB = $MinFreeMB }
-    } catch {
-        $null = $_
-        return @{ Ok = $true; Drive = ""; FreeMB = 0; RequiredMB = $MinFreeMB }
-    }
 }
 
 function Stop-ProcessTree {
@@ -512,15 +485,33 @@ elseif ($null -eq $RunGuard.Owned) {
 # $RunGuard (and the Mutex it references) must stay referenced for the rest of
 # the run: dropping the last reference would let the GC release the mutex early.
 
-$diskCheck = Test-FixtureDiskSpace -Path $FixtureAbs -MinFreeMB $MinFreeDiskMB
-if (-not $diskCheck.Ok) {
-    Show-StepFailure -Step "Disk Space Preflight" -Message ("Insufficient free disk space on {0}: {1} MiB available, need at least {2} MiB for fixture staging, Godot GDExtension shadow copy, and test logs. Free space and retry (or pass -MinFreeDiskMB 0 to bypass)." -f $diskCheck.Drive, $diskCheck.FreeMB, $diskCheck.RequiredMB) -Code 1
-}
-
 # Artifact names mirror .gdextest.toml: [gdextest.output] name and
 # [gdextest.fixture] project_name. Keep both in sync with that file.
 $TestLibraryName = "libdsgd_tests"
 $FixtureProjectName = "dsgd-tests"
+
+$preflightArgs = @(
+    (Join-Path $RepoRoot "tools/run_disk_preflight.py"),
+    "--project-name", $FixtureProjectName,
+    "--fixture-path", $FixtureAbs,
+    "--min-fixture-mb", [string]$MinFreeDiskMB,
+    "--min-user-data-mb", [string]$MinUserDataFreeMB
+)
+$preflightOut = & python @preflightArgs
+$preflightCode = $LASTEXITCODE
+$preflight = $null
+try {
+    $preflight = (($preflightOut -join "`n") | ConvertFrom-Json)
+} catch {
+    $preflight = $null
+}
+if ($null -eq $preflight) {
+    Show-StepFailure -Step "Disk Space Preflight" -Message ("Disk space preflight failed to run (tools/run_disk_preflight.py, exit code {0})." -f $preflightCode) -Code 1
+}
+if (-not $preflight.ok) {
+    $failure = @($preflight.failures)[0]
+    Show-StepFailure -Step $failure.step -Message $failure.message -Code 1
+}
 
 # [1/5] doctor: validates config/Godot/SCons without building.
 # NOTE: invoke via `python .../gdextest.py`, never `& ./extern/gdextest/gdextest`
