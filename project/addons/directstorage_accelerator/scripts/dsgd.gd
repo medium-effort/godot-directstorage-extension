@@ -15,6 +15,7 @@ extends RefCounted
 
 const PRELOADER_SCRIPT := preload("res://addons/directstorage_accelerator/scripts/ds_preloader.gd")
 const LOAD_TASK_SCRIPT := preload("res://addons/directstorage_accelerator/scripts/ds_load_task.gd")
+const PREWARM_TASK_SCRIPT := preload("res://addons/directstorage_accelerator/scripts/ds_prewarm_task.gd")
 
 ## Minimum node count before time-sliced instantiation or attachment engages.
 const SLICE_NODE_THRESHOLD: int = 32
@@ -297,6 +298,55 @@ class _TexturePrewarmBridge extends RefCounted:
 		_cleanup()
 		if task != null:
 			task._complete(null)
+
+
+class _PrewarmBridge extends RefCounted:
+	var task: RefCounted = null
+	var runtime: Node = null
+	var tag: int = 0
+	var _self_ref: RefCounted = null
+
+	func start_listening(p_task: RefCounted, p_runtime: Node, p_tag: int) -> void:
+		task = p_task
+		runtime = p_runtime
+		tag = p_tag
+		_self_ref = self
+		runtime.connect("prewarm_progress", _on_progress)
+		runtime.connect("prewarm_finished", _on_finished)
+		task._set_cancel_callback(_on_cancel)
+
+	func _cleanup() -> void:
+		if runtime != null and is_instance_valid(runtime):
+			if runtime.is_connected("prewarm_progress", _on_progress):
+				runtime.disconnect("prewarm_progress", _on_progress)
+			if runtime.is_connected("prewarm_finished", _on_finished):
+				runtime.disconnect("prewarm_finished", _on_finished)
+			runtime.call("untrack_prewarm", tag)
+		_self_ref = null
+
+	func _on_progress(t: int, done: int, total: int) -> void:
+		if t != tag or task == null:
+			return
+		task._set_progress(Vector2i(done, total))
+
+	func _on_finished(t: int) -> void:
+		if t != tag or task == null:
+			return
+		# A finished tag may already be erased, in which case the query reports
+		# (0, 0). Keep the last progress the runtime emitted instead of
+		# clobbering real counts with zeros.
+		var final_progress: Vector2i = PRELOADER_SCRIPT.get_prewarm_progress(tag)
+		if final_progress.y > 0 and final_progress != task.get_progress():
+			task._set_progress(final_progress)
+		_cleanup()
+		if task != null:
+			task._complete()
+
+	func _on_cancel() -> void:
+		PRELOADER_SCRIPT.cancel_prewarm(tag)
+		_cleanup()
+		if task != null:
+			task._complete()
 
 
 static func _count_nodes_bounded(node: Node, limit: int) -> int:
@@ -629,6 +679,92 @@ static func load_async(
 	if task.is_done():
 		return task.get_result()
 	return await task.finished
+
+
+## Prewarms a batch of texture paths, or every texture dependency of one or more
+## scene paths, without loading or instantiating anything.
+##
+## [param paths] accepts engine texture paths (the source image paths the
+## importer remaps, for example [code]res://art/rock.png[/code]) and
+## [code].tscn[/code] / [code].scn[/code] scene paths. Scene paths expand
+## through [method DSPreloader.collect_scene_textures], which uses the prebuilt
+## archive scene index in exported builds. Other extensions are ignored. Each
+## scene path resolves its dependencies separately, so a large batch re-opens
+## the archive once per scene.
+##
+## [param prefer_gpu] overrides [method get_debug_prefer_gpu]: leave it
+## [code]null[/code] to inherit the global setting, or pass [code]false[/code]
+## on UMA or low-VRAM targets to stream into system RAM [ImageTexture]s instead
+## of VRAM [Texture2DRD]s.
+##
+## Returns a [DSPrewarmTask]. An empty, fully cached, unresolvable, or
+## unavailable batch completes synchronously, so check
+## [method DSPrewarmTask.is_done] before awaiting
+## [signal DSPrewarmTask.finished]. When prewarm cannot be started,
+## [method DSPrewarmTask.is_failed] is [code]true[/code] and
+## [method DSPrewarmTask.get_error] explains why.
+##
+## Progress counts stream requests, not input paths: resident textures are
+## skipped natively, so the reported total can be smaller than [param paths]
+## (and zero with an empty error means nothing needed streaming).
+static func prewarm(
+	paths: PackedStringArray,
+	chunk_size: int = 16,
+	prefer_gpu: Variant = null,
+	max_chunk_bytes: int = 0
+) -> PREWARM_TASK_SCRIPT:
+	var task: PREWARM_TASK_SCRIPT = PREWARM_TASK_SCRIPT.new()
+	var wanted: PackedStringArray = _normalize_prewarm_paths(paths)
+	if wanted.is_empty():
+		task._complete()
+		return task
+
+	var runtime: Node = _get_runtime()
+	if runtime == null or not PRELOADER_SCRIPT.is_stream_prewarm_available():
+		var msg := "stream prewarm unavailable (DSRuntime autoload missing or stream driver inactive)"
+		push_warning("DSGD.prewarm: %s." % msg)
+		task._complete(msg)
+		return task
+
+	var use_gpu: bool = _debug_prefer_gpu if prefer_gpu == null else bool(prefer_gpu)
+	var tag: int = 0
+	if PRELOADER_SCRIPT.is_gpu_prewarm_available():
+		tag = PRELOADER_SCRIPT.prewarm_gpu_async(wanted, chunk_size, use_gpu, max_chunk_bytes)
+	else:
+		tag = PRELOADER_SCRIPT.prewarm_async(wanted)
+	if tag <= 0:
+		task._complete("prewarm could not be started (texture cache disabled or unavailable)")
+		return task
+
+	if PRELOADER_SCRIPT.is_prewarm_complete(tag):
+		var final_progress: Vector2i = PRELOADER_SCRIPT.get_prewarm_progress(tag)
+		if final_progress.y > 0:
+			task._set_progress(final_progress)
+		runtime.call("untrack_prewarm", tag)
+		task._complete()
+		return task
+
+	var bridge := _PrewarmBridge.new()
+	bridge.start_listening(task, runtime, tag)
+	return task
+
+
+## Expands scene paths into their texture dependencies, keeps engine texture
+## paths as-is (resolving [code]uid://[/code] entries first), drops everything
+## else, and deduplicates while preserving the caller's order.
+static func _normalize_prewarm_paths(paths: PackedStringArray) -> PackedStringArray:
+	var out: Dictionary = {}
+	for raw in paths:
+		var path: String = PRELOADER_SCRIPT._resolve_dependency_path(raw)
+		if path.is_empty():
+			continue
+		if _is_scene_path(path):
+			for dep in PRELOADER_SCRIPT.collect_scene_textures(path):
+				if not dep.is_empty():
+					out[dep] = true
+		elif _is_texture_path(path):
+			out[path] = true
+	return PackedStringArray(out.keys())
 
 
 # Disabled: a synchronous -> Node wrapper cannot be time-sliced across frames

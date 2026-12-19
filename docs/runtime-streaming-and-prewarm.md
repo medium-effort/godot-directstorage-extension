@@ -64,6 +64,26 @@ When you need direct control over the texture list or want to manage a prewarm t
    ```
    `CACHE_MODE_IGNORE` and `CACHE_MODE_REPLACE` bypass the cache and waste the prewarm - always use `CACHE_MODE_REUSE` for the post-prewarm scene load.
 
+### Option C: Facade Batch Prewarm (`DSGD.prewarm`)
+
+When calling through the high-level `DSGD` facade, `DSGD.prewarm()` accepts a mix of engine texture paths and `.tscn`/`.scn` scene paths (resolving `uid://` entries first) and returns a `DSPrewarmTask`:
+
+```gdscript
+var task: DSPrewarmTask = DSGD.prewarm(PackedStringArray([
+	"res://levels/level1.tscn",
+	"res://ui/hud_atlas.png",
+]))
+if not task.is_done():
+	var result: Array = await task.finished # (completed, total, cancelled)
+if task.is_failed():
+	push_warning("Prewarm could not start: " + task.get_error())
+```
+
+- **Check `is_done()` before awaiting**: an empty, already-resident, unresolvable, or unavailable batch finishes synchronously.
+- **Request counts, not input paths**: `total` is the number of enqueued stream requests. Resident textures are skipped natively, so `(0, 0)` with an empty `get_error()` means nothing needed streaming. `is_failed()` is only `true` when prewarm could not be started (for example when `DSRuntime` or the stream driver is unavailable).
+- **`prefer_gpu` default**: leaving `prefer_gpu` as `null` inherits `DSGD.get_debug_prefer_gpu()`; pass `true` or `false` explicitly to override it for a single batch.
+- **Synchronous scene expansion**: scene paths expand through `DSPreloader.collect_scene_textures()` on the caller's thread (one archive open per scene in exported builds), unlike `DSGD.request_load()` which prepares scene dependencies off-thread.
+
 ### Cancellable Two-Stage Scene Prewarm (`start_scene_prewarm`)
 
 When you want non-blocking progress polling and mid-load cancellation without awaiting `prewarm_scene_async()`, use `DSPreloader.start_scene_prewarm()` with `/root/DSRuntime` (see [`project/demo/loaders/ds_gpu_paced_loader.gd`](../project/demo/loaders/ds_gpu_paced_loader.gd)):
