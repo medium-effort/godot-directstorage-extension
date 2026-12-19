@@ -1490,10 +1490,31 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 	loader.instantiate();
 	GDEX_ASSERT_TRUE(loader.is_valid());
 
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String loader_gate_key("dsgd_extension/loader_zstd_gpu");
+	const bool had_loader_gate = ps->has_setting(loader_gate_key);
+	const godot::Variant previous_loader_gate = had_loader_gate ? ps->get_setting(loader_gate_key) : godot::Variant();
+	ctx.add_teardown([ps, loader_gate_key, had_loader_gate, previous_loader_gate]() {
+		if (had_loader_gate) {
+			ps->set_setting(loader_gate_key, previous_loader_gate);
+		} else {
+			ps->clear(loader_gate_key);
+		}
+	});
+
+	auto reason_count = [ds](const char *p_reason) -> int64_t {
+		const godot::Dictionary counts = ds->get_loader_stats()["loader_cpu_fallbacks"];
+		const godot::String key(p_reason);
+		return counts.has(key) ? static_cast<int64_t>(counts[key]) : static_cast<int64_t>(0);
+	};
+
+	// Default opt-in is off: the Zstd payload must stay on the CPU loader and
+	// record the dedicated zstd_gpu_unavailable fallback reason, not gpu_failed.
+	ps->set_setting(loader_gate_key, false);
 	const godot::Dictionary before = ds->get_loader_stats();
 	const int64_t gpu_loads_before = static_cast<int64_t>(before["loader_gpu_loads"]);
-	const godot::Dictionary fallbacks_before = before["loader_cpu_fallbacks"];
-	const int64_t gpu_failed_before = fallbacks_before.has("gpu_failed") ? static_cast<int64_t>(fallbacks_before["gpu_failed"]) : 0;
+	const int64_t zstd_unavailable_before = reason_count("zstd_gpu_unavailable");
 
 	godot::Ref<godot::Texture2D> texture = loader->_load(
 			godot::String(zstd_path), godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
@@ -1501,14 +1522,23 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 
 	const godot::Dictionary after = ds->get_loader_stats();
 	const int64_t gpu_loads_after = static_cast<int64_t>(after["loader_gpu_loads"]);
-	const godot::Dictionary fallbacks_after = after["loader_cpu_fallbacks"];
-	const int64_t gpu_failed_after = fallbacks_after.has("gpu_failed") ? static_cast<int64_t>(fallbacks_after["gpu_failed"]) : 0;
-
 	GDEX_EXPECT_EQ(gpu_loads_after, gpu_loads_before);
-	GDEX_EXPECT_EQ(gpu_failed_after, gpu_failed_before + 1);
+	GDEX_EXPECT_EQ(reason_count("zstd_gpu_unavailable"), zstd_unavailable_before + 1);
+
+	// With the opt-in and a GPU-capable Zstd tier, the same payload takes the
+	// GPU DirectStorage path and records a GPU load.
+	if (ds->get_zstd_support_tier() >= 2) {
+		ps->set_setting(loader_gate_key, true);
+		const int64_t gpu_before = static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]);
+		godot::Ref<godot::Texture2D> gpu_texture = loader->_load(
+				godot::String(zstd_path), godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+		GDEX_ASSERT_TRUE(gpu_texture.is_valid());
+		const int64_t gpu_after = static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]);
+		GDEX_EXPECT_EQ(gpu_after, gpu_before + 1);
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-	GDEX_EXPECT_FALSE(loader->_debug_last_failed_gpu_rid_for_testing().is_valid());
+		GDEX_EXPECT_FALSE(loader->_debug_last_failed_gpu_rid_for_testing().is_valid());
 #endif
+	}
 }
 
 // Finding 4.2 (high-end hardware scaling audit): a threaded ResourceLoader

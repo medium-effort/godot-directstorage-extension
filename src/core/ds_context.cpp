@@ -316,6 +316,9 @@ static DSTORAGE_COMPRESSION_SUPPORT s_cached_support = DSTORAGE_COMPRESSION_SUPP
 static bool s_support_cached = false;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int64_t> s_support_cache_reset_count{ 0 };
+// Test-only Zstd tier override; -1 restores the live backend query. Cross-platform
+// so the tier gating can be unit-tested on a headless/FallbackBackend host.
+static std::atomic<int> s_zstd_support_tier_override{ -1 };
 #endif
 
 static DSTORAGE_COMPRESSION_SUPPORT query_gpu_decompression_support(uint16_t p_queue_capacity) {
@@ -666,6 +669,12 @@ int DSContext::get_gpu_decompression_support_tier() const {
 }
 
 int DSContext::get_zstd_support_tier() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	const int forced_tier = s_zstd_support_tier_override.load(std::memory_order_acquire);
+	if (forced_tier >= 0) {
+		return forced_tier;
+	}
+#endif
 	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
 	if (!initialized.load(std::memory_order_acquire) ||
 			shut_down.load(std::memory_order_acquire) || !active_backend) {
@@ -806,6 +815,7 @@ static const char *ds_loader_fallback_name(int p_reason) {
 		"queue_budget",
 		"gpu_failed",
 		"single_layer_array",
+		"zstd_gpu_unavailable",
 	};
 	static_assert(sizeof(names) / sizeof(names[0]) == DSContext::LOADER_FALLBACK_COUNT, "loader fallback name table must cover every reason");
 	if (p_reason < 0 || p_reason >= DSContext::LOADER_FALLBACK_COUNT) {
@@ -989,6 +999,9 @@ Dictionary DSContext::get_capability_report() const {
 	report["gpu_decompression_optimized"] = gpu_optimized;
 	report["gpu_decompression_shader_fallback"] = gpu_shader_fallback;
 	report["cpu_decompression_fallback_available"] = cpu_fallback;
+	const int zstd_tier = get_zstd_support_tier();
+	report["zstd_support_tier"] = zstd_tier;
+	report["zstd_gpu_available"] = zstd_tier >= 2;
 	Dictionary adapter = get_gpu_adapter_info();
 	report["adapter_name"] = adapter.get("adapter_name", "unknown");
 	report["adapter_vendor"] = adapter.get("adapter_vendor", "unknown");
@@ -1009,6 +1022,7 @@ Dictionary DSContext::get_capability_report() const {
 	report["loader_double_loads"] = loader_stats["loader_double_loads"];
 	report["loader_cpu_fallbacks"] = loader_stats["loader_cpu_fallbacks"];
 	report["loader_recent_gpu_loads"] = loader_stats["loader_recent_gpu_loads"];
+	report["prewarm_skipped_unsupported_codec"] = static_cast<int64_t>(DSPreloader::get_skipped_unsupported_codec_count());
 	report["startup_timings"] = get_startup_timings();
 	// Expose the backend's render-thread handoff telemetry when it has any.
 	// A backend without rendezvous (fallback, or Win32 on a single-thread model)
@@ -1848,7 +1862,10 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 		Dictionary report;
 		report["actual_destination_type"] = static_cast<int>(p_request->get_destination_type());
 		report["actual_backend"] = active_backend->get_name();
-		const bool gpu_decompression_pending = p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE &&
+		const bool gpu_decompression_pending =
+				(p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE ||
+						(p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD &&
+								get_zstd_support_tier() >= 2)) &&
 				active_backend->get_name() == "Win32DirectStorage";
 		// Keep the legacy pending key shape, but remember whether routing was
 		// actually enabled now, while the request is being submitted.
@@ -2782,6 +2799,14 @@ void DSContext::_debug_reset_gpu_reenable_warning_for_testing() {
 	s_gpu_reenable_warned.store(false, std::memory_order_release);
 }
 
+void DSContext::_debug_set_zstd_support_tier_override_for_testing(int p_tier) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_support_tier_override.store(p_tier, std::memory_order_release);
+#else
+	(void)p_tier;
+#endif
+}
+
 void DSContext::_debug_set_gpu_decompression_config_locked_off_for_testing(bool p_value) {
 #ifdef _WIN32
 	// Test-only seam, see the header. Takes the reader lock so the forced state
@@ -2871,6 +2896,7 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("set_prefer_gpu", "prefer_gpu"), &DSContext::set_prefer_gpu);
 	ClassDB::bind_method(D_METHOD("get_prefer_gpu"), &DSContext::get_prefer_gpu);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_support_tier"), &DSContext::get_gpu_decompression_support_tier);
+	ClassDB::bind_method(D_METHOD("get_zstd_support_tier"), &DSContext::get_zstd_support_tier);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_queue_type"), &DSContext::get_gpu_decompression_queue_type);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_optimized"), &DSContext::is_gpu_decompression_optimized);
 	ClassDB::bind_method(D_METHOD("get_gpu_adapter_info"), &DSContext::get_gpu_adapter_info);

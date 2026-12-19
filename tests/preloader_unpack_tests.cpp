@@ -422,7 +422,9 @@ GDEX_TEST(preloader_gpu, eligibility_accepts_chunked) {
 	none.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::NONE);
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(none));
 
-	// Zstd has no GPU row-range upload: memory path.
+	// Zstd is GPU-eligible only when the live backend reports a GPU-capable tier.
+	// Headless/FallbackBackend reports tier 0, so the default expectation stays
+	// false; zstd_gpu_tier_gating exercises the tier capability explicitly.
 	godot::DSPreloader::Payload zstd = base;
 	zstd.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
 	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(zstd));
@@ -449,6 +451,78 @@ GDEX_TEST(preloader_gpu, eligibility_accepts_chunked) {
 	single.chunk_compressed_sizes.clear();
 	single.chunk_uncompressed_sizes.clear();
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(single));
+}
+
+GDEX_TEST_T(preloader_gpu, zstd_gpu_tier_gating, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The Zstd tier override seam is compiled out of release builds.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		(void)ctx;
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
+
+	godot::DSPreloader::Payload plain;
+	plain.engine_path = "res://test_gpu_zstd_plain.dstex";
+	plain.width = 64;
+	plain.height = 64;
+	plain.mip_count = 1;
+	plain.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_RGBA8);
+	plain.is_v2 = true;
+	plain.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	plain.mip_offsets.resize(1);
+	plain.mip_sizes.resize(1);
+	plain.mip_uncompressed_sizes.resize(1);
+	plain.mip_offsets[0] = 0;
+	plain.mip_sizes[0] = 512;
+	plain.mip_uncompressed_sizes[0] = 16384;
+
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+	ds->_debug_set_zstd_support_tier_override_for_testing(3);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+	ds->_debug_set_zstd_support_tier_override_for_testing(1);
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+	ds->_debug_set_zstd_support_tier_override_for_testing(0);
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+
+	// Chunked Zstd follows the same tier gate and shares the per-chunk upload walker.
+	godot::DSPreloader::Payload chunked;
+	chunked.engine_path = "res://test_gpu_zstd_chunked.dstex";
+	chunked.width = 64;
+	chunked.height = 128;
+	chunked.mip_count = 1;
+	chunked.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_RGBA8);
+	chunked.is_v2 = true;
+	chunked.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	chunked.mip_offsets.resize(1);
+	chunked.mip_sizes.resize(1);
+	chunked.mip_uncompressed_sizes.resize(1);
+	chunked.mip_row_pitches.resize(1);
+	chunked.mip_offsets[0] = 0;
+	chunked.mip_sizes[0] = 2000;
+	chunked.mip_uncompressed_sizes[0] = 32768;
+	chunked.mip_row_pitches[0] = 256;
+	chunked.chunked = true;
+	chunked.mip_chunk_counts.resize(1);
+	chunked.mip_chunk_counts[0] = 2;
+	chunked.chunk_offsets.resize(2);
+	chunked.chunk_compressed_sizes.resize(2);
+	chunked.chunk_uncompressed_sizes.resize(2);
+	for (int64_t i = 0; i < 2; ++i) {
+		chunked.chunk_offsets[i] = i * 1000;
+		chunked.chunk_compressed_sizes[i] = 1000;
+		chunked.chunk_uncompressed_sizes[i] = 16384;
+	}
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(chunked));
+	ds->_debug_set_zstd_support_tier_override_for_testing(1);
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(chunked));
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+#endif
 }
 
 GDEX_TEST_T(preloader_gpu, chunked_request_fan_out_is_counted_per_request, TAG_UNIT) {

@@ -100,19 +100,23 @@ LoaderArchiveResolution &loader_archive_resolution() {
 
 // Which codecs the loader may hand to the DirectStorage GPU path.
 //
-// GDeflate and uncompressed payloads have always been eligible. Zstd is gated
-// behind dsgd_extension/loader_zstd_gpu (default false) because its GPU path is
-// not uniformly a win: on an adapter without a driver Zstd meta command the
+// GDeflate and uncompressed payloads have always been eligible. Zstd additionally
+// requires a GPU-capable DirectStorage 1.4 queue family (support tier 2 GPU
+// fallback or 3 GPU optimized) and the explicit dsgd_extension/loader_zstd_gpu
+// opt-in (default false): on an adapter without a driver Zstd meta command the
 // runtime runs its built-in compute-shader fallback, which is measurably slower
-// than the GDeflate driver path. With the setting off, a Zstd payload is decoded
-// by libzstd on the CPU exactly as before.
-bool loader_gpu_codec_allowed(int p_compression_format) {
+// than the GDeflate driver path. CPU fallback tier 1 and absent tier 0 decode
+// with libzstd on the CPU exactly as before.
+bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) {
 	const bool built_in = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
 			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
 	if (built_in) {
 		return true;
 	}
 	if (p_compression_format != static_cast<int>(DSCompressionFormat::ZSTD)) {
+		return false;
+	}
+	if (p_ctx == nullptr || p_ctx->get_zstd_support_tier() < 2) {
 		return false;
 	}
 	return static_cast<bool>(dsgd_settings::get_setting("loader_zstd_gpu", "loader_zstd_gpu", false));
@@ -630,7 +634,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	// set_enabled(false).
 
 	bool can_attempt_gpu = false;
-	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format);
+	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format, ds_ctx);
 	// Every outcome is recorded. The availability flags in
 	// get_capability_report() cannot tell "GPU path configured" from "GPU path
 	// taken", and a threaded load falls back with print_verbose only.
@@ -677,7 +681,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		UtilityFunctions::print_verbose("DSResourceFormatLoader: GPU decompression requires at least one mip for '" + p_cache_key + "'; using CPU memory decompression.");
 		note_fallback(DSContext::LOADER_FALLBACK_NO_MIPS);
 	} else if (!gpu_codec_ok) {
-		note_fallback(DSContext::LOADER_FALLBACK_GPU_FAILED);
+		note_fallback(is_zstd ? DSContext::LOADER_FALLBACK_ZSTD_GPU_UNAVAILABLE : DSContext::LOADER_FALLBACK_GPU_FAILED);
 	} else {
 		can_attempt_gpu = true;
 	}
@@ -1248,7 +1252,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	// (texture_rd.cpp: ERR_FAIL_COND(tf.array_layers <= 1)), and silently returns
 	// a wrapper with no RID. One-slice atlases must take the CPU Texture2DArray
 	// path instead, even though the container is explicitly a 2D_ARRAY.
-	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format);
+	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format, ds_ctx);
 	const GpuSourceGate source_gate = _check_gpu_source(p_file_path, p_use_sub_threads);
 	const bool can_attempt_gpu = gpu_active && ds_ctx->get_prefer_gpu() && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
 			source_gate.ok() && rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
@@ -1373,7 +1377,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		} else if (rd == nullptr) {
 			reason = DSContext::LOADER_FALLBACK_NO_RENDERING_DEVICE;
 		} else if (!gpu_codec_ok) {
-			reason = DSContext::LOADER_FALLBACK_GPU_FAILED;
+			reason = is_zstd ? DSContext::LOADER_FALLBACK_ZSTD_GPU_UNAVAILABLE : DSContext::LOADER_FALLBACK_GPU_FAILED;
 		}
 		String display_path = p_cache_key;
 		if (!p_original_cache_key.is_empty() && p_original_cache_key != p_cache_key) {

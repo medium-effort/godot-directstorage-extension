@@ -193,6 +193,9 @@ static func build_data(node: Node = null) -> Dictionary:
 		"sdk_version": str(cap.get("directstorage_version", "unavailable")),
 		"runtime_version": str(cap.get("runtime_version", "unavailable")),
 		"runtime_loaded": bool(cap.get("runtime_loaded", false)),
+		"zstd_support_tier": int(cap.get("zstd_support_tier", 0)),
+		"zstd_gpu_available": bool(cap.get("zstd_gpu_available", false)),
+		"prewarm_skipped_unsupported_codec": int(cap.get("prewarm_skipped_unsupported_codec", 0)),
 		"drive_name": str(drive.get("drive", "")),
 		"drive_bus": str(drive.get("bus_type", "unknown")),
 		"drive_fs": str(drive.get("file_system", "unknown")),
@@ -362,6 +365,8 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "gpu_decompression_tier: %s" % str(report.get("gpu_decompression_tier", 0)))
 			_add(lines, "gpu_decompression_queue_type: %s" % str(report.get("gpu_decompression_queue_type", "none")))
 			_add(lines, "cpu_decompression_fallback_available: %s" % str(report.get("cpu_decompression_fallback_available", false)))
+			_add(lines, "zstd_support_tier: %s" % str(report.get("zstd_support_tier", 0)))
+			_add(lines, "zstd_gpu_available: %s" % str(report.get("zstd_gpu_available", false)))
 			_add(lines, "supported_destination_types: %s" % str(report.get("supported_destination_types", [])))
 			if report.has("destination_handoff"):
 				_add(lines, "destination_handoff: %s" % str(report.get("destination_handoff", {})))
@@ -369,6 +374,8 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "capability report unavailable")
 		_add(lines, "setting force_software_fallback: %s" % str(_setting("dsgd_extension/force_software_fallback", false)))
 		_add(lines, "setting disable_gpu_decompression: %s" % str(_setting("dsgd_extension/disable_gpu_decompression", false)))
+		_add(lines, "setting enable_zstd_gpu: %s" % str(_setting("dsgd_extension/enable_zstd_gpu", true)))
+		_add(lines, "setting loader_zstd_gpu: %s" % str(_setting("dsgd_extension/loader_zstd_gpu", false)))
 
 	_section(lines, "2. Adapter, UMA and drives")
 	if ctx == null:
@@ -443,6 +450,7 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "loader_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_cache_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_double_loads: %s" % str(report.get("loader_double_loads", 0)))
+			_add(lines, "prewarm_skipped_unsupported_codec: %s" % str(report.get("prewarm_skipped_unsupported_codec", 0)))
 			_add(lines, "loader_prewarm_origin_served: unavailable (first prewarm consumption increments loader_hits through the loader cache-hit path; later ResourceCache hits bypass loader callbacks; use loader_hits and loader_double_loads)")
 			_add(lines, "loader_cpu_fallbacks: %s" % str(report.get("loader_cpu_fallbacks", {})))
 			var fallbacks: Variant = report.get("loader_cpu_fallbacks", {})

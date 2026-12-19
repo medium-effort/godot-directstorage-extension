@@ -68,6 +68,7 @@ public:
 		LOADER_FALLBACK_QUEUE_BUDGET,
 		LOADER_FALLBACK_GPU_FAILED,
 		LOADER_FALLBACK_SINGLE_LAYER_ARRAY,
+		LOADER_FALLBACK_ZSTD_GPU_UNAVAILABLE,
 		LOADER_FALLBACK_COUNT
 	};
 
@@ -641,6 +642,10 @@ public:
 	// off" flag when the one-shot SDK config is already live and cannot be
 	// re-applied. A no-op off Windows. Never bound in _bind_methods().
 	void _debug_set_gpu_decompression_config_locked_off_for_testing(bool p_value);
+	// Test-only seam: overrides get_zstd_support_tier() with p_tier while >= 0
+	// (0 absent, 1 CPU fallback, 2 GPU fallback, 3 GPU optimized). Pass -1 to
+	// restore the live backend query. Never bound in _bind_methods().
+	void _debug_set_zstd_support_tier_override_for_testing(int p_tier);
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;

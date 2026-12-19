@@ -16,7 +16,7 @@ Source definitions:
 `DSTex::write_to_file()` writes **v2** by default and automatically promotes to **v3** when any of these apply:
 - Logical dimensions differ from storage dimensions (`p_logical_width != p_width` or `p_logical_height != p_height`, e.g., non-multiple-of-4 sources) or `p_depth_or_layers > 0`.
 - Uncompressed or Zstd storage (`DSCompressionFormat::NONE` or `DSCompressionFormat::ZSTD`), either when `compression/disk_compression` is `None` (`p_compression_level <= 0`), when Zstd is selected, or automatically when GDeflate fails to shrink the footprint (`total_compressed_size >= footprint_size`), because v2 has no codec field.
-- Any mip is split into multiple chunks (`any_chunked`, which happens when a mip exceeds `compression/chunk_size_kb`, default `8192` KiB).
+- Any mip is split into multiple chunks (`any_chunked`, which happens when a mip exceeds `compression/chunk_size_kb`, default `8192` KiB). Export-time Zstd repacking emits one independent frame per row-aligned chunk of about `256 KiB` (block formats keep four-row boundaries), stored with the same v3 chunk table and `DSTEX_CAP_CHUNKED` bit; `.dspkg` Zstd repacking re-chunks to that same geometry.
 - `DSTex::write_layered_to_file()` or `write_to_file(..., depth_or_layers > 1)` writes a layered 2D_ARRAY container with `DSTEX_CAP_LAYERED`; its mip table has `mip_count * depth_or_layers` entries in D3D12 subresource order (`layer * mip_count + mip`). Standard 2D files never set the bit and stay byte-identical.
 
 Because `ds_importer.gd` defaults to `compression/chunk_size_kb = 8192`, textures whose largest mip is `<= 8 MiB` and whose dimensions are multiples of 4 with GDeflate compression emit **v2**; larger, uncompressed, or non-multiple-of-4 textures emit **v3**.

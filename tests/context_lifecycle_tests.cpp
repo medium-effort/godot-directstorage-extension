@@ -307,6 +307,35 @@ GDEX_TEST_T(context_lifecycle, d3d12_gpu_tier_matches_backend,
     GDEX_EXPECT_EQ(available, tier > 0);
 }
 
+GDEX_TEST_T(context_lifecycle, zstd_tier_override_and_capability_report, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("The Zstd tier override seam is compiled out of release builds.");
+#else
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        (void)ctx;
+        GDEX_SKIP("DSContext singleton unavailable.");
+    }
+    ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
+
+    ds->_debug_set_zstd_support_tier_override_for_testing(2);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_zstd_support_tier()), static_cast<int64_t>(2));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_zstd_support_tier"))), static_cast<int64_t>(2));
+    godot::Dictionary cap = static_cast<godot::Dictionary>(
+            ds->call(godot::StringName("get_capability_report")));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(cap.get("zstd_support_tier", -1)), static_cast<int64_t>(2));
+    GDEX_EXPECT_TRUE(static_cast<bool>(cap.get("zstd_gpu_available", false)));
+    GDEX_EXPECT_TRUE(cap.has("prewarm_skipped_unsupported_codec"));
+
+    ds->_debug_set_zstd_support_tier_override_for_testing(1);
+    cap = static_cast<godot::Dictionary>(ds->call(godot::StringName("get_capability_report")));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(cap.get("zstd_support_tier", -1)), static_cast<int64_t>(1));
+    GDEX_EXPECT_FALSE(static_cast<bool>(cap.get("zstd_gpu_available", true)));
+    ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+#endif
+}
+
 GDEX_TEST_T(context_lifecycle, fallback_gdeflate_corrupted_payload_fails_gracefully,
         TAG_INTEGRATION) {
     godot::Object *ds = require_singleton(ctx, "DSContext");

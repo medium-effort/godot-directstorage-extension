@@ -160,20 +160,22 @@ private:
 	};
 
 	IDStorageFactory *factory = nullptr;
-	// Legacy family: index 0..QUEUE_COUNT-1. Zstd family: QUEUE_COUNT..ALL_QUEUE_COUNT-1.
-	std::array<QueueState, QUEUE_COUNT> priority_queues;
-	std::array<QueueState, QUEUE_COUNT> zstd_priority_queues;
-	// Number of initialized queue families: QUEUE_COUNT for a 1.3 runtime, ALL_QUEUE_COUNT
+	// Flat queue array across both families: legacy family indices 0..QUEUE_COUNT-1,
+	// Zstd family indices QUEUE_COUNT..ALL_QUEUE_COUNT-1. Every completion, fence,
+	// cancel, zombie and slot-freeze loop iterates this one array so both families
+	// stay in lockstep.
+	std::array<QueueState, ALL_QUEUE_COUNT> queues;
+	// Number of initialized queues: QUEUE_COUNT for a 1.3 runtime, ALL_QUEUE_COUNT
 	// when the optional Zstd family was created. Written before the completion thread starts.
 	int active_queue_count = QUEUE_COUNT;
 	// Read by enqueue/submit threads. True only when every Zstd priority queue is ready.
 	std::atomic<bool> zstd_family_enabled{ false };
 
 	QueueState &queue_at(int p_index) {
-		return p_index < QUEUE_COUNT ? priority_queues[p_index] : zstd_priority_queues[p_index - QUEUE_COUNT];
+		return queues[p_index];
 	}
 	const QueueState &queue_at(int p_index) const {
-		return p_index < QUEUE_COUNT ? priority_queues[p_index] : zstd_priority_queues[p_index - QUEUE_COUNT];
+		return queues[p_index];
 	}
 	static int queue_index_of(int p_priority, bool p_zstd) {
 		return (p_zstd ? QUEUE_COUNT : 0) + p_priority;
@@ -560,6 +562,10 @@ public:
 	// toggle; this reproduces the state a fresh "GPU off" configuration leaves.
 	// Never bound in _bind_methods().
 	void _debug_set_gpu_decompression_config_locked_off_for_testing(bool p_locked_off);
+	// Test-only seam: forces the next Win32Backend::initialize() to skip the
+	// optional DirectStorage 1.4 Zstd queue family, reproducing the DirectStorage
+	// 1.3 downgrade path on a 1.4 runtime/machine. Never bound in _bind_methods().
+	static void _debug_set_zstd_family_forced_disabled_for_testing(bool p_disabled);
 	// Test-only seam: number of cached DMA source handles currently held by the
 	// backend. Pins the "a handle exists only while a batch owns it" invariant;
 	// never bound in _bind_methods().

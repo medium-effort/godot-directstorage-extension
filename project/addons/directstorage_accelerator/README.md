@@ -153,6 +153,14 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 
   When `true`, keeps GPU decompression enabled but forces the reference implementation instead of the driver's optimized metacommand. Independent of `disable_gpu_decompression`, so the two GPU paths can be compared on the same machine; use it when the optimized path misbehaves or measures slower. Applies to the next DirectStorage initialization.
 
+- **`dsgd_extension/enable_zstd_gpu`** (`bool`, default: `true`)
+
+  When `true` and the loaded DirectStorage runtime exposes the 1.4 interface (`IDStorageFactory1`), the Windows backend creates the optional Zstd queue family. Creating those queues allocates DirectStorage's Zstd decompression and staging resources even if no Zstd texture is loaded, so set this to `false` to keep only the NONE/GDeflate family. A 1.3 runtime or a failed queue creation logs once and continues without GPU Zstd. Applies on the next `initialize_ds()`.
+
+- **`dsgd_extension/loader_zstd_gpu`** (`bool`, default: `false`)
+
+  **Advanced.** Opt-in GPU upload for Zstd textures. When `true` and the backend reports a GPU-capable Zstd tier (`2` GPU shader fallback or `3` GPU optimized), `DSResourceFormatLoader` and comparable `DSPreloader` GPU prewarms upload Zstd payloads through DirectStorage. Off by default because adapters without a driver Zstd meta command run the compute-shader fallback, which is slower than the GDeflate driver path. With it off, Zstd payloads decode on the CPU with libzstd exactly as before; tier `1` (CPU fallback) and tier `0` always stay on the CPU path and are reported as `zstd_gpu_unavailable` in loader fallback counters.
+
 - **`dsgd_extension/force_disable_bypass_io`** (`bool`, default: `false`)
 
   Disables Windows BypassIO in `DSTORAGE_CONFIGURATION` while keeping DirectStorage active (uses standard Win32 I/O and retains GPU GDeflate decompression). Applies on the next `initialize_ds()`.
@@ -282,7 +290,7 @@ The exporter supports **Windows, Linux, and macOS** desktop presets, adding **ei
 
 - **`dsgd_extension/export_texture_compression`** (`int` enum, default: `0` on Windows / `2` on Linux and macOS)
 
-  Per-export texture codec. Values: `0` Keep Source, `1` Recompress to GDeflate, `2` Recompress to Zstd, `3` Uncompressed. Keep Source leaves whatever the importer wrote untouched. The compressed targets repack eligible payloads into `textures.dspkg` (v5) or into the PCK when bundling is disabled; an explicitly uncompressed import is never recompressed. Zstd decoding is supported by the software fallback and the CPU resource loader; Windows DirectStorage 1.3 rejects Zstd, so Windows exports should keep source or recompress to GDeflate until a 1.4 runtime path exists.
+  Per-export texture codec. Values: `0` Keep Source, `1` Recompress to GDeflate, `2` Recompress to Zstd, `3` Uncompressed. Keep Source leaves whatever the importer wrote untouched. The compressed targets repack eligible payloads into `textures.dspkg` (v5) or into the PCK when bundling is disabled; an explicitly uncompressed import is never recompressed. Zstd chunks are re-chunked to row-aligned frames of about `256 KiB` regardless of the importer's chunk size. The shipped DirectStorage 1.4 runtime supports a GPU Zstd path through `dsgd_extension/loader_zstd_gpu` (default off); on a DirectStorage 1.3 runtime, a non-D3D12 renderer, or the software fallback, Zstd decodes on the CPU.
 
 - **`dsgd_extension/texture_recompress_level`** (`int`, default: `3`, range `1..19`)
 

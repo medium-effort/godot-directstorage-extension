@@ -197,6 +197,9 @@ static std::atomic<int> s_dstorage_config_apply_count{ 0 };
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 // Test-only: last byte count handed to SetStagingBufferSize (no factory getter).
 static std::atomic<int64_t> s_last_applied_staging_bytes{ 0 };
+// Test-only: forces the next backend initialize() to skip the optional 1.4 Zstd
+// queue family, reproducing the 1.3 downgrade path on a 1.4 machine.
+static std::atomic<bool> s_zstd_family_forced_disabled{ false };
 #endif
 // Desired I/O mode for the one-shot DStorageSetConfiguration call. Set from
 // the asset volume's media class immediately before the runtime is configured,
@@ -1858,54 +1861,78 @@ bool Win32Backend::wait_for_priority_completion(int p_priority, uint32_t p_timeo
 	if (!factory) {
 		return false;
 	}
-	const int queue_index = priority_to_queue_index(static_cast<DSRequest::DSPriority>(p_priority));
-	ID3D12Fence *fence = nullptr;
-	uint64_t target_value = 0;
+	const int legacy_index = priority_to_queue_index(static_cast<DSRequest::DSPriority>(p_priority));
+	// A priority lane spans both queue families: a caller waiting for "the High
+	// lane" must include the Zstd High queue when that family is active, or the
+	// wait returns while a Zstd batch on the same lane is still in flight.
+	int queue_indices[QUEUE_FAMILY_COUNT];
+	int queue_index_count = 0;
+	queue_indices[queue_index_count++] = legacy_index;
+	if (zstd_family_enabled.load(std::memory_order_acquire)) {
+		queue_indices[queue_index_count++] = queue_index_of(legacy_index, true);
+	}
+	struct LaneTarget {
+		int queue_index = 0;
+		ID3D12Fence *fence = nullptr;
+		uint64_t target_value = 0;
+	};
+	std::vector<LaneTarget> targets;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		const QueueState &queue = queue_at(queue_index);
-		if (!queue.completion_fence || queue.completion_fence_value == 0) {
-			// Nothing was ever issued on this lane: there is nothing to wait for.
-			return true;
+		for (int i = 0; i < queue_index_count; ++i) {
+			const int queue_index = queue_indices[i];
+			const QueueState &queue = queue_at(queue_index);
+			if (!queue.completion_fence || queue.completion_fence_value == 0) {
+				continue;
+			}
+			if (queue.completed_fence_value >= queue.completion_fence_value) {
+				continue;
+			}
+			LaneTarget target;
+			target.queue_index = queue_index;
+			target.fence = queue.completion_fence;
+			target.target_value = queue.completion_fence_value;
+			targets.push_back(target);
 		}
-		target_value = queue.completion_fence_value;
-		if (queue.completed_fence_value >= target_value) {
-			return true;
-		}
-		fence = queue.completion_fence;
+	}
+	if (targets.empty()) {
+		// Nothing outstanding on this lane in either active family.
+		return true;
 	}
 
 	const uint64_t start_time = Time::get_singleton() ? Time::get_singleton()->get_ticks_msec() : 0;
-	for (;;) {
-		const uint64_t completed_val = fence->GetCompletedValue();
-		if (completed_val == UINT64_MAX) {
-			// Device removed: the fence can never reach the target.
-			return false;
+	for (const LaneTarget &target : targets) {
+		for (;;) {
+			const uint64_t completed_val = target.fence->GetCompletedValue();
+			if (completed_val == UINT64_MAX) {
+				// Device removed: the fence can never reach the target.
+				return false;
+			}
+			if (completed_val >= target.target_value) {
+				break;
+			}
+			const uint64_t now = Time::get_singleton() ? Time::get_singleton()->get_ticks_msec() : 0;
+			const uint64_t elapsed = now >= start_time ? now - start_time : 0;
+			if (elapsed >= p_timeout_msec) {
+				return false;
+			}
+			const uint32_t remaining_ms = static_cast<uint32_t>(p_timeout_msec - elapsed);
+			HANDLE wait_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+			if (!wait_event) {
+				return false;
+			}
+			const HRESULT hr = target.fence->SetEventOnCompletion(target.target_value, wait_event);
+			const DWORD wait_result = SUCCEEDED(hr) ? WaitForSingleObject(wait_event, remaining_ms) : WAIT_FAILED;
+			CloseHandle(wait_event);
+			if (FAILED(hr) || wait_result != WAIT_OBJECT_0) {
+				return false;
+			}
 		}
-		if (completed_val >= target_value) {
-			break;
+		{
+			std::lock_guard<std::mutex> lock(batch_mutex);
+			QueueState &queue = queue_at(target.queue_index);
+			queue.completed_fence_value = std::max(queue.completed_fence_value, target.target_value);
 		}
-		const uint64_t now = Time::get_singleton() ? Time::get_singleton()->get_ticks_msec() : 0;
-		const uint64_t elapsed = now >= start_time ? now - start_time : 0;
-		if (elapsed >= p_timeout_msec) {
-			return false;
-		}
-		const uint32_t remaining_ms = static_cast<uint32_t>(p_timeout_msec - elapsed);
-		HANDLE wait_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-		if (!wait_event) {
-			return false;
-		}
-		const HRESULT hr = fence->SetEventOnCompletion(target_value, wait_event);
-		const DWORD wait_result = SUCCEEDED(hr) ? WaitForSingleObject(wait_event, remaining_ms) : WAIT_FAILED;
-		CloseHandle(wait_event);
-		if (FAILED(hr) || wait_result != WAIT_OBJECT_0) {
-			return false;
-		}
-	}
-	{
-		std::lock_guard<std::mutex> lock(batch_mutex);
-		QueueState &queue = queue_at(queue_index);
-		queue.completed_fence_value = std::max(queue.completed_fence_value, target_value);
 	}
 	return true;
 #else
@@ -3404,6 +3431,10 @@ bool Win32Backend::is_gpu_decompression_config_locked_off() const {
 void Win32Backend::_debug_set_gpu_decompression_config_locked_off_for_testing(bool p_locked_off) {
 	gpu_decompression_config_locked_off.store(p_locked_off, std::memory_order_release);
 }
+
+void Win32Backend::_debug_set_zstd_family_forced_disabled_for_testing(bool p_disabled) {
+	s_zstd_family_forced_disabled.store(p_disabled, std::memory_order_release);
+}
 #endif
 
 #ifdef _WIN32
@@ -3732,7 +3763,7 @@ int Win32Backend::get_zstd_support_tier() const {
 	if (!zstd_family_enabled.load(std::memory_order_acquire)) {
 		return 0;
 	}
-	IDStorageQueue3 *queue = zstd_priority_queues[DSRequest::PRIORITY_NORMAL].queue;
+	IDStorageQueue3 *queue = queue_at(queue_index_of(DSRequest::PRIORITY_NORMAL, true)).queue;
 	if (!queue) {
 		return 0;
 	}
@@ -4434,8 +4465,13 @@ bool Win32Backend::initialize(const String &p_path) {
 		// exposes IDStorageFactory1 and the project has not disabled it. A
 		// failure here must not fail the backend: NONE/GDeflate stay usable.
 		bool zstd_ready = false;
+		bool zstd_forced_disabled = false;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		zstd_forced_disabled = s_zstd_family_forced_disabled.load(std::memory_order_acquire);
+#endif
 		ProjectSettings *zstd_ps = ProjectSettings::get_singleton();
-		const bool enable_zstd_gpu = zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu", true)) : true;
+		const bool enable_zstd_gpu = (zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu", true)) : true) &&
+				!zstd_forced_disabled;
 		if (enable_zstd_gpu) {
 			Microsoft::WRL::ComPtr<IDStorageFactory1> factory1;
 			if (SUCCEEDED(factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(factory1.GetAddressOf()))) && factory1) {
@@ -4447,7 +4483,7 @@ bool Win32Backend::initialize(const String &p_path) {
 				zstd_desc.UsesGaclShuffleTransform = FALSE;
 				zstd_ready = true;
 				for (int i = 0; i < QUEUE_COUNT; i++) {
-					QueueState &queue = zstd_priority_queues[i];
+					QueueState &queue = queue_at(queue_index_of(i, true));
 					zstd_desc.Priority = i == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
 							i == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
 					zstd_desc.Name = i == DSRequest::PRIORITY_LOW ? "DirectStorageZstdLowPriorityQueue" :
@@ -4486,6 +4522,32 @@ bool Win32Backend::initialize(const String &p_path) {
 			zstd_family_enabled.store(true, std::memory_order_release);
 		} else {
 			zstd_family_enabled.store(false, std::memory_order_release);
+			// A partial Zstd family failure must not leak the queues/fences/events
+			// created before the failing priority. Release them now; the legacy
+			// family above stays untouched.
+			for (int i = 0; i < QUEUE_COUNT; i++) {
+				QueueState &queue = queue_at(queue_index_of(i, true));
+				for (BatchSlot &slot : queue.batch_slots) {
+					if (slot.event) {
+						CloseHandle(slot.event);
+						slot.event = nullptr;
+					}
+				}
+				if (queue.queue) {
+					queue.queue->Close();
+					queue.queue->Release();
+					queue.queue = nullptr;
+				}
+				queue.error_event = nullptr;
+				if (queue.completion_event) {
+					CloseHandle(queue.completion_event);
+					queue.completion_event = nullptr;
+				}
+				if (queue.completion_fence) {
+					queue.completion_fence->Release();
+					queue.completion_fence = nullptr;
+				}
+			}
 		}
 	}
 
@@ -5786,14 +5848,17 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		return true;
 	}
 
+	const bool request_is_zstd = p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD;
 	if (staging_size > 0 && request_size > staging_size &&
-			(has_row_region || p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE)) {
-		if (has_row_region) {
-			// A row-range chunk cannot be split further without corrupting its
-			// tile stream, so an oversized one is rejected before submission.
-			return reject(p_request, "DirectStorage row-range chunk (" + String::num_uint64(request_size) +
-					" bytes) exceeds the staging buffer (" + String::num_uint64(staging_size) +
-					" bytes); increase dsgd_extension/staging_buffer_size_mb", EnqueueOutcome::TERMINAL);
+			(has_row_region || p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE || request_is_zstd)) {
+		if (has_row_region || request_is_zstd) {
+			// A row-range chunk or a Zstd request cannot be split further without
+			// corrupting the frame/region, so an oversized one is rejected before
+			// submission.
+			return reject(p_request, String(request_is_zstd ? "DirectStorage Zstd request (" : "DirectStorage row-range chunk (") +
+					String::num_uint64(request_size) + " bytes) exceeds the staging buffer (" +
+					String::num_uint64(staging_size) + " bytes); increase dsgd_extension/staging_buffer_size_mb",
+					EnqueueOutcome::TERMINAL);
 		}
 		// Non-texture (or non-GPU-texture) GDeflate payloads larger than staging may
 		// be page-chunked below; GPU-texture destinations never reach here chunked —

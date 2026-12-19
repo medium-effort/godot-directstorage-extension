@@ -332,6 +332,30 @@ DSPreloader::State &DSPreloader::state() {
 	return s;
 }
 
+void DSPreloader::note_skipped_unsupported_codec(int p_count) {
+	if (p_count <= 0) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state().mutex);
+		state().skipped_unsupported_codec_count += p_count;
+	}
+	UtilityFunctions::push_warning("DSPreloader: skipped ", p_count,
+			" Zstd texture(s): the active backend has no GPU-capable Zstd tier; they will load on demand through the loader.");
+}
+
+int64_t DSPreloader::get_skipped_unsupported_codec_count() {
+	std::lock_guard<std::mutex> lock(state().mutex);
+	return state().skipped_unsupported_codec_count;
+}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+void DSPreloader::_debug_reset_skipped_unsupported_codec_count_for_testing() {
+	std::lock_guard<std::mutex> lock(state().mutex);
+	state().skipped_unsupported_codec_count = 0;
+}
+#endif
+
 bool DSPreloader::is_engine_source_path(const String &p_path) {
 	String ext = p_path.get_extension().to_lower();
 	if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "webp") {
@@ -2057,6 +2081,8 @@ void DSPreloader::cancel_scene_prep(int64_t p_scene_tag) {
 	}
 }
 
+static bool prewarm_should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx);
+
 uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 	DSContext *ctx = DSContext::get_singleton();
 	if (ctx == nullptr) {
@@ -2085,6 +2111,7 @@ uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 	// is_prewarm_complete() settles exactly when every request is finished.
 	uint64_t tag = ctx->prewarm_async(PackedStringArray());
 	int enqueued = 0;
+	int skipped_unsupported_codec = 0;
 	// Stutter guard: expand + stream-enqueue run WITHOUT state().mutex held.
 	// The old code held the preloader lock across the whole loop (buffer
 	// resizes + per-request stream enqueue for every payload), so the batch
@@ -2104,6 +2131,10 @@ uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 	{
 		Vector<Ref<DSRequest>> reqs;
 		for (size_t i = 0; i < payloads.size(); ++i) {
+			if (prewarm_should_skip_unsupported_codec(payloads[i], ctx)) {
+				skipped_unsupported_codec++;
+				continue;
+			}
 			if (!expand_requests(payloads[i], tag, reqs)) {
 				skipped_unresolvable++;
 				continue;
@@ -2153,10 +2184,11 @@ uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 			}
 		}
 	}
+	note_skipped_unsupported_codec(skipped_unsupported_codec);
 	if (enqueued > 0) {
 		ctx->flush_stream_async();
 	}
-	UtilityFunctions::print_verbose("DSPreloader: prewarm tag ", String::num_uint64(tag), " tracking ", (int64_t)payloads.size(), " textures (", (int64_t)enqueued, " stream requests, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped).");
+	UtilityFunctions::print_verbose("DSPreloader: prewarm tag ", String::num_uint64(tag), " tracking ", (int64_t)payloads.size(), " textures (", (int64_t)enqueued, " stream requests, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped, ", (int64_t)skipped_unsupported_codec, " unsupported codec).");
 	return tag;
 }
 
@@ -2201,10 +2233,15 @@ uint64_t DSPreloader::prewarm_cpu_paced_async(const PackedStringArray &p_paths) 
 
 	uint64_t tag = ctx->prewarm_async(PackedStringArray());
 	size_t total_units = 0;
+	int skipped_unsupported_codec = 0;
 	{
 		std::lock_guard<std::mutex> lock(state().mutex);
 		State &s = state();
 		for (size_t i = 0; i < payloads.size(); ++i) {
+			if (prewarm_should_skip_unsupported_codec(payloads[i], ctx)) {
+				skipped_unsupported_codec++;
+				continue;
+			}
 			int64_t id = s.next_id++;
 			if (s.next_id == 0) {
 				s.next_id = 1;
@@ -2228,7 +2265,8 @@ uint64_t DSPreloader::prewarm_cpu_paced_async(const PackedStringArray &p_paths) 
 		}
 	}
 	ctx->set_prewarm_total(tag, static_cast<int>(total_units));
-	UtilityFunctions::print_verbose("DSPreloader: paced cpu prewarm tag ", String::num_uint64(tag), " queued ", (int64_t)payloads.size(), " textures (", (int64_t)total_units, " units, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped).");
+	note_skipped_unsupported_codec(skipped_unsupported_codec);
+	UtilityFunctions::print_verbose("DSPreloader: paced cpu prewarm tag ", String::num_uint64(tag), " queued ", (int64_t)(payloads.size() - skipped_unsupported_codec), " textures (", (int64_t)total_units, " units, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped, ", (int64_t)skipped_unsupported_codec, " unsupported codec).");
 	return tag;
 }
 
@@ -2437,9 +2475,30 @@ static bool ds_prewarm_format_eligible(int p_rd_format) {
 			p_rd_format == RenderingDevice::DATA_FORMAT_BC6H_UFLOAT_BLOCK;
 }
 
+// True when the active backend cannot service this codec through prewarm.
+// FallbackBackend and other CPU backends decode Zstd in software, so only a
+// Win32 backend whose Zstd tier is not GPU-capable (or GPU decompression is
+// disabled) must skip the payload; the on-demand loader still decodes it.
+static bool prewarm_should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx) {
+	if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+		return false;
+	}
+	if (p_ctx == nullptr || p_ctx->get_active_backend_name() != "Win32DirectStorage") {
+		return false;
+	}
+	return !(p_ctx->is_d3d12_backend() && p_ctx->is_gpu_decompression_enabled() &&
+			p_ctx->get_zstd_support_tier() >= 2);
+}
+
 bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 	if (!p_payload.is_v2) {
 		return false;
+	}
+	if (p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+		DSContext *ctx = DSContext::get_singleton();
+		if (ctx == nullptr || ctx->get_zstd_support_tier() < 2) {
+			return false;
+		}
 	}
 	if (p_payload.as_image_texture) {
 		return false;
@@ -2469,11 +2528,11 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 		// Chunked payloads upload through per-chunk row-range requests (the
 		// same shape the loader's sync GPU path emits). The tables were fully
 		// validated at collect time; re-check the shape cheaply here because
-		// availability may have changed between pump and alloc. Only GDeflate and
-		// NONE have a GPU row-range upload path; Zstd stays on the memory path,
-		// where FallbackBackend decodes it and Win32Backend fails closed.
+		// availability may have changed between pump and alloc. GDeflate, NONE
+		// and GPU-tier-capable Zstd have a GPU row-range upload path.
 		if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::GDEFLATE) &&
-				p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::NONE)) {
+				p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::NONE) &&
+				p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
 			return false;
 		}
 		// The walker is the single definition of a valid upload shape, so it
@@ -2622,6 +2681,7 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 	uint64_t tag = ctx->prewarm_async(PackedStringArray());
 	int enqueued = 0;
 	int gpu_queued = 0;
+	int skipped_unsupported_codec = 0;
 
 	// Memory path: identical stutter-guarded enqueue to prewarm_async
 	// (expand + stream-enqueue WITHOUT state().mutex held; one short
@@ -2637,6 +2697,10 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 	{
 		Vector<Ref<DSRequest>> reqs;
 		for (size_t i = 0; i < payloads.size(); ++i) {
+			if (prewarm_should_skip_unsupported_codec(payloads[i], ctx)) {
+				skipped_unsupported_codec++;
+				continue;
+			}
 			if (gpu_ok && is_gpu_prewarm_eligible(payloads[i])) {
 				GpuChunkItem item;
 				item.meta = payloads[i];
@@ -2781,6 +2845,7 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 		gpu_units += static_cast<int>(count_gpu_requests_for_payload(gpu_items[i].meta));
 	}
 	ctx->set_prewarm_total(tag, enqueued + gpu_units);
+	note_skipped_unsupported_codec(skipped_unsupported_codec);
 	if (enqueued > 0) {
 		ctx->flush_stream_async();
 	}
@@ -2794,7 +2859,7 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 		UtilityFunctions::push_warning("DSPreloader: ", npot_gpu, " of ", (int64_t)gpu_items.size(),
 				" GPU-prewarmed textures are non-multiple-of-4; Texture2DRD reports their padded storage dimensions. Enable compatibility/as_image_texture to load them as ImageTexture at their logical size.");
 	}
-	UtilityFunctions::print_verbose("DSPreloader: gpu prewarm tag ", String::num_uint64(tag), " tracking ", (int64_t)payloads.size(), " textures (", (int64_t)enqueued, " memory requests, ", (int64_t)gpu_queued, " gpu textures, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped).");
+	UtilityFunctions::print_verbose("DSPreloader: gpu prewarm tag ", String::num_uint64(tag), " tracking ", (int64_t)payloads.size(), " textures (", (int64_t)enqueued, " memory requests, ", (int64_t)gpu_queued, " gpu textures, ", (int64_t)skipped_cached, " cached, ", (int64_t)skipped_unresolvable, " skipped, ", (int64_t)skipped_unsupported_codec, " unsupported codec).");
 	return tag;
 }
 

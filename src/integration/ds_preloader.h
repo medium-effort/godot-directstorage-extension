@@ -249,15 +249,24 @@ public:
 	// DDS-authored 2D textures). Other uncompressed and float data formats
 	// (R8/RG8/RGB8, the R16 family, floats) and single-slice 2D_ARRAY stay on
 	// the memory path. Chunked payloads are eligible: they upload through
-	// per-chunk row-range requests in either codec (GDeflate or NONE raw row
-	// slices). Non-multiple-of-4 payloads are eligible; the GPU wrap reports
-	// their padded storage size (GODOT_QUIRKS.md Q79), so as_image_texture is
-	// the documented way to get authoring dimensions.
+	// per-chunk row-range requests in GDeflate, NONE raw row slices, or Zstd
+	// when the live backend reports a GPU-capable Zstd tier (GPU fallback or
+	// GPU optimized). Non-multiple-of-4 payloads are eligible; the GPU wrap
+	// reports their padded storage size (GODOT_QUIRKS.md Q79), so
+	// as_image_texture is the documented way to get authoring dimensions.
 	static bool is_gpu_prewarm_eligible(const Payload &p_payload);
 
 	// True when a GPU prewarm can actually run: initialized D3D12 backend
 	// with GPU decompression enabled and a live RenderingDevice.
 	static bool is_gpu_prewarm_available();
+
+	// Diagnostic: number of prewarm payloads skipped because the active backend
+	// cannot service their codec in prewarm (Zstd on a Win32 backend without a
+	// GPU-capable Zstd tier). They still load on demand through the loader.
+	static int64_t get_skipped_unsupported_codec_count();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	static void _debug_reset_skipped_unsupported_codec_count_for_testing();
+#endif
 
 	// Main-thread pump: posts at most one pending GPU chunk to the render
 	// thread per call; no-op while idle, in flight, or GPU-unavailable.
@@ -561,9 +570,11 @@ private:
 		std::vector<RID> gpu_orphans;
 		bool gpu_orphan_free_posted = false;
 		std::deque<CpuQueueItem> cpu_queue;
+		int64_t skipped_unsupported_codec_count = 0;
 	};
 
 	static State &state();
+	static void note_skipped_unsupported_codec(int p_count);
 
 	static bool resolve_payload(const String &p_engine_path, Payload &r_out);
 	static String resolve_archive_path();

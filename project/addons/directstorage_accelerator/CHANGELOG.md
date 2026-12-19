@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DirectStorage 1.4 GPU Zstd support: optional Zstd queue family (`dsgd_extension/enable_zstd_gpu`, default `true`; 1.3 runtimes continue without it), Zstd support tier reporting, opt-in `dsgd_extension/loader_zstd_gpu` GPU upload, chunked ~256 KiB Zstd payloads, and GPU Zstd prewarm eligibility with counted fallback on non-GPU tiers.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
