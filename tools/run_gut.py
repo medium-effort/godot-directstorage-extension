@@ -72,12 +72,18 @@ def ensure_imported(godot_bin: str, project_dir: Path, verbose: bool) -> None:
         has_gut_classes = '"GutTest"' in cache_text and "res://addons/gut/" in cache_text
     if has_ext and has_gut_classes:
         return
+    cmd = [godot_bin, "--headless", "--path", str(project_dir), "--import"]
     if verbose:
         print("[gut] Importing project to register GDExtension and GUT classes...")
-    subprocess.run(
-        [godot_bin, "--headless", "--path", str(project_dir), "--import"],
-        check=False,
-    )
+        subprocess.run(cmd, check=False)
+    else:
+        # Godot streams reimport progress directly to stdout/stderr.
+        subprocess.run(
+            cmd,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
 
 
 # Mirrors the bounded tail .vscode/run_gdextest_local.ps1 prints for a failed run.
