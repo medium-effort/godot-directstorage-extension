@@ -791,6 +791,153 @@ static func _normalize_prewarm_paths(paths: PackedStringArray) -> PackedStringAr
 	return PackedStringArray(out.keys())
 
 
+## Returns a bound Engine singleton, or null when the native side is absent.
+static func _get_bound_singleton(name: String) -> Object:
+	if not Engine.has_singleton(name):
+		return null
+	return Engine.get_singleton(name)
+
+
+## Reads a project setting with a fallback, for read-only capability snapshots.
+static func _setting_value(key: String, fallback: Variant) -> Variant:
+	if ProjectSettings.has_setting(key):
+		return ProjectSettings.get_setting(key)
+	return fallback
+
+
+## Drops cache ownership of the given texture paths, expanding scene paths into
+## their texture dependencies first (and accepting [code].dstex[/code] paths in
+## addition to engine texture paths). Returns the number of cache entries removed.
+##
+## This never calls [method DSTextureCache.clear_unused]: freshly prewarmed
+## textures for an upcoming level are unreferenced until a scene binds them, and
+## a blanket unused sweep would wipe them. Releasing a texture that a live scene
+## still references does not free the texture, only the cache's ownership of it.
+static func release(paths: PackedStringArray) -> int:
+	var cache: Object = _get_bound_singleton("DSTextureCache")
+	if cache == null or paths.is_empty():
+		return 0
+
+	var targets: PackedStringArray = PackedStringArray()
+	var seen: Dictionary = {}
+	for raw in paths:
+		var path: String = PRELOADER_SCRIPT._resolve_dependency_path(raw)
+		if path.is_empty():
+			continue
+		var expanded: PackedStringArray = PackedStringArray()
+		if _is_scene_path(path):
+			expanded = PRELOADER_SCRIPT.collect_scene_textures(path)
+		elif _is_texture_path(path) or path.get_extension().to_lower() == "dstex":
+			expanded.append(path)
+		for candidate in expanded:
+			if not candidate.is_empty() and not seen.has(candidate):
+				seen[candidate] = true
+				targets.append(candidate)
+	if targets.is_empty():
+		return 0
+
+	var before: int = int(cache.call("get_cached_count"))
+	for target in targets:
+		var canonical: String = str(cache.call("get_canonical_path", target))
+		if canonical.is_empty():
+			continue
+		cache.call("evict", canonical)
+	return maxi(0, before - int(cache.call("get_cached_count")))
+
+
+## Explicit opt-in sweep of every unreferenced [DSTextureCache] entry. Unlike
+## [method release], this drops all unheld textures, including ones prewarmed
+## for a scene that has not bound them yet.
+static func release_unused() -> void:
+	var cache: Object = _get_bound_singleton("DSTextureCache")
+	if cache == null:
+		return
+	cache.call("clear_unused")
+
+
+## Returns a read-only residency snapshot: cache bytes and entry counts with
+## their limits, plus queue-side pending/unbuilt prewarm counts (tag 0 means all
+## tracked prewarms). Missing singleton yields zero-valued keys.
+static func get_residency() -> Dictionary:
+	var out := {
+		"cached_bytes": 0,
+		"cached_count": 0,
+		"max_vram_mb": 0,
+		"max_entries": 0,
+		"pending_prewarm": 0,
+		"unbuilt_prewarm": 0,
+	}
+	var cache: Object = _get_bound_singleton("DSTextureCache")
+	if cache == null:
+		return out
+	out["cached_bytes"] = int(cache.call("get_cached_bytes"))
+	out["cached_count"] = int(cache.call("get_cached_count"))
+	out["max_vram_mb"] = int(cache.call("get_max_vram_mb"))
+	out["max_entries"] = int(cache.call("get_max_entries"))
+	out["pending_prewarm"] = int(cache.call("get_pending_prewarm_count", 0))
+	out["unbuilt_prewarm"] = int(cache.call("get_unbuilt_prewarm_count", 0))
+	return out
+
+
+## Sets the runtime texture-cache byte budget in MiB. [code]0[/code] disables the
+## byte cap. This is session-scoped: the persistent form is the
+## [code]dsgd_extension/texture_cache_max_vram_mb[/code] project setting.
+static func set_vram_budget_mb(mb: int) -> void:
+	var cache: Object = _get_bound_singleton("DSTextureCache")
+	if cache == null:
+		return
+	cache.call("set_max_vram_mb", maxi(0, mb))
+
+
+## Returns a small, stable projection of capability and loader state suitable
+## for menus, crash reports, and boot validation. This is deliberately not a
+## raw dump of the native reports: keys are aligned with
+## [method DSDiagnosticsSnapshot.build_data], and [code]gpu_tier[/code] is one of
+## [code]GPU_OPTIMIZED[/code], [code]GPU_FALLBACK[/code], [code]CPU_FALLBACK[/code],
+## or [code]NONE[/code]. The nested [code]settings[/code] dictionary is a
+## read-only snapshot; this facade exposes no second setter surface. 1.3-only
+## fields such as a Zstd tier are intentionally absent.
+static func get_capabilities() -> Dictionary:
+	var ctx: Object = _get_bound_singleton("DSContext")
+	var cap_variant: Variant = ctx.call("get_capability_report") if ctx != null else {}
+	var cap: Dictionary = cap_variant if cap_variant is Dictionary else {}
+	var data: Dictionary = DSDiagnosticsSnapshot.build_data()
+	var summary_variant: Variant = data.get("summary", {})
+	var status_variant: Variant = data.get("status", {})
+	var summary: Dictionary = summary_variant if summary_variant is Dictionary else {}
+	var status: Dictionary = status_variant if status_variant is Dictionary else {}
+
+	var enabled: bool = bool(cap.get("gpu_decompression_enabled", false))
+	var tier: int = int(cap.get("gpu_decompression_tier", 0))
+	var gpu_tier := "NONE"
+	if enabled and tier >= 2:
+		gpu_tier = "GPU_OPTIMIZED"
+	elif enabled and tier >= 1:
+		gpu_tier = "GPU_FALLBACK"
+	elif bool(cap.get("cpu_decompression_fallback_available", false)):
+		gpu_tier = "CPU_FALLBACK"
+
+	var fallbacks_variant: Variant = summary.get("cpu_fallbacks", cap.get("loader_cpu_fallbacks", {}))
+	var fallbacks: Dictionary = fallbacks_variant if fallbacks_variant is Dictionary else {}
+	return {
+		"backend": str(status.get("backend", cap.get("active_backend", "None"))),
+		"gpu_decompression_enabled": enabled,
+		"gpu_tier": gpu_tier,
+		"is_d3d12": bool(ctx.call("is_d3d12_backend")) if ctx != null else false,
+		"is_uma": bool(summary.get("is_uma", cap.get("is_uma", false))),
+		"loader_gpu_loads": int(summary.get("gpu_loads", cap.get("loader_gpu_loads", 0))),
+		"loader_hits": int(summary.get("loader_hits", cap.get("loader_hits", 0))),
+		"loader_cpu_fallbacks": fallbacks,
+		"settings": {
+			"prefer_gpu": get_prefer_gpu(),
+			"force_software_fallback": bool(_setting_value("dsgd_extension/force_software_fallback", false)),
+			"disable_gpu_decompression": bool(_setting_value("dsgd_extension/disable_gpu_decompression", false)),
+			"texture_cache_max_vram_mb": int(_setting_value("dsgd_extension/texture_cache_max_vram_mb", 0)),
+			"texture_cache_max_entries": int(_setting_value("dsgd_extension/texture_cache_max_entries", 512)),
+		},
+	}
+
+
 # Disabled: a synchronous -> Node wrapper cannot be time-sliced across frames
 # and cannot beat Godot's engine-internal C++ PackedScene.instantiate(). Use
 # packed.instantiate() directly for synchronous instantiation, or
