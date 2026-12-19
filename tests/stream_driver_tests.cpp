@@ -8,9 +8,11 @@
 #include "gdextest/registry.h"
 
 #include "core/ds_context.h"
+#include "integration/ds_preloader.h"
 #include "integration/ds_stream_driver.h"
 #include "integration/ds_texture_cache.h"
 
+#include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/memory.hpp>
 
@@ -643,4 +645,233 @@ GDEX_TEST_T(stream_driver, set_stream_pacing_config_clamps_bound_dictionary, TAG
 	for (int i = 0; i < 10; ++i) {
 		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), valid_values[i]);
 	}
+}
+
+namespace godot {
+
+// Uses cancelled tags so pump_cpu_prewarm()/pump_gpu_prewarm() drain the
+// injected entries immediately without disk I/O or render-thread dispatch.
+struct StreamDriverTickTest {
+	static void inject_cancelled_cpu_item(uint64_t p_tag) {
+		std::lock_guard<std::mutex> lock(DSPreloader::state().mutex);
+		DSPreloader::State &s = DSPreloader::state();
+		const int64_t id = s.next_id++;
+		if (s.next_id == 0) {
+			s.next_id = 1;
+		}
+		DSPreloader::Payload meta;
+		meta.engine_path = String("res://__gdex_stream_cpu_") + String::num_uint64(p_tag) + ".png";
+		meta.payload_key = meta.engine_path;
+		meta.width = 4;
+		meta.height = 4;
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = meta;
+		tracked.is_gpu = false;
+		tracked.cpu_queued = true;
+		s.pending[id] = tracked;
+		s.pending_paths[meta.engine_path]++;
+		DSPreloader::CpuQueueItem item;
+		item.pending_id = id;
+		item.tag = p_tag;
+		item.meta = meta;
+		s.cpu_queue.push_back(item);
+	}
+
+	static void inject_cancelled_gpu_chunk(uint64_t p_tag) {
+		std::lock_guard<std::mutex> lock(DSPreloader::state().mutex);
+		DSPreloader::State &s = DSPreloader::state();
+		const int64_t id = s.next_id++;
+		if (s.next_id == 0) {
+			s.next_id = 1;
+		}
+		const uint64_t chunk_id = s.next_gpu_chunk_id++;
+		if (s.next_gpu_chunk_id == 0) {
+			s.next_gpu_chunk_id = 1;
+		}
+		DSPreloader::Payload meta;
+		meta.engine_path = String("res://__gdex_stream_gpu_") + String::num_uint64(p_tag) + ".png";
+		meta.payload_key = meta.engine_path;
+		meta.width = 4;
+		meta.height = 4;
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = meta;
+		tracked.is_gpu = true;
+		tracked.gpu_chunk_id = chunk_id;
+		s.pending[id] = tracked;
+		s.pending_paths[meta.engine_path]++;
+		DSPreloader::GpuChunkItem item;
+		item.pending_id = id;
+		item.meta = meta;
+		DSPreloader::GpuChunk chunk;
+		chunk.tag = p_tag;
+		chunk.chunk_id = chunk_id;
+		chunk.items.push_back(item);
+		s.gpu_chunks.push_back(chunk);
+	}
+
+	static int queued_cpu_count(uint64_t p_tag) {
+		return DSPreloader::get_queued_cpu_prewarm_count(p_tag);
+	}
+
+	static int queued_gpu_chunk_count(uint64_t p_tag) {
+		std::lock_guard<std::mutex> lock(DSPreloader::state().mutex);
+		const DSPreloader::State &s = DSPreloader::state();
+		int count = 0;
+		for (size_t i = 0; i < s.gpu_chunks.size(); ++i) {
+			if (s.gpu_chunks[i].tag == p_tag) {
+				count++;
+			}
+		}
+		return count;
+	}
+
+	static void cleanup_tag(uint64_t p_tag) {
+		std::lock_guard<std::mutex> lock(DSPreloader::state().mutex);
+		DSPreloader::State &s = DSPreloader::state();
+		for (std::deque<DSPreloader::CpuQueueItem>::iterator it = s.cpu_queue.begin(); it != s.cpu_queue.end();) {
+			if (it->tag == p_tag) {
+				it = s.cpu_queue.erase(it);
+			} else {
+				++it;
+			}
+		}
+		for (std::deque<DSPreloader::GpuChunk>::iterator it = s.gpu_chunks.begin(); it != s.gpu_chunks.end();) {
+			if (it->tag == p_tag) {
+				it = s.gpu_chunks.erase(it);
+			} else {
+				++it;
+			}
+		}
+		for (std::unordered_map<int64_t, DSPreloader::Tracked>::iterator it = s.pending.begin(); it != s.pending.end();) {
+			if (it->second.tag == p_tag) {
+				DSPreloader::unblock_pending_paths_locked(it->second);
+				it = s.pending.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+};
+
+} // namespace godot
+
+namespace {
+
+void run_heavy_cooldown_livelock_case(::gdextest::TestContext &ctx, int p_max_fps) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	godot::Engine *engine = godot::Engine::get_singleton();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(engine));
+	const int prev_max_fps = engine->get_max_fps();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	const uint64_t cpu_tag = ds->prewarm_async(godot::PackedStringArray());
+	const uint64_t gpu_tag = ds->prewarm_async(godot::PackedStringArray());
+	ds->cancel_prewarm(cpu_tag);
+	ds->cancel_prewarm(gpu_tag);
+	ctx.add_teardown([engine, prev_max_fps, cache, cpu_tag, gpu_tag]() {
+		godot::StreamDriverTickTest::cleanup_tag(cpu_tag);
+		godot::StreamDriverTickTest::cleanup_tag(gpu_tag);
+		engine->set_max_fps(prev_max_fps);
+		cache->clear();
+		memdelete(cache);
+	});
+
+	engine->set_max_fps(p_max_fps);
+	godot::DSStreamDriver driver;
+	godot::DSStreamPacingConfig cfg = driver.get_pacing();
+	cfg.gpu_pump_stride_mild = 3;
+	cfg.gpu_pump_stride_heavy = 8;
+	driver.set_pacing(cfg);
+	driver.set_background_pacing(true);
+
+	godot::StreamDriverTickTest::inject_cancelled_cpu_item(cpu_tag);
+	godot::StreamDriverTickTest::inject_cancelled_gpu_chunk(gpu_tag);
+
+	// Tick 1 at 26.4 ms stays heavy in both capped (heavy_at=22.5 ms) and
+	// uncapped headless (heavy_at=15.77 ms) modes. CPU must dispatch on tick 1
+	// and arm its 1-frame post-dispatch cooldown; GPU must wait for stride 8.
+	driver.tick(0.0264, true);
+	GDEX_EXPECT_TRUE(driver.get_slice_label() == "heavy");
+	GDEX_EXPECT_EQ(driver.get_cpu_pump_cooldown_frames(), 1);
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
+
+	for (int tick = 2; tick <= cfg.gpu_pump_stride_heavy; ++tick) {
+		driver.tick(0.0264, true);
+	}
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
+
+	// Wait boundedly for the dispatched CPU_PUMP native task to drain cpu_queue.
+	const std::chrono::steady_clock::time_point deadline =
+			std::chrono::steady_clock::now() + std::chrono::seconds(2);
+	while (godot::StreamDriverTickTest::queued_cpu_count(cpu_tag) > 0 &&
+			std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		driver.tick(0.0264, true);
+	}
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_cpu_count(cpu_tag), 0);
+	driver.shutdown();
+}
+
+} // namespace
+
+GDEX_TEST_T(stream_driver, heavy_capped_tick_dispatches_cpu_and_gpu, TAG_INTEGRATION) {
+	run_heavy_cooldown_livelock_case(ctx, 60);
+}
+
+GDEX_TEST_T(stream_driver, heavy_uncapped_tick_dispatches_cpu_and_gpu, TAG_INTEGRATION) {
+	run_heavy_cooldown_livelock_case(ctx, 0);
+}
+
+GDEX_TEST_T(stream_driver, mild_capped_tick_pumps_gpu_on_stride, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	godot::Engine *engine = godot::Engine::get_singleton();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(engine));
+	const int prev_max_fps = engine->get_max_fps();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	const uint64_t gpu_tag = ds->prewarm_async(godot::PackedStringArray());
+	ds->cancel_prewarm(gpu_tag);
+	ctx.add_teardown([engine, prev_max_fps, cache, gpu_tag]() {
+		godot::StreamDriverTickTest::cleanup_tag(gpu_tag);
+		engine->set_max_fps(prev_max_fps);
+		cache->clear();
+		memdelete(cache);
+	});
+
+	engine->set_max_fps(60);
+	godot::DSStreamDriver driver;
+	godot::DSStreamPacingConfig cfg = driver.get_pacing();
+	cfg.gpu_pump_stride_mild = 3;
+	cfg.gpu_pump_stride_heavy = 8;
+	driver.set_pacing(cfg);
+	driver.set_background_pacing(true);
+
+	// 20.0 ms sits between capped 60 FPS mild_at (18.33 ms) and heavy_at (22.50 ms).
+	for (int i = 0; i < 4; ++i) {
+		driver.tick(0.0200, true);
+	}
+	GDEX_EXPECT_TRUE(driver.get_slice_label() == "mild");
+
+	godot::StreamDriverTickTest::inject_cancelled_gpu_chunk(gpu_tag);
+	driver.tick(0.0200, true);
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
+	driver.tick(0.0200, true);
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
+	driver.tick(0.0200, true);
+	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
+	driver.shutdown();
 }

@@ -205,7 +205,9 @@ void DSStreamDriver::step_cpu_aimd(const String &p_label, double p_frame_ms, dou
 	if (p_label == "heavy" || p_frame_ms > p_heavy_at) {
 		cpu_window_items = std::max(1, cpu_window_items / 2);
 		cpu_window_bytes = std::max<int64_t>(1024 * 1024, cpu_window_bytes / 2);
-		cpu_pump_cooldown_frames = std::max(1, cpu_pump_cooldown_frames);
+		// Cooldown is armed in tick() only after a CPU_PUMP dispatch succeeds;
+		// arming it here before the cooldown gate flips 0 -> 1 -> 0 every heavy
+		// frame and permanently starves background CPU prewarm.
 	} else if (p_label == "mild" || p_frame_ms > p_mild_at) {
 		cpu_window_items = std::max(2, static_cast<int>(static_cast<double>(cpu_window_items) * 0.75));
 		cpu_window_bytes = std::max<int64_t>(2 * 1024 * 1024, static_cast<int64_t>(static_cast<double>(cpu_window_bytes) * 0.75));
@@ -390,7 +392,6 @@ void DSStreamDriver::reset_stats() {
 	drain_reported = true;
 	smooth_streak = 2;
 	gpu_pump_frames_since = 0;
-	gpu_pump_cooldown_frames = 0;
 	gpu_loading_burst_streak = 0;
 	gpu_window_chunks = 1;
 	gpu_warm_streak = 0;
@@ -408,7 +409,6 @@ void DSStreamDriver::set_background_pacing(bool p_enabled) {
 	// Match the old DSRuntime.set_background_pacing() reset so stale AIMD state
 	// from loading mode cannot carry into gameplay mode or vice versa.
 	gpu_pump_frames_since = 0;
-	gpu_pump_cooldown_frames = 0;
 	gpu_loading_burst_streak = 0;
 	cpu_poll_cooldown_frames = 0;
 	cpu_pump_cooldown_frames = 0;
@@ -722,17 +722,6 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			gpu_window_chunks = step_gpu_window(gpu_window_chunks, gpu_slice_label, frame_ms,
 					gpu_mild_budget, ctx->get_dedicated_vram_mb(), pacing.gpu_bg_max_window_chunks,
 					gpu_warm_streak);
-			if (gpu_slice_label == "heavy") {
-				gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
-			} else if (gpu_slice_label == "mild") {
-				if (is_frame_capped() && frame_ms > gpu_mild_budget) {
-					gpu_pump_cooldown_frames = std::max(gpu_pump_cooldown_frames, 1);
-				}
-			}
-		}
-		if (gpu_pump_cooldown_frames > 0) {
-			gpu_pump_cooldown_frames--;
-		} else if (has_gpu_unbuilt) {
 			if (gpu_slice_label == "warm") {
 				const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));
 				// Top the window up to its depth instead of waiting for every
@@ -749,6 +738,9 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 					}
 				}
 			} else if (in_flight_chunks == 0 && should_pump_gpu_now(frame_ms, gpu_mild_budget, gpu_heavy_budget)) {
+				// Rely on configured mild/heavy strides instead of arming a
+				// pre-gate cooldown, which flipped 0 -> 1 -> 0 every frame and
+				// made should_pump_gpu_now() unreachable on slow scenes.
 				cache->pump_gpu_prewarm();
 			}
 		}
@@ -793,6 +785,7 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			}
 			const int in_flight_items = cache->get_in_flight_cpu_prewarm_count(0);
 			const int64_t in_flight_bytes = cache->get_in_flight_cpu_prewarm_bytes(0);
+			const bool heavy_frame = next_label == "heavy" || frame_ms > heavy_at;
 			const bool did_pump = cpu_pump_cooldown_frames == 0 && cpu_pump_task == nullptr &&
 					cpu_window_items > in_flight_items && cpu_window_bytes > in_flight_bytes;
 			step_cpu_aimd(next_label, frame_ms, mild_at, heavy_at, cores, did_pump);
@@ -804,6 +797,11 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 				if (avail_items > 0 && avail_bytes > 0 && cpu_pump_task == nullptr) {
 					dispatch(cpu_pump_task, TaskKind::CPU_PUMP, avail_items,
 							std::min<int64_t>(avail_bytes, pacing.cpu_bg_max_bytes_per_call), 0);
+					// Skip one frame after a heavy-frame dispatch instead of
+					// before it, matching cpu_poll_cooldown_frames.
+					if (heavy_frame && cpu_pump_task != nullptr) {
+						cpu_pump_cooldown_frames = 1;
+					}
 				}
 			}
 		} else if (cpu_pump_task == nullptr) {

@@ -89,6 +89,7 @@ public:
 	String get_slice_label() const;
 	double get_slice_ema_ms() const;
 	int get_smooth_streak() const { return smooth_streak; }
+	int get_cpu_pump_cooldown_frames() const { return cpu_pump_cooldown_frames; }
 	int get_cpu_poll_cooldown_frames() const { return cpu_poll_cooldown_frames; }
 	double get_baseline_ema_ms() const;
 	int get_cpu_window_items() const { return cpu_window_items; }
@@ -177,7 +178,6 @@ private:
 	int gpu_window_chunks = 1;
 	int gpu_warm_streak = 0;
 	int gpu_pump_frames_since = 0;
-	int gpu_pump_cooldown_frames = 0;
 	int gpu_loading_burst_streak = 0;
 
 	bool cpu_window_init = false;

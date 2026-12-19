@@ -383,6 +383,7 @@ public:
 	friend struct PrewarmBudgetTest;
 	friend struct PreloaderBuildReapTest;
 	friend struct ScenePrepRaceTest;
+	friend struct StreamDriverTickTest;
 
 private:
 	struct Tracked {
