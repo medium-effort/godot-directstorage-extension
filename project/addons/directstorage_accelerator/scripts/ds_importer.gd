@@ -14,8 +14,11 @@ static var _staging_warnings: Dictionary = {}
 const DSTEX_MAX_DIMENSION := 16384
 
 const IMPORT_PROFILE_SETTING := "dsgd_extension/default_import_profile"
+const IMPORT_DISK_COMPRESSION_SETTING := "dsgd_extension/default_import_disk_compression"
 const PROFILE_3D := 0
 const PROFILE_2D := 1
+const DISK_COMPRESSION_NONE := 0
+const DISK_COMPRESSION_GDEFLATE := 1
 const PRESET_PROJECT_DEFAULT := 0
 const PRESET_3D := 1
 const PRESET_2D := 2
@@ -88,6 +91,9 @@ const COLOR_OPTION_KEYS := ["compression/color_space", "compress/normal_map", "c
 ##   legacy one-stream-per-mip layout: the Windows backend must then split the
 ##   stream at load time and the staging buffer has to cover a whole mip, so keep
 ##   it non-zero for new assets.
+## - [b]compression/disk_compression[/b]: None or GDeflate for the .dstex
+##   payload. Its default follows dsgd_extension/default_import_disk_compression
+##   for new imports; existing .import files keep their stored value.
 ## - [b]mipmaps/generate[/b]: Generate a full mip chain.
 ## - [b]process/size_limit[/b]: Resize the longer edge before mip generation.
 ## - [b]process/channel_remap/red|green|blue|alpha[/b]: Swizzle, invert, or replace channels (e.g. pack PBR masks, flip normal-map Y).
@@ -139,6 +145,16 @@ func _project_profile() -> int:
 	var configured := int(ProjectSettings.get_setting(IMPORT_PROFILE_SETTING, PROFILE_3D))
 	if configured < PROFILE_3D or configured > PROFILE_2D:
 		return PROFILE_3D
+	return configured
+
+## Resolves the project-wide default on-disk compression codec for new imports.
+## Static so migration tooling can resolve the same default without instantiating
+## the importer.
+static func default_disk_compression() -> int:
+	var configured := int(ProjectSettings.get_setting(
+		IMPORT_DISK_COMPRESSION_SETTING, DISK_COMPRESSION_GDEFLATE))
+	if configured != DISK_COMPRESSION_NONE and configured != DISK_COMPRESSION_GDEFLATE:
+		return DISK_COMPRESSION_GDEFLATE
 	return configured
 
 ## Clamps an out-of-range preset index to the project-default preset.
@@ -199,7 +215,7 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 		},
 		{
 			"name": "compression/disk_compression",
-			"default_value": 1,
+			"default_value": default_disk_compression(),
 			"property_hint": PROPERTY_HINT_ENUM,
 			"hint_string": "None,GDeflate",
 			"usage": PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED,
@@ -277,7 +293,7 @@ func _get_option_visibility(path: String, option_name: StringName, options: Dict
 	if option_name == &"compression/high_quality" or option_name == &"compress/channel_pack":
 		return int(options.get("compression/mode", 0)) == 0
 	if option_name == &"compression/gdeflate_level":
-		return int(options.get("compression/disk_compression", 1)) == 1
+		return int(options.get("compression/disk_compression", default_disk_compression())) == 1
 	return true
 
 ## Returns true for an asset whose .import still stores the
@@ -565,7 +581,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	var height := img.get_height()
 	var format := img.get_format()
 	var mip_count: int = (img.get_mipmap_count() + 1) if img.has_mipmaps() else 1
-	var disk_compression: int = int(options.get("compression/disk_compression", 1))
+	var disk_compression: int = int(options.get("compression/disk_compression", default_disk_compression()))
 	var gdeflate_level: int = int(options.get("compression/gdeflate_level", options.get("compression/level", DEFAULT_GDEFLATE_LEVEL)))
 	var effective_compression_level: int = gdeflate_level if disk_compression == 1 else 0
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))

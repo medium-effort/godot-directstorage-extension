@@ -12,6 +12,7 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 ### Added
 
+- Project-wide `dsgd_extension/default_import_disk_compression` setting (`0` = None, `1` = GDeflate; default `1`) for new imports and migration-tool sidecars, with the layered importer mapping it to `compression/gdeflate_level` (`0`/`3`).
 - DirectStorage 1.4 GPU Zstd support: optional Zstd queue family in `Win32Backend` (`dsgd_extension/enable_zstd_gpu`, default `true`) with clean 1.3 degradation, `DSContext.get_zstd_support_tier()` / capability report `zstd_support_tier` + `zstd_gpu_available`, opt-in Zstd loader upload (`dsgd_extension/loader_zstd_gpu`, default `false`), chunked Zstd DSTex/DSPkg output (~256 KiB frames), GPU Zstd prewarm eligibility, and a counted Zstd prewarm skip (`prewarm_skipped_unsupported_codec`) on non-GPU-tier Win32 backends.
 
 ## [1.2.0] - 2026-12-22

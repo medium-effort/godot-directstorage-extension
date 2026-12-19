@@ -18,6 +18,11 @@ const COLOR_SPACE_LINEAR := 0
 const COLOR_SPACE_SRGB := 1
 const CHANNEL_PACK_SRGB_FRIENDLY := 0
 const CHANNEL_PACK_OPTIMIZED := 1
+const IMPORT_DISK_COMPRESSION_SETTING := "dsgd_extension/default_import_disk_compression"
+
+
+static func _default_gdeflate_level() -> int:
+	return 0 if int(ProjectSettings.get_setting(IMPORT_DISK_COMPRESSION_SETTING, 1)) == 0 else 3
 
 
 ## Godot's 2d_array_texture writes compress/mode = 2 (VRAM Compressed) and 3
@@ -117,7 +122,7 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 		},
 		{
 			"name": "compression/gdeflate_level",
-			"default_value": 3,
+			"default_value": _default_gdeflate_level(),
 			"property_hint": PROPERTY_HINT_RANGE,
 			"hint_string": "0,12,1",
 		},
@@ -246,7 +251,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 
 	# compression/gdeflate_level == 0 already means "store raw footprints"; the
 	# old undeclared compression/disk_compression flag was redundant.
-	var gdeflate_level: int = int(options.get("compression/gdeflate_level", 3))
+	var gdeflate_level: int = int(options.get("compression/gdeflate_level", _default_gdeflate_level()))
 	# Single-layer atlases cannot use GPU decompression in Godot, so they fall
 	# back to the CPU path where disk decompression is the dominant cost. The
 	# opt-in setting skips disk compression for them, which measured about 3.4x

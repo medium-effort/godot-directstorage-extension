@@ -1195,6 +1195,18 @@ func test_layered_importer_accepts_godot_vram_modes() -> void:
 	assert_false(LayeredImporter._is_vram_compressed(1))
 	assert_false(LayeredImporter._is_vram_compressed(3))
 
+	var key := "dsgd_extension/default_import_disk_compression"
+	var had := ProjectSettings.has_setting(key)
+	var prev: Variant = ProjectSettings.get_setting(key) if had else null
+	ProjectSettings.set_setting(key, 0)
+	assert_eq(LayeredImporter._default_gdeflate_level(), 0)
+	ProjectSettings.set_setting(key, 1)
+	assert_eq(LayeredImporter._default_gdeflate_level(), 3)
+	if had:
+		ProjectSettings.set_setting(key, prev)
+	else:
+		ProjectSettings.clear(key)
+
 
 func test_preloader_exr_eligibility_and_dependency_resolution() -> void:
 	var Preloader = preload("res://addons/directstorage_accelerator/scripts/ds_preloader.gd")

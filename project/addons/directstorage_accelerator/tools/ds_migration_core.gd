@@ -102,9 +102,19 @@ static func _build_ds_defaults() -> Dictionary:
 		"compression/color_space": "1",
 		"compress/normal_map": "0",
 		"compress/channel_pack": "0",
+		"compression/disk_compression": str(IMPORTER.default_disk_compression()),
 		"compression/gdeflate_level": str(IMPORTER.DEFAULT_GDEFLATE_LEVEL),
 		"compatibility/as_image_texture": "false",
 	}
+
+
+## Default parameters for a new migration sidecar, with the project-wide disk
+## compression setting read at call time so changing it in Project Settings
+## applies without reloading the migration script.
+static func _fresh_ds_defaults() -> Dictionary:
+	var out := DS_DEFAULTS.duplicate()
+	out["compression/disk_compression"] = str(IMPORTER.default_disk_compression())
+	return out
 
 
 # ==============================================================================
@@ -324,7 +334,7 @@ static func _has_color_options(cp: ConfigFile) -> bool:
 ## DirectStorage parameters a sidecar already carries, over the defaults. Only keys
 ## DS_DEFAULTS knows are read, so an unknown key keeps its line untouched on rewrite.
 static func _existing_ds_params(cp: ConfigFile) -> Dictionary:
-	var out := DS_DEFAULTS.duplicate()
+	var out := _fresh_ds_defaults()
 	if cp == null or not cp.has_section("params"):
 		return out
 	for k in DS_DEFAULTS.keys():
@@ -350,7 +360,7 @@ static func map_texture_params(
 		detection: Dictionary = {}
 ) -> Array:
 	var mode := str(params.get("compress/mode", "2")).strip_edges()
-	var mapped := DS_DEFAULTS.duplicate()
+	var mapped := _fresh_ds_defaults()
 
 	# Godot's ResourceImporterTexture reuses these key names with different enum values for
 	# compress/normal_map (Detect/Enable/Disabled = 0/1/2 there, Disabled/Enabled = 0/1 here).
@@ -446,7 +456,7 @@ static func check_dds_compatibility(src_res: String) -> Dictionary:
 
 ## Maps a compatible 2D DDS sidecar's parameters to DirectStorage parameters.
 static func map_dds_params(params: Dictionary, compat: Dictionary) -> Array:
-	var mapped := DS_DEFAULTS.duplicate()
+	var mapped := _fresh_ds_defaults()
 	var src_normal := str(params.get("compress/normal_map", "0")).strip_edges()
 	var src_channel := str(params.get("compress/channel_pack", "0")).strip_edges()
 	mapped.merge(_color_options(src_normal == "1", src_channel == "1"), true)
@@ -1123,7 +1133,7 @@ static func _walk_dir(dir_res: String, excludes: Array, plan: Array[Dictionary],
 					"importer_version": iver,
 					"uid": uid,
 					"old_dests": old_dests,
-					"mapped_params": mapped_dict if mapped_dict is Dictionary else DS_DEFAULTS.duplicate(),
+					"mapped_params": mapped_dict if mapped_dict is Dictionary else _fresh_ds_defaults(),
 				}
 				_apply_normal_detection(adopt_entry, detection)
 				plan.append(adopt_entry)
@@ -1643,7 +1653,7 @@ static func rewrite_import(raw: PackedByteArray, mode: String, mapped_params: Di
 	var target_type := LAYERED_TYPE if layered_target else "Texture2D"
 	# Layered sidecars keep only their own 2d_array-style params. Seeding from
 	# the 2D DS_DEFAULTS injected unrelated compression/* keys into them.
-	var target_params := {} if layered_target else DS_DEFAULTS.duplicate()
+	var target_params := {} if layered_target else _fresh_ds_defaults()
 	for k in mapped_params.keys():
 		if k != "__layered_target":
 			target_params[k] = str(mapped_params[k])

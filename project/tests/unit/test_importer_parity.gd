@@ -3,20 +3,26 @@ extends GutTest
 const Helpers = preload("res://tests/unit/_gut_helpers.gd")
 
 const PROFILE_SETTING := "dsgd_extension/default_import_profile"
+const DISK_COMPRESSION_SETTING := "dsgd_extension/default_import_disk_compression"
 const TMP_DIR := "user://gut_tmp/importer_parity"
 
 var _had_profile := false
 var _prev_profile: Variant = null
+var _had_disk_compression := false
+var _prev_disk_compression: Variant = null
 
 
 func before_each() -> void:
 	Helpers.ensure_clean_dir(TMP_DIR)
 	_had_profile = ProjectSettings.has_setting(PROFILE_SETTING)
 	_prev_profile = ProjectSettings.get_setting(PROFILE_SETTING) if _had_profile else null
+	_had_disk_compression = ProjectSettings.has_setting(DISK_COMPRESSION_SETTING)
+	_prev_disk_compression = ProjectSettings.get_setting(DISK_COMPRESSION_SETTING) if _had_disk_compression else null
 
 
 func after_each() -> void:
 	Helpers.restore_setting(PROFILE_SETTING, _had_profile, _prev_profile)
+	Helpers.restore_setting(DISK_COMPRESSION_SETTING, _had_disk_compression, _prev_disk_compression)
 	Helpers.rm_dir_recursive(TMP_DIR)
 
 
@@ -41,9 +47,11 @@ func test_importer_presets_visibility_and_output() -> void:
 	assert_eq(int(d3d["compress/normal_map"]), 0)
 	assert_eq(int(d3d["compress/channel_pack"]), 0)
 	assert_eq(int(d3d["compression/mode"]), 0)
+	assert_eq(int(d3d["compression/disk_compression"]), 1)
 	assert_true(bool(d3d["mipmaps/generate"]))
 	assert_false(bool(d3d["compatibility/as_image_texture"]))
 	assert_eq(int(d2d["compression/mode"]), 1)
+	assert_eq(int(d2d["compression/disk_compression"]), 1)
 	assert_false(bool(d2d["mipmaps/generate"]))
 	assert_true(bool(d2d["process/fix_alpha_border"]))
 	assert_true(bool(d2d["compatibility/as_image_texture"]))
@@ -87,6 +95,37 @@ func test_importer_presets_visibility_and_output() -> void:
 	assert_not_null(npot_tex)
 	assert_eq(npot_tex.get_width(), 100)
 	assert_eq(npot_tex.get_height(), 50)
+
+
+func test_default_import_disk_compression_setting_controls_new_imports() -> void:
+	if not ClassDB.can_instantiate("EditorImportPlugin"):
+		pending("EditorImportPlugin requires --editor context")
+		return
+	var importer := ResourceImporterDirectStorageTexture.new()
+
+	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 0)
+	assert_eq(int(_defaults(importer._get_import_options("", 0))["compression/disk_compression"]), 0)
+	assert_eq(int(_defaults(importer._get_import_options("", 1))["compression/disk_compression"]), 0)
+	assert_eq(int(_defaults(importer._get_import_options("", 2))["compression/disk_compression"]), 0)
+	assert_false(importer._get_option_visibility("", &"compression/gdeflate_level", {}))
+
+	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 1)
+	assert_eq(int(_defaults(importer._get_import_options("", 0))["compression/disk_compression"]), 1)
+	assert_eq(int(_defaults(importer._get_import_options("", 1))["compression/disk_compression"]), 1)
+	assert_eq(int(_defaults(importer._get_import_options("", 2))["compression/disk_compression"]), 1)
+	assert_true(importer._get_option_visibility("", &"compression/gdeflate_level", {}))
+
+	# An import whose options omit the key uses the project-wide default too.
+	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 0)
+	var fixture := TMP_DIR.path_join("disk_setting_none.png")
+	_make_png(fixture, 64, 64, Image.FORMAT_RGBA8, false)
+	var opts := _with(_defaults(importer._get_import_options("", 1)), {
+		"compression/mode": 1,
+		"mipmaps/generate": false,
+	})
+	opts.erase("compression/disk_compression")
+	var imported := _import_fixture(importer, fixture, "disk_setting_none", opts)
+	assert_eq(int(imported["header"]["compression_format"]), 0)
 
 
 func _defaults(options: Array) -> Dictionary:

@@ -16,7 +16,7 @@
 	</tutorials>
 	<members>
 		<member name="compression/disk_compression" type="int" setter="" getter="" default="1">
-			Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready texture payload in the generated [code].dstex[/code] file:
+			Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready texture payload in the generated [code].dstex[/code] file. The default for new imports follows [code]dsgd_extension/default_import_disk_compression[/code] (default [code]1[/code]); existing [code].import[/code] files keep their stored value.
 			[b]None (0):[/b] Stores the raw 256-byte-pitch-aligned footprint verbatim ([code]DSCompressionFormat::NONE[/code], v3 header) with zero runtime decompression cost.
 			[b]GDeflate (1):[/b] Compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems.
 		</member>

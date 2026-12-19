@@ -41,9 +41,9 @@ Three presets are provided in the Import dock:
 - **CPU / ImageTexture (2D, UI, Decals)** - uncompressed, no mipmaps, `fix_alpha_border` enabled, CPU-loaded. A pure 2D project should normally use Godot's built-in `Texture2D` importer instead.
 - **Project Default** (shown in the Import dock as `Project Default (3D)` or `Project Default (2D)`) - follows `dsgd_extension/default_import_profile` in Project Settings. Existing `.import` files keep their stored values on reimport; changing the project setting only affects new imports.
 
-- **`compression/disk_compression`** (`int`, default: `1`)
+- **`compression/disk_compression`** (`int`, default: follows `dsgd_extension/default_import_disk_compression`, currently `1` = GDeflate)
 
-  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints than uncompressed payloads / uncompressed S3TC `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller) and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems.
+  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints than uncompressed payloads / uncompressed S3TC `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller) and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems. New imports and migration-tool sidecars use the project-wide default unless an `.import` sidecar already stores an explicit value; the `compression/gdeflate_level` option is hidden when the disk codec is `None`.
 
 - **`compression/gdeflate_level`** (`int`, default: `3`)
 
@@ -132,6 +132,10 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 - **`dsgd_extension/default_import_profile`** (`int`, default: `0`)
 
   Default profile used by the **Project Default** importer preset for newly imported images (`0` = 3D Streaming, `1` = CPU / ImageTexture). Existing `.import` files keep their stored values.
+
+- **`dsgd_extension/default_import_disk_compression`** (`int`, default: `1`)
+
+  Project-wide default for the importer's `compression/disk_compression` option (`0` = None, `1` = GDeflate). It applies to new imports and to migration-tool adopt/upgrade sidecars that do not already store an explicit `compression/disk_compression` value; existing `.import` files keep their stored value. For the layered `Texture2DArray` importer, `None` maps to `compression/gdeflate_level = 0` and `GDeflate` to level `3` for new imports.
 
 - **`dsgd_extension/track_imports`** (`bool`, default: `true`)
 

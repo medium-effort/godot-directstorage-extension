@@ -681,6 +681,29 @@ func test_migration_defaults_match_importer_gdeflate_level() -> void:
 	assert_true(rewritten.contains("compression/gdeflate_level=3"))
 
 
+func test_default_import_disk_compression_setting_applies_to_migration() -> void:
+	var key := "dsgd_extension/default_import_disk_compression"
+	var had := ProjectSettings.has_setting(key)
+	var prev: Variant = ProjectSettings.get_setting(key) if had else null
+	ProjectSettings.set_setting(key, 0)
+	var mapped: Dictionary = CORE.map_texture_params({"compress/mode": "2"})[0]
+	assert_eq(str(mapped.get("compression/disk_compression", "")), "0")
+	var raw := "[remap]\n\nimporter=\"texture\"\nimporter_version=5\n\n[params]\n\ncompress/mode=2\n"
+	var rewritten := CORE.rewrite_import(raw.to_utf8_buffer(), "adopt", mapped).get_string_from_utf8()
+	assert_true(rewritten.contains("compression/disk_compression=0"))
+	var upgrade_raw := (
+		"[remap]\n\nimporter=\"directstorage_texture\"\nimporter_version=4\n\n"
+		+ "[params]\n\ncompression/mode=0\ncompression/gdeflate_level=3\n"
+	)
+	var upgraded := CORE.rewrite_import(upgrade_raw.to_utf8_buffer(), "upgrade", {}).get_string_from_utf8()
+	assert_true(upgraded.contains("compression/disk_compression=0"))
+
+	ProjectSettings.set_setting(key, 1)
+	mapped = CORE.map_texture_params({"compress/mode": "2"})[0]
+	assert_eq(str(mapped.get("compression/disk_compression", "")), "1")
+	Helpers.restore_setting(key, had, prev)
+
+
 func test_normal_map_action_preserves_policy_target() -> void:
 	var dialog = DIALOG_SCENE.instantiate()
 	add_child_autofree(dialog)
