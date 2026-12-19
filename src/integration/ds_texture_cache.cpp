@@ -409,6 +409,7 @@ void DSTextureCache::_bind_methods() {
 	BIND_ENUM_CONSTANT(CACHE_MODE_IGNORE_DEEP);
 
 	ClassDB::bind_method(D_METHOD("get_cached", "path", "cache_mode"), &DSTextureCache::get_cached, DEFVAL(static_cast<int>(CACHE_MODE_REUSE)));
+	ClassDB::bind_method(D_METHOD("has_cached", "path"), &DSTextureCache::has_cached);
 	ClassDB::bind_method(D_METHOD("store", "path", "texture", "cache_mode", "alias_path"), &DSTextureCache::store_bound, DEFVAL(static_cast<int>(CACHE_MODE_REUSE)), DEFVAL(String()));
 	ClassDB::bind_method(D_METHOD("add_alias", "canonical_path", "alias_path"), &DSTextureCache::add_alias);
 	ClassDB::bind_method(D_METHOD("remove_alias", "alias_path"), &DSTextureCache::remove_alias);
@@ -829,6 +830,18 @@ Ref<Texture2D> DSTextureCache::get_cached(const String &p_path, int p_cache_mode
 	}
 	Texture2D *as_2d = Object::cast_to<Texture2D>(base.ptr());
 	return Ref<Texture2D>(as_2d);
+}
+
+bool DSTextureCache::has_cached(const String &p_path) const {
+	std::lock_guard<std::mutex> lock(cache_mutex);
+	if (!enabled || p_path.is_empty()) {
+		return false;
+	}
+	const String canonical = _resolve_canonical_locked(p_path);
+	if (canonical.is_empty() || !cache_map.has(canonical)) {
+		return false;
+	}
+	return cache_map[canonical].texture.is_valid();
 }
 
 bool DSTextureCache::store_bound(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode, const String &p_alias_path) {

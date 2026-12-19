@@ -752,6 +752,56 @@ GDEX_TEST_T(context_lifecycle, gpu_adapter_info_schema_and_uma_invariants, TAG_I
     }
 }
 
+GDEX_TEST_T(context_lifecycle, vram_budget_info_schema_and_fallback_invariants, TAG_INTEGRATION) {
+    godot::Object *ds = require_singleton(ctx, "DSContext");
+
+    godot::Variant info_var = ds->call(godot::StringName("get_vram_budget_info"));
+    GDEX_ASSERT_EQ(info_var.get_type(), godot::Variant::DICTIONARY);
+    godot::Dictionary info = static_cast<godot::Dictionary>(info_var);
+
+    GDEX_EXPECT_TRUE(info.has("available"));
+    GDEX_EXPECT_TRUE(info.has("current_usage"));
+    GDEX_EXPECT_TRUE(info.has("budget"));
+    GDEX_EXPECT_TRUE(info.has("non_local_usage"));
+    GDEX_EXPECT_TRUE(info.has("non_local_budget"));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("available", godot::Variant()).get_type()),
+            static_cast<int64_t>(godot::Variant::BOOL));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("current_usage", godot::Variant()).get_type()),
+            static_cast<int64_t>(godot::Variant::INT));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("budget", godot::Variant()).get_type()),
+            static_cast<int64_t>(godot::Variant::INT));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("non_local_usage", godot::Variant()).get_type()),
+            static_cast<int64_t>(godot::Variant::INT));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info.get("non_local_budget", godot::Variant()).get_type()),
+            static_cast<int64_t>(godot::Variant::INT));
+
+    const bool available = static_cast<bool>(info.get("available", false));
+    const int64_t current_usage = static_cast<int64_t>(info.get("current_usage", static_cast<int64_t>(-1)));
+    const int64_t budget = static_cast<int64_t>(info.get("budget", static_cast<int64_t>(-1)));
+    const int64_t non_local_usage = static_cast<int64_t>(info.get("non_local_usage", static_cast<int64_t>(-1)));
+    const int64_t non_local_budget = static_cast<int64_t>(info.get("non_local_budget", static_cast<int64_t>(-1)));
+    if (available) {
+        // Live D3D12 device: budget must be a positive byte count and usage counts non-negative.
+        GDEX_EXPECT_TRUE(budget > 0);
+        GDEX_EXPECT_TRUE(current_usage >= 0);
+        GDEX_EXPECT_TRUE(non_local_usage >= 0);
+        GDEX_EXPECT_TRUE(non_local_budget >= 0);
+    } else {
+        // Off Windows / headless / no D3D12 device: all values are zeroed.
+        GDEX_EXPECT_EQ(current_usage, static_cast<int64_t>(0));
+        GDEX_EXPECT_EQ(budget, static_cast<int64_t>(0));
+        GDEX_EXPECT_EQ(non_local_usage, static_cast<int64_t>(0));
+        GDEX_EXPECT_EQ(non_local_budget, static_cast<int64_t>(0));
+    }
+
+    // Stateless per-call diagnostic: a second call returns the same schema.
+    godot::Variant info2_var = ds->call(godot::StringName("get_vram_budget_info"));
+    GDEX_ASSERT_EQ(info2_var.get_type(), godot::Variant::DICTIONARY);
+    godot::Dictionary info2 = static_cast<godot::Dictionary>(info2_var);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(info2.get("available", false)),
+            static_cast<int64_t>(available));
+}
+
 // Lifecycle smoke for the DSContext init/shutdown wrapper. The old lost-wakeup
 // risk (a stop flag stored outside the mutex that guards the worker's wait
 // predicate) is now structurally closed: StopSignal owns the flag and the CV,

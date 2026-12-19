@@ -115,6 +115,10 @@
 			<return type="Dictionary" />
 			<description>Returns identity details for the exact graphics device in use (matched by adapter LUID, so multi-GPU PCs report the right one): [code]available[/code], [code]adapter_name[/code] (e.g. "AMD Radeon(TM) Graphics"), [code]adapter_vendor[/code], [code]vendor_id[/code], [code]device_id[/code], [code]dedicated_vram_mb[/code] (the GPU's own private memory; tiny or zero on integrated graphics), [code]shared_system_mb[/code] (ordinary RAM the GPU may borrow), [code]software_adapter[/code] (true for Microsoft WARP emulation, i.e. no real GPU), and [code]integrated_gpu_guess[/code] (true when dedicated memory is under 1 GiB — the sign of graphics that share system RAM). [code]available[/code] is [code]false[/code] off Windows or without an active D3D12 device.</description>
 		</method>
+		<method name="get_vram_budget_info" qualifiers="const">
+			<return type="Dictionary" />
+			<description>Returns a read-only DXGI video memory snapshot for the adapter Godot runs on (matched by adapter LUID): [code]available[/code] ([bool]), [code]current_usage[/code], [code]budget[/code], [code]non_local_usage[/code], and [code]non_local_budget[/code] (all bytes, [int]). [code]current_usage[/code] and [code]budget[/code] are the local video memory segment group; [code]non_local_usage[/code] and [code]non_local_budget[/code] are the non-local (shared system memory) segment group. [code]available[/code] is [code]false[/code] and every value is [code]0[/code] off Windows, without an active Direct3D 12 device, or when [code]IDXGIAdapter3::QueryVideoMemoryInfo[/code] is unavailable. The query is stateless per call and intended for diagnostics, not per-frame polling.</description>
+		</method>
 		<method name="get_completion_fence" qualifiers="const">
 			<return type="int" />
 			<description>Returns the most recent D3D12 completion fence value used for GPU request synchronization.</description>

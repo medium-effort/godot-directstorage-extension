@@ -396,6 +396,13 @@ public:
 	// dedicated_vram_mb, shared_system_mb, software_adapter,
 	// is_uma, is_cache_coherent_uma, integrated_gpu_guess.
 	Dictionary get_gpu_adapter_info() const;
+	// Read-only diagnostic snapshot of the process VRAM budget for the adapter
+	// Godot runs on, via DXGI IDXGIAdapter3::QueryVideoMemoryInfo. Keys:
+	// available (bool), current_usage, budget, non_local_usage,
+	// non_local_budget (all int64 bytes). available is false off Windows,
+	// without an active D3D12 device, or when the query fails (all values 0).
+	// Stateless per call and not intended for per-frame polling.
+	Dictionary get_vram_budget_info() const;
 	// Hardware/heuristic verdict: true when D3D12 reports UMA (unified memory
 	// architecture) or the adapter reports <1 GiB dedicated VRAM.
 	bool is_integrated_gpu() const;

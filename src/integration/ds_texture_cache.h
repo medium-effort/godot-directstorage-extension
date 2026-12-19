@@ -109,6 +109,9 @@ public:
 
 	// 2D-only compatibility view: returns null when the cached entry is layered.
 	Ref<Texture2D> get_cached(const String &p_path, int p_cache_mode = CACHE_MODE_REUSE);
+	// Read-only residency probe: true when a valid entry is cached for p_path
+	// (resolving aliases), without touching LRU order or prewarm_origin.
+	bool has_cached(const String &p_path) const;
 	// Base-texture view used by layered (Texture2DArrayRD / Texture2DArray) callers.
 	Ref<Texture> get_cached_texture(const String &p_path, int p_cache_mode = CACHE_MODE_REUSE);
 	// Returns true when the cache took ownership of p_texture. False means the

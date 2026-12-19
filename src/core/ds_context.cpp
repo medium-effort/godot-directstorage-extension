@@ -38,6 +38,7 @@ namespace godot {
 #ifdef _WIN32
 #include <wrl/client.h>
 #include <dxgi.h>
+#include <dxgi1_4.h>
 Microsoft::WRL::ComPtr<ID3D12Device> ds_win32_get_d3d12_device();
 #endif
 
@@ -588,6 +589,69 @@ static const DSD3D12AdapterProbe &query_d3d12_adapter() {
 	}
 	return s_adapter_probe;
 }
+
+struct DSDXGIVramBudget {
+	bool available = false;
+	uint64_t current_usage = 0;
+	uint64_t budget = 0;
+	uint64_t non_local_usage = 0;
+	uint64_t non_local_budget = 0;
+};
+
+// Read-only DXGI QueryVideoMemoryInfo snapshot for the exact adapter Godot
+// runs on (matched by adapter LUID like probe_d3d12_adapter_locked). Stateless
+// per call: every COM reference is released before returning, so there is no
+// cached pointer or new lifetime/threading contract. Diagnostic use only; not
+// intended for per-frame calls.
+static DSDXGIVramBudget query_dxgi_vram_budget() {
+	DSDXGIVramBudget info;
+	RenderingServer *rs = safe_get_rendering_server();
+	if (!rs || rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+		return info;
+	}
+	Microsoft::WRL::ComPtr<ID3D12Device> device = ds_win32_get_d3d12_device();
+	if (!device) {
+		return info;
+	}
+	const LUID luid = device->GetAdapterLuid();
+	IDXGIFactory *factory = nullptr;
+	if (FAILED(CreateDXGIFactory(__uuidof(IDXGIFactory), reinterpret_cast<void **>(&factory))) || !factory) {
+		return info;
+	}
+	for (UINT i = 0;; i++) {
+		IDXGIAdapter *candidate = nullptr;
+		if (FAILED(factory->EnumAdapters(i, &candidate)) || !candidate) {
+			break;
+		}
+		DXGI_ADAPTER_DESC desc = {};
+		const bool is_match = SUCCEEDED(candidate->GetDesc(&desc)) &&
+				desc.AdapterLuid.HighPart == luid.HighPart &&
+				desc.AdapterLuid.LowPart == luid.LowPart;
+		if (!is_match) {
+			candidate->Release();
+			continue;
+		}
+		IDXGIAdapter3 *adapter3 = nullptr;
+		const HRESULT qi = candidate->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3));
+		candidate->Release();
+		if (SUCCEEDED(qi) && adapter3) {
+			DXGI_QUERY_VIDEO_MEMORY_INFO local = {};
+			DXGI_QUERY_VIDEO_MEMORY_INFO non_local = {};
+			if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) &&
+					SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local))) {
+				info.available = true;
+				info.current_usage = static_cast<uint64_t>(local.CurrentUsage);
+				info.budget = static_cast<uint64_t>(local.Budget);
+				info.non_local_usage = static_cast<uint64_t>(non_local.CurrentUsage);
+				info.non_local_budget = static_cast<uint64_t>(non_local.Budget);
+			}
+			adapter3->Release();
+		}
+		break;
+	}
+	factory->Release();
+	return info;
+}
 #endif
 
 } // namespace
@@ -702,6 +766,27 @@ bool DSContext::is_integrated_gpu() const {
 #else
 	return false;
 #endif
+}
+
+Dictionary DSContext::get_vram_budget_info() const {
+	Dictionary info;
+	info["available"] = false;
+	info["current_usage"] = static_cast<int64_t>(0);
+	info["budget"] = static_cast<int64_t>(0);
+	info["non_local_usage"] = static_cast<int64_t>(0);
+	info["non_local_budget"] = static_cast<int64_t>(0);
+#ifdef _WIN32
+	const DSDXGIVramBudget budget = query_dxgi_vram_budget();
+	if (!budget.available) {
+		return info;
+	}
+	info["available"] = true;
+	info["current_usage"] = static_cast<int64_t>(budget.current_usage);
+	info["budget"] = static_cast<int64_t>(budget.budget);
+	info["non_local_usage"] = static_cast<int64_t>(budget.non_local_usage);
+	info["non_local_budget"] = static_cast<int64_t>(budget.non_local_budget);
+#endif
+	return info;
 }
 
 bool DSContext::is_uma() const {
@@ -2761,6 +2846,7 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_queue_type"), &DSContext::get_gpu_decompression_queue_type);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_optimized"), &DSContext::is_gpu_decompression_optimized);
 	ClassDB::bind_method(D_METHOD("get_gpu_adapter_info"), &DSContext::get_gpu_adapter_info);
+	ClassDB::bind_method(D_METHOD("get_vram_budget_info"), &DSContext::get_vram_budget_info);
 	ClassDB::bind_method(D_METHOD("is_integrated_gpu"), &DSContext::is_integrated_gpu);
 	ClassDB::bind_method(D_METHOD("is_uma"), &DSContext::is_uma);
 	ClassDB::bind_method(D_METHOD("get_capability_report"), &DSContext::get_capability_report);

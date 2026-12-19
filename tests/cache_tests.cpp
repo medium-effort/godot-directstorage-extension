@@ -143,6 +143,55 @@ GDEX_TEST_T(cache, get_marks_entry_most_recently_used, TAG_INTEGRATION) {
     GDEX_EXPECT_TRUE(cache->get_cached(cache_path("res://gdextest_cache_mru_", 2)).is_valid());
 }
 
+GDEX_TEST_T(cache, has_cached_probe_is_read_only_for_lru_and_prewarm_state, TAG_INTEGRATION) {
+    godot::DSTextureCache *cache = new_enabled_cache(ctx);
+    cache->set_max_entries(3);
+
+    for (int i = 0; i < 3; ++i) {
+        GDEX_ASSERT_TRUE(cache->store(cache_path("res://gdextest_has_cached_lru_", i), make_test_texture(0.1f * i)));
+    }
+    // Bound GDScript-callable form resolves stored paths and missing paths.
+    GDEX_EXPECT_TRUE(static_cast<bool>(
+            cache->call("has_cached", cache_path("res://gdextest_has_cached_lru_", 0))));
+    GDEX_EXPECT_FALSE(static_cast<bool>(
+            cache->call("has_cached", godot::String("res://gdextest_has_cached_missing"))));
+
+    // Probing the oldest entry must not mark it recently used: the next store
+    // still evicts index 0, not index 1.
+    cache->store(cache_path("res://gdextest_has_cached_lru_", 3), make_test_texture(0.9f));
+    GDEX_EXPECT_FALSE(cache->has_cached(cache_path("res://gdextest_has_cached_lru_", 0)));
+    GDEX_EXPECT_TRUE(cache->has_cached(cache_path("res://gdextest_has_cached_lru_", 1)));
+    GDEX_EXPECT_TRUE(cache->has_cached(cache_path("res://gdextest_has_cached_lru_", 3)));
+
+    // Alias probe resolves to the canonical entry without consuming it.
+    cache->add_alias(cache_path("res://gdextest_has_cached_lru_", 1), "res://gdextest_has_cached_alias");
+    GDEX_EXPECT_TRUE(cache->has_cached("res://gdextest_has_cached_alias"));
+    GDEX_EXPECT_TRUE(cache->has_cached(cache_path("res://gdextest_has_cached_lru_", 1)));
+
+    // Probing a prewarm-origin entry must not clear its prewarm flag: the next
+    // ordinary store evicts it and the prewarm-eviction counter increments.
+    cache->clear();
+    cache->set_max_entries(2);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    cache->_reset_prewarm_eviction_stats_for_testing();
+#endif
+    GDEX_ASSERT_TRUE(cache->store("res://gdextest_has_cached_pw_a", make_test_texture(0.2f),
+            godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true));
+    GDEX_ASSERT_TRUE(cache->store("res://gdextest_has_cached_pw_b", make_test_texture(0.3f),
+            godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true));
+    GDEX_EXPECT_TRUE(cache->has_cached("res://gdextest_has_cached_pw_a"));
+    GDEX_EXPECT_TRUE(cache->has_cached("res://gdextest_has_cached_pw_b"));
+    GDEX_ASSERT_TRUE(cache->store("res://gdextest_has_cached_pw_c", make_test_texture(0.4f),
+            godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), false));
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    GDEX_EXPECT_EQ(static_cast<int64_t>(cache->_get_prewarm_eviction_count_for_testing()), static_cast<int64_t>(1));
+#endif
+
+    // Disabled cache reports no residency.
+    cache->set_enabled(false);
+    GDEX_EXPECT_FALSE(cache->has_cached("res://gdextest_has_cached_pw_b"));
+}
+
 GDEX_TEST_T(cache, evict_single_entry_is_idempotent, TAG_INTEGRATION) {
     godot::DSTextureCache *cache = new_enabled_cache(ctx);
 
