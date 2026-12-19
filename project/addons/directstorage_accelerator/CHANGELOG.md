@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Project-wide `dsgd_extension/default_import_disk_compression` setting (`0` = None, `1` = GDeflate, `2` = Zstd; default `1`) for new imports and migration-tool sidecars, plus import-time Zstd encoding with `compression/zstd_level` (`1`-`19`, default `3`) and ~256 KiB row-aligned frames.
-- DirectStorage 1.4 GPU Zstd support: optional Zstd queue family (`dsgd_extension/enable_zstd_gpu`, default `true`; 1.3 runtimes continue without it), Zstd support tier reporting, GPU-tier-gated Zstd loader/prewarm upload (`dsgd_extension/loader_zstd_gpu`, default `true`; set `false` to force CPU decode), chunked ~256 KiB Zstd payloads, and GPU Zstd prewarm eligibility with counted fallback on non-GPU tiers.
+- DirectStorage 1.4 GPU Zstd support: optional Zstd queue family (`dsgd_extension/enable_zstd_gpu_queues`, default `true`; measured about 13 MiB host commit and 4 MiB dedicated VRAM with no Zstd assets; old `enable_zstd_gpu` migrates; 1.3 runtimes continue without it), Zstd support tier reporting, GPU-tier-gated Zstd loader/prewarm decompression (`dsgd_extension/use_gpu_zstd_decompression`, default `true`; set `false` to force CPU decode; old `loader_zstd_gpu` migrates), chunked ~256 KiB Zstd payloads, and GPU Zstd prewarm eligibility with counted fallback on non-GPU tiers.
 
 ## [1.2.0] - 2026-12-22
 

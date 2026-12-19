@@ -82,7 +82,7 @@ func _run() -> void:
 	var warmup_frames := maxi(1, int(_args.get("warmup-frames", 30)))
 	var out_path := String(_args.get("out", "res://.godot/bench_in_game_%s.json" % arm))
 
-	ProjectSettings.set_setting("dsgd_extension/loader_zstd_gpu", is_zstd_arm)
+	ProjectSettings.set_setting("dsgd_extension/use_gpu_zstd_decompression", is_zstd_arm)
 	if staging_mb > 0:
 		ProjectSettings.set_setting("dsgd_extension/staging_buffer_size_mb", staging_mb)
 	_ctx.call("set_disable_gpu_decompression", false)
@@ -176,7 +176,7 @@ func _run() -> void:
 		"d3d12": d3d12,
 		"gpu_decompression_enabled": gpu_enabled,
 		"gdeflate_tier": gpu_tier,
-		"loader_zstd_gpu": is_zstd_arm,
+		"use_gpu_zstd_decompression": is_zstd_arm,
 		"staging_mb": int(_ctx.call("get_staging_buffer_size_mb")),
 		"chunk_kb": chunk_kb,
 		"textures": count,

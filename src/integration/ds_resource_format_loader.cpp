@@ -102,10 +102,10 @@ LoaderArchiveResolution &loader_archive_resolution() {
 //
 // GDeflate and uncompressed payloads have always been eligible. Zstd additionally
 // requires a GPU-capable DirectStorage 1.4 queue family (support tier 2 GPU
-// fallback or 3 GPU optimized). dsgd_extension/loader_zstd_gpu defaults to true
-// for tiers 2-3; setting it false forces libzstd CPU decode (useful when the
-// compute-shader fallback contends with rendering). CPU fallback tier 1 and
-// absent tier 0 always decode with libzstd on the CPU.
+// fallback or 3 GPU optimized). dsgd_extension/use_gpu_zstd_decompression
+// defaults to true for tiers 2-3; setting it false forces libzstd CPU decode
+// (useful when the compute-shader fallback contends with rendering). CPU
+// fallback tier 1 and absent tier 0 always decode with libzstd on the CPU.
 bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) {
 	const bool built_in = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
 			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
@@ -118,7 +118,7 @@ bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) 
 	if (p_ctx == nullptr || p_ctx->get_zstd_support_tier() < 2) {
 		return false;
 	}
-	return static_cast<bool>(dsgd_settings::get_setting("loader_zstd_gpu", "loader_zstd_gpu", true));
+	return static_cast<bool>(dsgd_settings::get_setting("use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true));
 }
 
 } // namespace

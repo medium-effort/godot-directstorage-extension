@@ -466,7 +466,7 @@ GDEX_TEST_T(preloader_gpu, zstd_gpu_tier_gating, TAG_UNIT) {
 	ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
 	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
 	GDEX_ASSERT_TRUE(ps != nullptr);
-	const godot::String loader_gate_key("dsgd_extension/loader_zstd_gpu");
+	const godot::String loader_gate_key("dsgd_extension/use_gpu_zstd_decompression");
 	const bool had_loader_gate = ps->has_setting(loader_gate_key);
 	const godot::Variant previous_loader_gate = had_loader_gate ? ps->get_setting(loader_gate_key) : godot::Variant();
 	ctx.add_teardown([ps, loader_gate_key, had_loader_gate, previous_loader_gate]() {

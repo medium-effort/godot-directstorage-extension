@@ -4470,9 +4470,9 @@ bool Win32Backend::initialize(const String &p_path) {
 		zstd_forced_disabled = s_zstd_family_forced_disabled.load(std::memory_order_acquire);
 #endif
 		ProjectSettings *zstd_ps = ProjectSettings::get_singleton();
-		const bool enable_zstd_gpu = (zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu", true)) : true) &&
+		const bool enable_zstd_gpu_queues = (zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu_queues", true)) : true) &&
 				!zstd_forced_disabled;
-		if (enable_zstd_gpu) {
+		if (enable_zstd_gpu_queues) {
 			Microsoft::WRL::ComPtr<IDStorageFactory1> factory1;
 			if (SUCCEEDED(factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(factory1.GetAddressOf()))) && factory1) {
 				DSTORAGE_QUEUE_DESC1 zstd_desc = {};

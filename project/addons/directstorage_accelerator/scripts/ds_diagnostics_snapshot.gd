@@ -374,8 +374,8 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "capability report unavailable")
 		_add(lines, "setting force_software_fallback: %s" % str(_setting("dsgd_extension/force_software_fallback", false)))
 		_add(lines, "setting disable_gpu_decompression: %s" % str(_setting("dsgd_extension/disable_gpu_decompression", false)))
-		_add(lines, "setting enable_zstd_gpu: %s" % str(_setting("dsgd_extension/enable_zstd_gpu", true)))
-		_add(lines, "setting loader_zstd_gpu: %s" % str(_setting("dsgd_extension/loader_zstd_gpu", true)))
+		_add(lines, "setting enable_zstd_gpu_queues: %s" % str(_setting("dsgd_extension/enable_zstd_gpu_queues", true)))
+		_add(lines, "setting use_gpu_zstd_decompression: %s" % str(_setting("dsgd_extension/use_gpu_zstd_decompression", true)))
 
 	_section(lines, "2. Adapter, UMA and drives")
 	if ctx == null:

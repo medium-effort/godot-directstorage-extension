@@ -71,6 +71,25 @@ static void register_directstorage_project_settings() {
 	if (ps->has_setting(dsgd_settings::key("cpu_decompression_threads"))) {
 		ps->clear(dsgd_settings::key("cpu_decompression_threads"));
 	}
+	// Rename the Zstd toggles to describe their distinct roles: queue-family
+	// allocation vs GPU-vs-CPU decompression. Carry user values over and drop
+	// the old keys before the new defaults are registered.
+	if (!ps->has_setting(dsgd_settings::key("enable_zstd_gpu_queues")) &&
+			ps->has_setting(dsgd_settings::key("enable_zstd_gpu"))) {
+		ps->set_setting(dsgd_settings::key("enable_zstd_gpu_queues"),
+				ps->get_setting(dsgd_settings::key("enable_zstd_gpu")));
+	}
+	if (ps->has_setting(dsgd_settings::key("enable_zstd_gpu"))) {
+		ps->clear(dsgd_settings::key("enable_zstd_gpu"));
+	}
+	if (!ps->has_setting(dsgd_settings::key("use_gpu_zstd_decompression")) &&
+			ps->has_setting(dsgd_settings::key("loader_zstd_gpu"))) {
+		ps->set_setting(dsgd_settings::key("use_gpu_zstd_decompression"),
+				ps->get_setting(dsgd_settings::key("loader_zstd_gpu")));
+	}
+	if (ps->has_setting(dsgd_settings::key("loader_zstd_gpu"))) {
+		ps->clear(dsgd_settings::key("loader_zstd_gpu"));
+	}
 
 	auto register_setting = [ps](const StringName &p_name, Variant::Type p_type, const Variant &p_default, PropertyHint p_hint, const String &p_hint_string) {
 		if (!ps->has_setting(p_name)) {
@@ -105,14 +124,18 @@ static void register_directstorage_project_settings() {
 	register_setting(dsgd_settings::key("max_cpu_threads"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,32,1");
 	register_setting(dsgd_settings::key("debug_break_on_error"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("queue_capacity"), Variant::INT, 512, PROPERTY_HINT_RANGE, "128,8192,64");
-	register_setting(dsgd_settings::key("enable_zstd_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
+	// Allocates the optional DirectStorage 1.4 Zstd queue family at
+	// initialization. Measured cost on a GTX 1050 Ti with no Zstd assets is
+	// about 13 MiB host commit + 4 MiB dedicated VRAM, so the rollback/resource
+	// switch stays user-visible.
+	register_setting(dsgd_settings::key("enable_zstd_gpu_queues"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	// Lets the resource loader and GPU prewarm hand Zstd payloads to the
 	// DirectStorage GPU path when the active backend reports tier 2 (shader
 	// fallback) or tier 3 (driver optimized). On by default: tier 3 is the
 	// preferred path, and tier 2 still beats libzstd CPU decode; set false to
 	// force CPU decode when the shader fallback contends with rendering.
-	register_setting(dsgd_settings::key("loader_zstd_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
-	ps->set_as_basic(dsgd_settings::key("loader_zstd_gpu"), true);
+	register_setting(dsgd_settings::key("use_gpu_zstd_decompression"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
+	ps->set_as_basic(dsgd_settings::key("use_gpu_zstd_decompression"), true);
 	// Startup configuration for the texture cache: DSTextureCache is constructed
 	// at MODULE_INITIALIZATION_LEVEL_SCENE and reads texture_cache_enabled,
 	// texture_cache_max_entries, and texture_cache_max_vram_mb in its constructor;
