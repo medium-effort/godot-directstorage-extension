@@ -24,7 +24,8 @@ param(
     [switch]$AuditOnly,
     [string[]]$AuditPath = @(),
     [switch]$Json,
-    [switch]$SkipPostBuildSync
+    [switch]$SkipPostBuildSync,
+    [ValidateSet('', 'none', 'speed', 'speed_trace', 'size', 'debug')][string]$Optimize = ""
 )
 
 $ScriptStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1292,15 +1293,17 @@ if (-not $IsRemote) {
             New-DspkgKeyHeader -Reset
         }
 
+        $devOptVal = if ($Optimize) { $Optimize } else { "speed_trace" }
         $targetsToBuild = if ($IsMultiTarget) {
             @(
-                @{ Name = "template_release"; DevBuild = "no"; Tests = $false },
-                @{ Name = "template_debug"; DevBuild = "yes"; Tests = [bool]$IncludeTests }
+                @{ Name = "template_release"; DevBuild = "no"; Tests = $false; Optimize = $Optimize },
+                @{ Name = "template_debug"; DevBuild = "yes"; Tests = [bool]$IncludeTests; Optimize = $devOptVal }
             )
         } else {
             $devBuildVal = if ($Target -eq "template_release") { "no" } else { "yes" }
+            $optVal = if ($devBuildVal -eq "yes") { $devOptVal } else { $Optimize }
             @(
-                @{ Name = $Target; DevBuild = $devBuildVal; Tests = [bool]$IncludeTests }
+                @{ Name = $Target; DevBuild = $devBuildVal; Tests = [bool]$IncludeTests; Optimize = $optVal }
             )
         }
 
@@ -1311,9 +1314,11 @@ if (-not $IsRemote) {
             Show-BuildFailure -Step "Local SCons Compilation" -Message "scons was not found on PATH as an application. Install SCons or activate the environment that provides it." -Code 1
         }
         foreach ($tDef in $targetsToBuild) {
-            Write-Status "[Local] Compiling target=$($tDef.Name) dev_build=$($tDef.DevBuild)$(if ($tDef.Tests) { ' tests=true' })..." -ForegroundColor Cyan
+            $optLabel = if ($tDef.Optimize) { " optimize=$($tDef.Optimize)" } else { "" }
+            Write-Status "[Local] Compiling target=$($tDef.Name) dev_build=$($tDef.DevBuild)$optLabel$(if ($tDef.Tests) { ' tests=true' })..." -ForegroundColor Cyan
             # NOTE: each SCons variable must be a separate process argument.
             $SconsArgs = @("platform=windows", "arch=$Arch", "target=$($tDef.Name)", "dev_build=$($tDef.DevBuild)")
+            if ($tDef.Optimize) { $SconsArgs += "optimize=$($tDef.Optimize)" }
             if ($tDef.Tests) { $SconsArgs += "tests=true" }
             if ($EffectiveKey) { $SconsArgs += "KEEP_KEY_HEADER=1" }
             if ($ResetKeyHeader) { $SconsArgs += "DSPKG_KEY_HEADER_RESET=1" }
@@ -2129,15 +2134,20 @@ Write-Status "    [4/6 Prep done in ${prepSecs}s, killed $killedCount orphan(s).
 $sconsOutFile = Join-Path $env:TEMP ("scons_remote_out_" + [System.Guid]::NewGuid().ToString() + ".log")
 $sconsErrFile = Join-Path $env:TEMP ("scons_remote_err_" + [System.Guid]::NewGuid().ToString() + ".log")
 $keepArg = if ($EffectiveKey) { " KEEP_KEY_HEADER=1" } elseif ($ResetKeyHeader) { " DSPKG_KEY_HEADER_RESET=1" } else { "" }
+$devOptVal = if ($Optimize) { $Optimize } else { "speed_trace" }
 if ($IsMultiTarget) {
     $testsArgDebug = if ($IncludeTests) { " tests=true" } else { "" }
-    $sconsRelCmd = "call scons platform=windows arch=$Arch target=template_release dev_build=no$keepArg"
-    $sconsDbgCmd = "call scons platform=windows arch=$Arch target=template_debug dev_build=yes$testsArgDebug$keepArg"
+    $relOptArg = if ($Optimize) { " optimize=$Optimize" } else { "" }
+    $dbgOptArg = " optimize=$devOptVal"
+    $sconsRelCmd = "call scons platform=windows arch=$Arch target=template_release dev_build=no$relOptArg$keepArg"
+    $sconsDbgCmd = "call scons platform=windows arch=$Arch target=template_debug dev_build=yes$dbgOptArg$testsArgDebug$keepArg"
     $remoteCmd = "cd /d `"$RemoteDirWin`" && $sconsRelCmd && $sconsDbgCmd && echo ok> `"$RemoteMarkerWin`""
 }
 else {
     $devBuildVal = if ($Target -eq "template_release") { "no" } else { "yes" }
-    $remoteCmd = "cd /d `"$RemoteDirWin`" && call scons platform=windows arch=$Arch target=$Target dev_build=$devBuildVal$TestsFlag$keepArg && echo ok> `"$RemoteMarkerWin`""
+    $optVal = if ($devBuildVal -eq "yes") { $devOptVal } else { $Optimize }
+    $optArg = if ($optVal) { " optimize=$optVal" } else { "" }
+    $remoteCmd = "cd /d `"$RemoteDirWin`" && call scons platform=windows arch=$Arch target=$Target dev_build=$devBuildVal$optArg$TestsFlag$keepArg && echo ok> `"$RemoteMarkerWin`""
 }
 
 $sconsArgs = @(
