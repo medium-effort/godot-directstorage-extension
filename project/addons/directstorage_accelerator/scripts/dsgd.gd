@@ -33,23 +33,38 @@ static var _active_scene_loads: Dictionary = {}
 ## path -> { "tex_tag": int, "runtime": Node, "type_hint": String, "cancelled": bool }
 static var _active_texture_loads: Dictionary = {}
 
-## Debug/benchmark override controlling whether high-level prewarm requests
-## prefer GPU VRAM (true, default) or System RAM / ImageTexture (false).
+## Session preference controlling whether high-level loads and prewarms use
+## GPU VRAM (true, default) or System RAM / [ImageTexture] destinations (false).
+## UMA and low-VRAM projects can set this once for the whole session;
+## [method prewarm] still accepts an explicit per-batch override.
 static var _debug_prefer_gpu: bool = true
 
 
-## Sets whether high-level prewarm requests prefer GPU VRAM ([code]true[/code],
-## default) or CPU/RAM [ImageTexture] destinations ([code]false[/code]).
+## Sets the session destination preference for high-level loads and prewarms:
+## GPU VRAM ([code]true[/code], default) or CPU/RAM [ImageTexture]
+## ([code]false[/code]).
 ##
-## Intentionally active in both debug and release builds so exported benchmark
-## runs can toggle the destination without changing drop-in call sites.
-static func set_debug_prefer_gpu(prefer_gpu: bool) -> void:
+## This is a runtime, session-scoped preference. It is active in both debug and
+## release builds so exported benchmark runs can toggle the destination without
+## changing drop-in call sites.
+static func set_prefer_gpu(prefer_gpu: bool) -> void:
 	_debug_prefer_gpu = prefer_gpu
 
 
-## Returns the current high-level prewarm destination preference.
-static func get_debug_prefer_gpu() -> bool:
+## Returns the current session destination preference.
+static func get_prefer_gpu() -> bool:
 	return _debug_prefer_gpu
+
+
+## Alias for [method set_prefer_gpu], kept so existing benchmark scripts and
+## gates that still use the debug naming keep working.
+static func set_debug_prefer_gpu(prefer_gpu: bool) -> void:
+	set_prefer_gpu(prefer_gpu)
+
+
+## Alias for [method get_prefer_gpu].
+static func get_debug_prefer_gpu() -> bool:
+	return get_prefer_gpu()
 
 
 ## Returns [code]true[/code] when the native [DSTextureCache] binding exposes
@@ -681,6 +696,15 @@ static func load_async(
 	return await task.finished
 
 
+## Typed convenience for texture loads: prewarms and loads [param path], then
+## returns the result as [Texture]. The base class is intentional because
+## layered textures resolve to [Texture2DArray] / [Texture2DArrayRD], not
+## [Texture2D]. Returns [code]null[/code] when the load fails.
+static func load_texture_async(path: String) -> Texture:
+	var res: Resource = await load_async(path, "Texture")
+	return res as Texture
+
+
 ## Prewarms a batch of texture paths, or every texture dependency of one or more
 ## scene paths, without loading or instantiating anything.
 ##
@@ -964,6 +988,37 @@ static func warm_scene_pipelines_async(
 		"max_frame_ms": max_frame_ms,
 		"skipped_from_cache": bool(warmer.call("was_skipped_from_cache")),
 	}
+
+
+## Loads a scene by [param scene_path] with the same off-thread prep and texture
+## prewarm as [method load_async], then mounts the loaded [PackedScene] with
+## [method mount_scene_async].
+##
+## This method owns the path and its [DSLoadTask]: it awaits prewarm completion
+## and checks the task's failure code before instantiation, so a failed or
+## cancelled load leaves [param parent] unchanged. There is no hidden residency
+## gate inside [method mount_scene_async]; a [PackedScene] obtained elsewhere
+## still has no residency guarantee.
+static func load_and_mount_async(
+	parent: Node,
+	scene_path: String,
+	options: DSMountOptions = null
+) -> Node:
+	if parent == null or scene_path.is_empty():
+		return null
+	var task: LOAD_TASK_SCRIPT = request_load(scene_path, "PackedScene")
+	if not task.is_done():
+		await task.finished
+	if task.is_cancelled():
+		return null
+	var failure_code: int = int(task.get_failure_code())
+	if failure_code != 0:
+		push_warning("DSGD.load_and_mount_async: load failed for '%s' (code %d): %s" % [scene_path, failure_code, task.get_error()])
+		return null
+	var packed := task.get_result() as PackedScene
+	if packed == null:
+		return null
+	return await mount_scene_async(parent, packed, options)
 
 
 ## Full 3-phase frame-budgeted mount (time-sliced instantiation, depth-aware

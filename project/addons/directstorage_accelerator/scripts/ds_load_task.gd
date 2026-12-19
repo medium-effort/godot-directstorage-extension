@@ -147,7 +147,7 @@ func get_timing_stats() -> Dictionary:
 	}
 
 
-## Returns the [method DSGD.get_debug_prefer_gpu] route active when this task was created.
+## Returns the [method DSGD.get_prefer_gpu] route active when this task was created.
 func get_prefer_gpu() -> bool:
 	return _prefer_gpu
 
