@@ -18,7 +18,7 @@ def main():
 
     manifest_path = repo_root / "project" / "addons" / "directstorage_accelerator" / "runtime_versions.json"
     installer_path = repo_root / "project" / "addons" / "directstorage_accelerator" / "scripts" / "ds_runtime_installer.gd"
-    baseline_key = "1.3.0"
+    baseline_key = "1.4.0"
 
     for p in (manifest_path, installer_path):
         if not p.is_file():

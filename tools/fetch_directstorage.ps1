@@ -35,7 +35,9 @@
 
 .PARAMETER Version
     Key from project/addons/directstorage_accelerator/runtime_versions.json.
-    Defaults to 1.3.0, the build baseline. 1.4 fetches runtime DLLs only and leaves the 1.3 import library and
+    Defaults to 1.4.0, the build baseline. Pass 1.3.0 to fetch that runtime
+    package for compatibility testing; only the baseline imports its library, so
+    a 1.3.0 fetch updates runtime DLLs and leaves the 1.4 import library and
     headers untouched.
 
 .PARAMETER Arch
@@ -77,7 +79,7 @@
 [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidUsingWriteHost', '', Justification = 'Interactive contributor/CI tool; console output is the interface.')]
 [CmdletBinding()]
 param(
-    [string]$Version = '1.3.0',
+    [string]$Version = '1.4.0',
     [ValidateSet('x64', 'arm64', 'all')][string]$Arch = 'all',
     [ValidateSet('', 'Accept', 'Decline')][string]$Decision = '',
     [switch]$ForcePrompt,

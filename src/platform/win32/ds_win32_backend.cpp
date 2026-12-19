@@ -13,6 +13,7 @@
 #include "../../core/ds_drive_support.h"
 #include "../../core/ds_error_handler.h"
 #include "../../core/ds_gdeflate_stream.h"
+#include "../../compression/zstd_codec.h"
 #include "../../core/ds_profiler.h"
 #include "core/ds_settings.h"
 #include "../../formats/dstex_format.h"
@@ -412,6 +413,58 @@ static bool validate_gdeflate_stream_size(const String &p_path, uint64_t p_sourc
 	return dsgd_gdeflate::validate_stream_header(
 			reinterpret_cast<const uint8_t *>(raw_header.ptr()), static_cast<size_t>(raw_header.size()),
 			p_source_offset, p_declared_size, "Win32Backend: ", p_path, r_error);
+}
+
+// Zstd sibling of the GDeflate size contract. DirectStorage decompresses only
+// the first frame in the request and ignores the rest, so a request that points
+// at a concatenated stream or a frame with a different content size silently
+// under-fills the destination. Validate the whole source range before enqueue.
+static bool validate_zstd_stream_size(const String &p_path, uint64_t p_source_offset,
+		uint64_t p_compressed_size, uint64_t p_declared_size, String &r_error) {
+	if (p_compressed_size == 0 || p_compressed_size > DSTEX_MAX_TOTAL_BYTES) {
+		r_error = "Win32Backend: invalid Zstd compressed size " + String::num_uint64(p_compressed_size) + " for '" + p_path + "'.";
+		return false;
+	}
+	const std::string key = p_path.utf8().get_data();
+	PackedByteArray raw_frame;
+	{
+		std::lock_guard<std::mutex> lock(g_gdeflate_validation_mutex);
+		const uint64_t mtime = FileAccess::get_modified_time(p_path);
+		std::unordered_map<std::string, CachedValidationFile>::iterator it = g_gdeflate_validation_files.find(key);
+		Ref<FileAccess> file;
+		if (it != g_gdeflate_validation_files.end() && it->second.file.is_valid() &&
+				it->second.file->is_open() && it->second.mtime == mtime) {
+			file = it->second.file;
+		} else {
+			file = FileAccess::open(p_path, FileAccess::READ);
+			if (file.is_null() || !file->is_open()) {
+				r_error = "Win32Backend: Failed to open '" + p_path + "' to validate its Zstd frame.";
+				return false;
+			}
+			if (g_gdeflate_validation_files.size() >= kMaxCachedValidationFiles) {
+				g_gdeflate_validation_files.clear();
+			}
+			CachedValidationFile entry;
+			entry.file = file;
+			entry.mtime = mtime;
+			g_gdeflate_validation_files[key] = entry;
+		}
+		file->seek(static_cast<int64_t>(p_source_offset));
+		if (file->get_position() != p_source_offset) {
+			r_error = "Win32Backend: Cannot seek to Zstd payload offset " + String::num_uint64(p_source_offset) + " in '" + p_path + "'.";
+			return false;
+		}
+		raw_frame = file->get_buffer(static_cast<int64_t>(p_compressed_size));
+	}
+	if (raw_frame.size() != static_cast<int64_t>(p_compressed_size)) {
+		r_error = "Win32Backend: Short read while validating the Zstd frame in '" + p_path + "'.";
+		return false;
+	}
+	if (zstd_codec::validate_frame(reinterpret_cast<const uint8_t *>(raw_frame.ptr()),
+				static_cast<size_t>(raw_frame.size()), p_declared_size, &r_error) != OK) {
+		return false;
+	}
+	return true;
 }
 #endif // _WIN32
 
@@ -1455,7 +1508,7 @@ bool Win32Backend::has_in_flight_batches_locked() const {
 	if (!completion_queue.empty()) {
 		return true;
 	}
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		for (const BatchSlot &slot : queue.batch_slots) {
 			if (slot.submitted) {
 				return true;
@@ -1544,7 +1597,7 @@ void Win32Backend::handle_queue_error_event(int p_queue_index) {
 	QueueErrorInfo immediate;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		QueueState &queue = priority_queues[p_queue_index];
+		QueueState &queue = queue_at(p_queue_index);
 		// Bounded re-drain. The SDK signals the event again for failures that land
 		// while this thread is reading, so a zero-timeout re-check closes the
 		// window between the read and the reset. ResetEvent() is a no-op on an
@@ -1583,8 +1636,8 @@ void Win32Backend::drain_error_events() {
 	std::vector<int> signalled_queues;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		for (int i = 0; i < QUEUE_COUNT; i++) {
-			HANDLE error_event = priority_queues[i].error_event;
+		for (int i = 0; i < active_queue_count; i++) {
+			HANDLE error_event = queue_at(i).error_event;
 			if (error_event && WaitForSingleObject(error_event, 0) == WAIT_OBJECT_0) {
 				signalled_queues.push_back(i);
 			}
@@ -1614,9 +1667,9 @@ bool Win32Backend::has_free_batch_slot() const {
 	if (!pipelining) {
 		// Single-slot serialization: every slot on every queue must be idle, and
 		// at least one slot index must have no unharvested results anywhere.
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; ++queue_index) {
+		for (int queue_index = 0; queue_index < active_queue_count; ++queue_index) {
 			for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; ++slot_index) {
-				const BatchSlot &slot = priority_queues[queue_index].batch_slots[slot_index];
+				const BatchSlot &slot = queue_at(queue_index).batch_slots[slot_index];
 				if (slot.submitted || slot.closing) {
 					return false;
 				}
@@ -1624,8 +1677,8 @@ bool Win32Backend::has_free_batch_slot() const {
 		}
 		for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; ++slot_index) {
 			bool any_completion_ready = false;
-			for (int queue_index = 0; queue_index < QUEUE_COUNT; ++queue_index) {
-				any_completion_ready = any_completion_ready || priority_queues[queue_index].batch_slots[slot_index].completion_ready;
+			for (int queue_index = 0; queue_index < active_queue_count; ++queue_index) {
+				any_completion_ready = any_completion_ready || queue_at(queue_index).batch_slots[slot_index].completion_ready;
 			}
 			if (!any_completion_ready) {
 				return true;
@@ -1638,8 +1691,8 @@ bool Win32Backend::has_free_batch_slot() const {
 	for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; ++slot_index) {
 		bool slot_free_on_every_queue = true;
 		bool any_completion_ready = false;
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; ++queue_index) {
-			const BatchSlot &slot = priority_queues[queue_index].batch_slots[slot_index];
+		for (int queue_index = 0; queue_index < active_queue_count; ++queue_index) {
+			const BatchSlot &slot = queue_at(queue_index).batch_slots[slot_index];
 			if (slot.submitted || slot.closing) {
 				slot_free_on_every_queue = false;
 			}
@@ -1661,7 +1714,7 @@ uint32_t Win32Backend::get_in_flight_batch_count() const {
 #ifdef _WIN32
 	std::lock_guard<std::mutex> lock(batch_mutex);
 	uint32_t count = 0;
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		for (const BatchSlot &slot : queue.batch_slots) {
 			if (slot.submitted || slot.closing) {
 				++count;
@@ -1687,7 +1740,7 @@ uint64_t Win32Backend::get_completion_fence() const {
 #ifdef _WIN32
 	std::lock_guard<std::mutex> lock(batch_mutex);
 	uint64_t latest_fence = 0;
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		latest_fence = MAX(latest_fence, queue.completion_fence_value);
 	}
 	return latest_fence;
@@ -1709,8 +1762,8 @@ bool Win32Backend::wait_for_completion(uint64_t p_fence_value, uint32_t p_timeou
 	uint64_t max_completion_fence = 0;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		for (int q = 0; q < QUEUE_COUNT; q++) {
-			const QueueState &queue = priority_queues[q];
+		for (int q = 0; q < active_queue_count; q++) {
+			const QueueState &queue = queue_at(q);
 			max_completion_fence = MAX(max_completion_fence, queue.completion_fence_value);
 			// The three priority queues own independent fences and each counter
 			// restarts at 0 on its own queue, so one queue's value is NOT comparable
@@ -1731,7 +1784,7 @@ bool Win32Backend::wait_for_completion(uint64_t p_fence_value, uint32_t p_timeou
 	}
 	if (p_fence_value > max_completion_fence) {
 		if (p_timeout_msec > 0) {
-			ID3D12Fence *fence = priority_queues[0].completion_fence;
+			ID3D12Fence *fence = queue_at(0).completion_fence;
 			if (fence) {
 				HANDLE wait_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 				if (wait_event) {
@@ -1782,7 +1835,7 @@ bool Win32Backend::wait_for_completion(uint64_t p_fence_value, uint32_t p_timeou
 		}
 		{
 			std::lock_guard<std::mutex> lock(batch_mutex);
-			for (QueueState &queue : priority_queues) {
+			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { QueueState &queue = queue_at(queue_index);
 				if (queue.completion_fence == fence) {
 					queue.completed_fence_value = std::max(queue.completed_fence_value, completed_val);
 					break;
@@ -1810,7 +1863,7 @@ bool Win32Backend::wait_for_priority_completion(int p_priority, uint32_t p_timeo
 	uint64_t target_value = 0;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		const QueueState &queue = priority_queues[queue_index];
+		const QueueState &queue = queue_at(queue_index);
 		if (!queue.completion_fence || queue.completion_fence_value == 0) {
 			// Nothing was ever issued on this lane: there is nothing to wait for.
 			return true;
@@ -1851,7 +1904,7 @@ bool Win32Backend::wait_for_priority_completion(int p_priority, uint32_t p_timeo
 	}
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		QueueState &queue = priority_queues[queue_index];
+		QueueState &queue = queue_at(queue_index);
 		queue.completed_fence_value = std::max(queue.completed_fence_value, target_value);
 	}
 	return true;
@@ -1868,7 +1921,7 @@ void Win32Backend::poll_batch_status() {
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
 		for (std::vector<ZombieBatchSlot>::iterator it = zombie_slots.begin(); it != zombie_slots.end(); ) {
-			ID3D12Fence *fence = priority_queues[it->queue_index].completion_fence;
+			ID3D12Fence *fence = queue_at(it->queue_index).completion_fence;
 			if (!fence || fence->GetCompletedValue() >= it->fence_value) {
 				for (int r = 0; r < it->requests.size(); r++) {
 					if (it->requests[r].is_valid()) {
@@ -1892,8 +1945,8 @@ void Win32Backend::poll_batch_status() {
 				++it;
 			}
 		}
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-			QueueState &queue = priority_queues[queue_index];
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+			QueueState &queue = queue_at(queue_index);
 			for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; slot_index++) {
 				BatchSlot &slot = queue.batch_slots[slot_index];
 				if (!slot.submitted || slot.completion_ready || !queue.completion_fence || slot.fence_value == 0 ||
@@ -1922,7 +1975,7 @@ void Win32Backend::poll_batch_status() {
 			std::lock_guard<std::mutex> lock(batch_mutex);
 			for (const BatchMetadata &batch : completed_batches) {
 				BatchReport report;
-				complete_batch_slot(priority_queues[batch.queue_index], priority_queues[batch.queue_index].batch_slots[batch.slot_index], batch, report);
+				complete_batch_slot(queue_at(batch.queue_index), queue_at(batch.queue_index).batch_slots[batch.slot_index], batch, report);
 				if (report.error.present || !report.warnings.empty()) {
 					reports.push_back(report);
 				}
@@ -2213,7 +2266,7 @@ bool Win32Backend::poll_batch_status(QueueState &p_queue, BatchSlot &p_slot, int
 #ifdef _WIN32
 void Win32Backend::update_profiler_queue_depth_locked() {
 	int pending_request_count = 0;
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		for (const BatchSlot &slot : queue.batch_slots) {
 			if (!slot.completion_ready) {
 				pending_request_count += count_logical_requests(slot.requests);
@@ -2397,23 +2450,23 @@ struct LiveCompletionThreadScope {
 #endif
 
 void Win32Backend::completion_thread_func() {
-	constexpr int kSlotHandleCount = QUEUE_COUNT * BATCH_SLOT_COUNT;
+	const int slot_handle_count = active_queue_count * BATCH_SLOT_COUNT;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	LiveCompletionThreadScope live_scope;
 #endif
-	HANDLE wait_handles[kSlotHandleCount + QUEUE_COUNT + 1] = { completion_stop_event };
-	for (int i = 0; i < QUEUE_COUNT; i++) {
+	HANDLE wait_handles[ALL_QUEUE_COUNT * BATCH_SLOT_COUNT + ALL_QUEUE_COUNT + 1] = { completion_stop_event };
+	for (int i = 0; i < active_queue_count; i++) {
 		for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; slot_index++) {
-			wait_handles[1 + i * BATCH_SLOT_COUNT + slot_index] = priority_queues[i].batch_slots[slot_index].event;
+			wait_handles[1 + i * BATCH_SLOT_COUNT + slot_index] = queue_at(i).batch_slots[slot_index].event;
 		}
 		// One handle per queue. RetrieveErrorRecord is only legal once the SDK has
 		// signalled this event, so it is the sole drain trigger; without it a
 		// failure with no batch retiring would never be read at all.
-		wait_handles[1 + kSlotHandleCount + i] = priority_queues[i].error_event;
+		wait_handles[1 + slot_handle_count + i] = queue_at(i).error_event;
 	}
 	auto fail_pending_batches = [this](const String &p_message) {
 		for (BatchMetadata &batch : completion_queue) {
-			QueueState &queue = priority_queues[batch.queue_index];
+			QueueState &queue = queue_at(batch.queue_index);
 			BatchSlot &slot = queue.batch_slots[batch.slot_index];
 			for (int i = 0; i < slot.requests.size(); i++) {
 				if (slot.requests[i].is_valid()) {
@@ -2454,7 +2507,7 @@ void Win32Backend::completion_thread_func() {
 			}
 		}
 
-		DWORD wait_result = WaitForMultipleObjects(kSlotHandleCount + QUEUE_COUNT + 1, wait_handles, FALSE, 500);
+		DWORD wait_result = WaitForMultipleObjects(slot_handle_count + active_queue_count + 1, wait_handles, FALSE, 500);
 		if (wait_result == WAIT_TIMEOUT) {
 			// Auto-reset slot events can be missed when a stale signal belongs to a
 			// previous batch on the same slot. Poll the fences as a liveness backstop.
@@ -2466,17 +2519,17 @@ void Win32Backend::completion_thread_func() {
 			fail_pending_batches("DirectStorage backend shut down before batch completion.");
 			return;
 		}
-		if (wait_result < WAIT_OBJECT_0 + 1 || wait_result >= WAIT_OBJECT_0 + kSlotHandleCount + QUEUE_COUNT + 1) {
+		if (wait_result < WAIT_OBJECT_0 + 1 || wait_result >= WAIT_OBJECT_0 + slot_handle_count + active_queue_count + 1) {
 			std::lock_guard<std::mutex> lock(batch_mutex);
 			fail_pending_batches("DirectStorage batch completion wait failed.");
 			return;
 		}
 
 		const int signaled_index = static_cast<int>(wait_result - WAIT_OBJECT_0);
-		if (signaled_index > kSlotHandleCount) {
+		if (signaled_index > slot_handle_count) {
 			// Queue error event: drain it (the only legal read) and report after the
 			// lock this handler takes internally has been released.
-			handle_queue_error_event(signaled_index - kSlotHandleCount - 1);
+			handle_queue_error_event(signaled_index - slot_handle_count - 1);
 			continue;
 		}
 		int completed_handle_index = signaled_index - 1;
@@ -2490,7 +2543,7 @@ void Win32Backend::completion_thread_func() {
 				if (it->queue_index != completed_queue_index || it->slot_index != completed_slot_index) {
 					continue;
 				}
-				const QueueState &queue_state = priority_queues[it->queue_index];
+				const QueueState &queue_state = queue_at(it->queue_index);
 				const BatchSlot &slot_state = queue_state.batch_slots[it->slot_index];
 				// A stale slot event may outlive the batch that set it. Only retire a
 				// batch whose own fence has actually completed; otherwise leave it in
@@ -2508,14 +2561,14 @@ void Win32Backend::completion_thread_func() {
 			}
 			batch = *batch_it;
 			completion_queue.erase(batch_it);
-			BatchSlot &completed_slot = priority_queues[batch.queue_index].batch_slots[batch.slot_index];
+			BatchSlot &completed_slot = queue_at(batch.queue_index).batch_slots[batch.slot_index];
 			ResetEvent(completed_slot.event);
 		}
 
 		BatchReport report;
 		{
 			std::lock_guard<std::mutex> lock(batch_mutex);
-			complete_batch_slot(priority_queues[batch.queue_index], priority_queues[batch.queue_index].batch_slots[batch.slot_index], batch, report);
+			complete_batch_slot(queue_at(batch.queue_index), queue_at(batch.queue_index).batch_slots[batch.slot_index], batch, report);
 			batch_in_flight.store(has_in_flight_batches_locked());
 			update_profiler_queue_depth_locked();
 		}
@@ -3674,6 +3727,407 @@ String Win32Backend::get_name() const {
 	return "Win32DirectStorage";
 }
 
+int Win32Backend::get_zstd_support_tier() const {
+#ifdef _WIN32
+	if (!zstd_family_enabled.load(std::memory_order_acquire)) {
+		return 0;
+	}
+	IDStorageQueue3 *queue = zstd_priority_queues[DSRequest::PRIORITY_NORMAL].queue;
+	if (!queue) {
+		return 0;
+	}
+	const DSTORAGE_COMPRESSION_SUPPORT support =
+			queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD);
+	if ((support & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED) != 0) {
+		return 3;
+	}
+	if ((support & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK) != 0) {
+		return 2;
+	}
+	if ((support & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK) != 0) {
+		return 1;
+	}
+	return 0;
+#else
+	return 0;
+#endif
+}
+
+PackedStringArray Win32Backend::get_decompression_meta_commands() {
+	PackedStringArray result;
+#ifdef _WIN32
+	Microsoft::WRL::ComPtr<ID3D12Device> device = ds_win32_get_d3d12_device();
+	if (!device) {
+		return result;
+	}
+	Microsoft::WRL::ComPtr<ID3D12Device5> device5;
+	if (FAILED(device->QueryInterface(__uuidof(ID3D12Device5),
+				reinterpret_cast<void **>(device5.GetAddressOf()))) ||
+			!device5) {
+		return result;
+	}
+	UINT count = 0;
+	if (FAILED(device5->EnumerateMetaCommands(&count, nullptr)) || count == 0) {
+		return result;
+	}
+	std::vector<D3D12_META_COMMAND_DESC> descs(count);
+	if (FAILED(device5->EnumerateMetaCommands(&count, descs.data()))) {
+		return result;
+	}
+	for (UINT i = 0; i < count; i++) {
+		const GUID &id = descs[i].Id;
+		char guid[64];
+		snprintf(guid, sizeof(guid), "%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+				static_cast<unsigned long>(id.Data1),
+				static_cast<unsigned>(id.Data2),
+				static_cast<unsigned>(id.Data3),
+				static_cast<unsigned>(id.Data4[0]),
+				static_cast<unsigned>(id.Data4[1]),
+				static_cast<unsigned>(id.Data4[2]),
+				static_cast<unsigned>(id.Data4[3]),
+				static_cast<unsigned>(id.Data4[4]),
+				static_cast<unsigned>(id.Data4[5]),
+				static_cast<unsigned>(id.Data4[6]),
+				static_cast<unsigned>(id.Data4[7]));
+		const String name = descs[i].Name
+				? String::utf16(reinterpret_cast<const char16_t *>(descs[i].Name))
+				: String("<unnamed>");
+		result.push_back(String(guid) + " " + name);
+	}
+#endif
+	return result;
+}
+
+PackedStringArray Win32Backend::get_decompression_meta_command_parameters() {
+	PackedStringArray result;
+#ifdef _WIN32
+	Microsoft::WRL::ComPtr<ID3D12Device> device = ds_win32_get_d3d12_device();
+	if (!device) {
+		return result;
+	}
+	Microsoft::WRL::ComPtr<ID3D12Device5> device5;
+	if (FAILED(device->QueryInterface(__uuidof(ID3D12Device5),
+				reinterpret_cast<void **>(device5.GetAddressOf()))) ||
+			!device5) {
+		return result;
+	}
+	UINT count = 0;
+	if (FAILED(device5->EnumerateMetaCommands(&count, nullptr)) || count == 0) {
+		return result;
+	}
+	std::vector<D3D12_META_COMMAND_DESC> descs(count);
+	if (FAILED(device5->EnumerateMetaCommands(&count, descs.data()))) {
+		return result;
+	}
+
+	auto guid_to_string = [](const GUID &p_id) {
+		char buffer[64];
+		snprintf(buffer, sizeof(buffer), "%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+				static_cast<unsigned long>(p_id.Data1),
+				static_cast<unsigned>(p_id.Data2),
+				static_cast<unsigned>(p_id.Data3),
+				static_cast<unsigned>(p_id.Data4[0]),
+				static_cast<unsigned>(p_id.Data4[1]),
+				static_cast<unsigned>(p_id.Data4[2]),
+				static_cast<unsigned>(p_id.Data4[3]),
+				static_cast<unsigned>(p_id.Data4[4]),
+				static_cast<unsigned>(p_id.Data4[5]),
+				static_cast<unsigned>(p_id.Data4[6]),
+				static_cast<unsigned>(p_id.Data4[7]));
+		return String(buffer);
+	};
+
+	const char *stage_names[] = { "CREATION", "INITIALIZATION", "EXECUTION" };
+	const char *type_names[] = { "FLOAT", "UINT64", "GPU_VIRTUAL_ADDRESS",
+		"CPU_DESCRIPTOR_HANDLE", "GPU_DESCRIPTOR_HANDLE" };
+
+	for (UINT i = 0; i < count; i++) {
+		const String name = descs[i].Name
+				? String::utf16(reinterpret_cast<const char16_t *>(descs[i].Name))
+				: String("<unnamed>");
+		result.push_back(String("command ") + guid_to_string(descs[i].Id) + " " + name);
+		for (int stage = 0; stage < 3; stage++) {
+			UINT total_size = 0;
+			UINT param_count = 0;
+			if (FAILED(device5->EnumerateMetaCommandParameters(descs[i].Id,
+						static_cast<D3D12_META_COMMAND_PARAMETER_STAGE>(stage),
+						&total_size, &param_count, nullptr))) {
+				result.push_back(String("  ") + stage_names[stage] + " <query failed>");
+				continue;
+			}
+			result.push_back(String("  ") + stage_names[stage] + " struct_bytes=" +
+					String::num_int64(total_size) + " params=" + String::num_int64(param_count));
+			if (param_count == 0) {
+				continue;
+			}
+			std::vector<D3D12_META_COMMAND_PARAMETER_DESC> params(param_count);
+			if (FAILED(device5->EnumerateMetaCommandParameters(descs[i].Id,
+						static_cast<D3D12_META_COMMAND_PARAMETER_STAGE>(stage),
+						&total_size, &param_count, params.data()))) {
+				result.push_back(String("    <detail query failed>"));
+				continue;
+			}
+			for (UINT p = 0; p < param_count; p++) {
+				const D3D12_META_COMMAND_PARAMETER_DESC &param = params[p];
+				const String param_name = param.Name
+						? String::utf16(reinterpret_cast<const char16_t *>(param.Name))
+						: String("<unnamed>");
+				String flags;
+				if ((param.Flags & D3D12_META_COMMAND_PARAMETER_FLAG_INPUT) != 0) {
+					flags += "IN ";
+				}
+				if ((param.Flags & D3D12_META_COMMAND_PARAMETER_FLAG_OUTPUT) != 0) {
+					flags += "OUT";
+				}
+				const int type_index = static_cast<int>(param.Type);
+				const char *type_name = type_index >= 0 && type_index < 5
+						? type_names[type_index]
+						: "UNKNOWN";
+				result.push_back(String("    ") + param_name + " type=" + String(type_name) +
+						" flags=" + flags.strip_edges() + " state=" +
+						String::num_int64(static_cast<int>(param.RequiredResourceState)) +
+						" offset=" + String::num_int64(param.StructureOffset));
+			}
+		}
+	}
+#else
+	(void)0;
+#endif
+	return result;
+}
+
+PackedStringArray Win32Backend::probe_compression_support_matrix() {
+	PackedStringArray result;
+#ifdef _WIN32
+	Microsoft::WRL::ComPtr<ID3D12Device> device = ds_win32_get_d3d12_device();
+	if (!device) {
+		result.push_back("device=<unavailable>");
+		return result;
+	}
+
+	HMODULE core_module = GetModuleHandleW(L"dstoragecore.dll");
+	HMODULE dstorage_module = GetModuleHandleW(L"dstorage.dll");
+	bool release_core_module = false;
+	bool release_dstorage_module = false;
+	if (!core_module || !dstorage_module) {
+		const PackedStringArray search_dirs = get_runtime_search_dirs();
+		for (int i = 0; i < search_dirs.size(); i++) {
+			if (core_module && dstorage_module) {
+				break;
+			}
+			if (!core_module) {
+				core_module = load_runtime_module(search_dirs[i], "dstoragecore.dll");
+				release_core_module = core_module != nullptr;
+			}
+			if (!dstorage_module) {
+				dstorage_module = load_runtime_module(search_dirs[i], "dstorage.dll");
+				release_dstorage_module = dstorage_module != nullptr;
+			}
+		}
+	}
+	if (!dstorage_module) {
+		result.push_back("dstorage.dll=<unavailable>");
+		return result;
+	}
+
+	apply_dstorage_configuration();
+	using DStorageGetFactoryFunction = HRESULT(WINAPI *)(REFIID, void **);
+	DStorageGetFactoryFunction get_factory =
+			reinterpret_cast<DStorageGetFactoryFunction>(GetProcAddress(dstorage_module, "DStorageGetFactory"));
+	IDStorageFactory *factory = nullptr;
+	if (!get_factory ||
+			FAILED(get_factory(__uuidof(IDStorageFactory), reinterpret_cast<void **>(&factory))) ||
+			!factory) {
+		result.push_back("factory=<unavailable>");
+	} else {
+		auto decode = [](DSTORAGE_COMPRESSION_SUPPORT p_support) {
+			String text;
+			if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED) != 0) {
+				text += "GPU_OPTIMIZED ";
+			}
+			if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK) != 0) {
+				text += "GPU_FALLBACK ";
+			}
+			if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK) != 0) {
+				text += "CPU_FALLBACK ";
+			}
+			if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_USES_COMPUTE_QUEUE) != 0) {
+				text += "USES_COMPUTE_QUEUE ";
+			}
+			if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_USES_COPY_QUEUE) != 0) {
+				text += "USES_COPY_QUEUE ";
+			}
+			if (text.is_empty()) {
+				text = "NONE";
+			}
+			return text.strip_edges();
+		};
+
+		const struct {
+			const char *label;
+			DSTORAGE_COMPRESSION_FORMAT format;
+		} formats[] = {
+			{ "GDEFLATE", DSTORAGE_COMPRESSION_FORMAT_GDEFLATE },
+			{ "ZSTD", DSTORAGE_COMPRESSION_FORMAT_ZSTD },
+		};
+
+		// 1.1-era queue family. This is what a CreateQueue() caller gets, and it
+		// does not declare a compression format.
+		DSTORAGE_QUEUE_DESC queue_desc = {};
+		queue_desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+		queue_desc.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+		queue_desc.Priority = DSTORAGE_PRIORITY_NORMAL;
+		queue_desc.Name = "DSGDCompressionSupportProbe";
+		queue_desc.Device = device.Get();
+
+		IDStorageQueue1 *queue = nullptr;
+		IDStorageQueue2 *queue2 = nullptr;
+		if (SUCCEEDED(factory->CreateQueue(&queue_desc, __uuidof(IDStorageQueue1),
+					reinterpret_cast<void **>(&queue))) &&
+				queue) {
+			queue->QueryInterface(__uuidof(IDStorageQueue2), reinterpret_cast<void **>(&queue2));
+		}
+		if (!queue2) {
+			result.push_back("legacy_queue=<unavailable>");
+		} else {
+			for (const auto &format : formats) {
+				const DSTORAGE_COMPRESSION_SUPPORT support = queue2->GetCompressionSupport(format.format);
+				result.push_back(String("legacy_queue ") + format.label + " flags=0x" +
+						String::num_int64(static_cast<int64_t>(support), 16) + " [" +
+						decode(support) + "]");
+			}
+			queue2->Release();
+		}
+		if (queue) {
+			queue->Close();
+			queue->Release();
+		}
+
+		// 1.4 queue family: DSTORAGE_QUEUE_DESC1 declares the codec, and this is
+		// the only path that accepts Zstd requests.
+		IDStorageFactory1 *factory1 = nullptr;
+		factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(&factory1));
+		if (!factory1) {
+			result.push_back("factory1=<unavailable>");
+		} else {
+			for (const auto &format : formats) {
+				DSTORAGE_QUEUE_DESC1 desc1 = {};
+				desc1.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+				desc1.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+				desc1.Priority = DSTORAGE_PRIORITY_NORMAL;
+				desc1.Name = "DSGDCompressionSupportProbe1";
+				desc1.Device = device.Get();
+				desc1.CompressionFormat = format.format;
+				desc1.UsesGaclShuffleTransform = FALSE;
+
+				IDStorageQueue3 *queue3 = nullptr;
+				const HRESULT hr = factory1->CreateQueue1(&desc1, __uuidof(IDStorageQueue3),
+						reinterpret_cast<void **>(&queue3));
+				if (FAILED(hr) || !queue3) {
+					char code[16];
+					snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(hr));
+					result.push_back(String("queue1[") + format.label + "]=CREATE_FAIL " + code);
+					continue;
+				}
+				for (const auto &query : formats) {
+					const DSTORAGE_COMPRESSION_SUPPORT support =
+							queue3->GetCompressionSupport(query.format);
+					result.push_back(String("queue1[") + format.label + "] sees " +
+							query.label + " flags=0x" +
+							String::num_int64(static_cast<int64_t>(support), 16) + " [" +
+							decode(support) + "]");
+				}
+				queue3->Close();
+				queue3->Release();
+			}
+			factory1->Release();
+		}
+		factory->Release();
+	}
+
+	if (release_dstorage_module) {
+		release_runtime_module(dstorage_module);
+	}
+	if (release_core_module) {
+		FreeLibrary(core_module);
+	}
+#else
+	(void)0;
+#endif
+	return result;
+}
+
+PackedStringArray Win32Backend::probe_driver_decompression_formats() {
+	PackedStringArray result;
+#ifdef _WIN32
+	Microsoft::WRL::ComPtr<ID3D12Device> device = ds_win32_get_d3d12_device();
+	if (!device) {
+		result.push_back("device=<unavailable>");
+		return result;
+	}
+	Microsoft::WRL::ComPtr<ID3D12Device5> device5;
+	if (FAILED(device->QueryInterface(__uuidof(ID3D12Device5),
+				reinterpret_cast<void **>(device5.GetAddressOf()))) ||
+			!device5) {
+		result.push_back("device5=<unavailable>");
+		return result;
+	}
+
+	// The "Direct Storage" meta command this driver exposes. Creation takes
+	// {Version, Format, MaxStreams, Flags}; execution takes input/output/control/
+	// scratch/status buffer pairs plus StreamCount.
+	const GUID direct_storage_command = {
+		0x1BDDD090, 0xC47E, 0x459C, { 0x8F, 0x81, 0x42, 0xC9, 0xF9, 0x7A, 0x53, 0x08 }
+	};
+	struct CreationParameters {
+		uint64_t version;
+		uint64_t format;
+		uint64_t max_streams;
+		uint64_t flags;
+	};
+
+	// fmt values match DSTORAGE_COMPRESSION_FORMAT_*: 1 = GDeflate, 2 = Zstd.
+	// 0 (NONE) and 3 (unused) are negative controls: they must fail, otherwise a
+	// success below would not mean "this codec is supported".
+	const struct {
+		uint64_t version;
+		uint64_t format;
+		uint64_t max_streams;
+		const char *label;
+	} attempts[] = {
+		{ 1, 1, 0x2000, "GDEFLATE v1" },
+		{ 1, 2, 0x2000, "ZSTD v1" },
+		{ 0, 1, 0x2000, "GDEFLATE v0" },
+		{ 0, 2, 0x2000, "ZSTD v0" },
+		{ 1, 0, 0x2000, "NONE v1 (control)" },
+		{ 1, 3, 0x2000, "format 3 v1 (control)" },
+	};
+
+	for (const auto &attempt : attempts) {
+		CreationParameters params = {};
+		params.version = attempt.version;
+		params.format = attempt.format;
+		params.max_streams = attempt.max_streams;
+		params.flags = 0;
+		ID3D12MetaCommand *command = nullptr;
+		const HRESULT hr = device5->CreateMetaCommand(direct_storage_command, 0, &params,
+				sizeof(params), __uuidof(ID3D12MetaCommand),
+				reinterpret_cast<void **>(&command));
+		char code[16];
+		snprintf(code, sizeof(code), "0x%08lX", static_cast<unsigned long>(hr));
+		result.push_back(String(attempt.label) + " max_streams=0x" +
+				String::num_int64(static_cast<int64_t>(attempt.max_streams), 16) +
+				" -> " + (SUCCEEDED(hr) ? String("S_OK ") : String("FAIL ")) + code);
+		if (SUCCEEDED(hr) && command) {
+			command->Release();
+		}
+	}
+#else
+	(void)0;
+#endif
+	return result;
+}
+
 bool Win32Backend::initialize() {
 	return initialize("");
 }
@@ -3782,10 +4236,12 @@ bool Win32Backend::initialize(const String &p_path) {
 
 	active_batch_slot.store(0);
 	sync_batch_in_flight.store(false);
+	active_queue_count = QUEUE_COUNT;
+	zstd_family_enabled.store(false, std::memory_order_release);
 	// A fresh initialize() re-arms the one-shot teardown: the object is being
 	// brought back up, so the next shutdown() must do the work again.
 	shut_down_once.store(false, std::memory_order_release);
-	for (QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < ALL_QUEUE_COUNT; queue_index++) { QueueState &queue = queue_at(queue_index);
 		queue.completion_fence_value = 0;
 		queue.completed_fence_value = 0;
 		for (BatchSlot &slot : queue.batch_slots) {
@@ -3942,7 +4398,7 @@ bool Win32Backend::initialize(const String &p_path) {
 
 		step_name = "CreateQueue";
 		for (int i = 0; i < QUEUE_COUNT && SUCCEEDED(hr); i++) {
-			QueueState &queue = priority_queues[i];
+			QueueState &queue = queue_at(i);
 			queueDesc.Priority = i == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
 					i == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
 			queueDesc.Name = i == DSRequest::PRIORITY_LOW ? "DirectStorageLowPriorityQueue" :
@@ -3973,10 +4429,68 @@ bool Win32Backend::initialize(const String &p_path) {
 				}
 			}
 		}
+
+		// Optional DirectStorage 1.4 Zstd family. Created only when the runtime
+		// exposes IDStorageFactory1 and the project has not disabled it. A
+		// failure here must not fail the backend: NONE/GDeflate stay usable.
+		bool zstd_ready = false;
+		ProjectSettings *zstd_ps = ProjectSettings::get_singleton();
+		const bool enable_zstd_gpu = zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu", true)) : true;
+		if (enable_zstd_gpu) {
+			Microsoft::WRL::ComPtr<IDStorageFactory1> factory1;
+			if (SUCCEEDED(factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(factory1.GetAddressOf()))) && factory1) {
+				DSTORAGE_QUEUE_DESC1 zstd_desc = {};
+				zstd_desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+				zstd_desc.Capacity = capacity;
+				zstd_desc.Device = d3d12_device.Get();
+				zstd_desc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
+				zstd_desc.UsesGaclShuffleTransform = FALSE;
+				zstd_ready = true;
+				for (int i = 0; i < QUEUE_COUNT; i++) {
+					QueueState &queue = zstd_priority_queues[i];
+					zstd_desc.Priority = i == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
+							i == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
+					zstd_desc.Name = i == DSRequest::PRIORITY_LOW ? "DirectStorageZstdLowPriorityQueue" :
+							i == DSRequest::PRIORITY_HIGH ? "DirectStorageZstdHighPriorityQueue" : "DirectStorageZstdNormalPriorityQueue";
+					if (FAILED(d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&queue.completion_fence))) || !queue.completion_fence) {
+						zstd_ready = false;
+						break;
+					}
+					queue.completion_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+					for (BatchSlot &slot : queue.batch_slots) {
+						slot.event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+					}
+					if (!queue.completion_event || !queue.batch_slots[0].event || !queue.batch_slots[1].event) {
+						zstd_ready = false;
+						break;
+					}
+					IDStorageQueue4 *zstd_queue = nullptr;
+					const HRESULT zstd_hr = factory1->CreateQueue1(&zstd_desc, __uuidof(IDStorageQueue4), reinterpret_cast<void **>(&zstd_queue));
+					if (FAILED(zstd_hr) || !zstd_queue) {
+						UtilityFunctions::print("[DirectStorage] Zstd queue creation failed (HRESULT: 0x" + String::num_uint64(static_cast<uint32_t>(zstd_hr), 16) + "); continuing without GPU Zstd.");
+						zstd_ready = false;
+						break;
+					}
+					queue.queue = zstd_queue;
+					queue.error_event = queue.queue->GetErrorEvent();
+					if (queue.error_event == nullptr) {
+						UtilityFunctions::print("[DirectStorage] Zstd queue has no error event; continuing without GPU Zstd.");
+						zstd_ready = false;
+						break;
+					}
+				}
+			}
+		}
+		if (zstd_ready) {
+			active_queue_count = ALL_QUEUE_COUNT;
+			zstd_family_enabled.store(true, std::memory_order_release);
+		} else {
+			zstd_family_enabled.store(false, std::memory_order_release);
+		}
 	}
 
 	bool queues_ready = SUCCEEDED(hr);
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		queues_ready = queues_ready && queue.queue != nullptr && queue.completion_event != nullptr && queue.batch_slots[0].event != nullptr && queue.batch_slots[1].event != nullptr && queue.completion_fence != nullptr && queue.error_event != nullptr;
 	}
 	mark_stage(timings.queue_setup_usec);
@@ -4003,7 +4517,7 @@ bool Win32Backend::initialize(const String &p_path) {
 
 		DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
 		if (err_handler) {
-			for (const QueueState &queue : priority_queues) {
+			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 				err_handler->register_queue(queue.queue, this);
 			}
 		}
@@ -4084,12 +4598,12 @@ Dictionary Win32Backend::get_startup_timings() const {
 // drain has decided whether it needs to block: a value read before the wait is what the hardware
 // held when the drain started blocking, not what it held when the wait was satisfied.
 void Win32Backend::record_drain_watermarks(ID3D12Fence *const *p_fences) {
-	uint64_t completed_now[QUEUE_COUNT] = {};
-	for (int i = 0; i < QUEUE_COUNT; i++) {
+	uint64_t completed_now[ALL_QUEUE_COUNT] = {};
+	for (int i = 0; i < active_queue_count; i++) {
 		completed_now[i] = p_fences[i] ? p_fences[i]->GetCompletedValue() : 0;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	for (int i = 0; i < QUEUE_COUNT; i++) {
+	for (int i = 0; i < active_queue_count; i++) {
 		// max, not assignment: the completion thread may have recorded a newer value
 		// while this drain was waiting, and the counter must never move backwards.
 		// UINT64_MAX is "device removed", not a completed value; wait_for_completion()
@@ -4097,10 +4611,10 @@ void Win32Backend::record_drain_watermarks(ID3D12Fence *const *p_fences) {
 		if (completed_now[i] == UINT64_MAX) {
 			continue;
 		}
-		priority_queues[i].completed_fence_value = std::max(priority_queues[i].completed_fence_value, completed_now[i]);
+		queue_at(i).completed_fence_value = std::max(queue_at(i).completed_fence_value, completed_now[i]);
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-		debug_last_drain_completion[i] = priority_queues[i].completion_fence_value;
-		debug_last_drain_completed[i] = priority_queues[i].completed_fence_value;
+		debug_last_drain_completion[i] = queue_at(i).completion_fence_value;
+		debug_last_drain_completed[i] = queue_at(i).completed_fence_value;
 #endif
 	}
 }
@@ -4118,8 +4632,8 @@ bool Win32Backend::drain_all_queues(uint32_t p_timeout_ms) {
 		uint64_t target_value = 0;
 		HANDLE event = nullptr;
 	};
-	ID3D12Fence *fences[QUEUE_COUNT] = {};
-	DrainTarget targets[QUEUE_COUNT];
+	ID3D12Fence *fences[ALL_QUEUE_COUNT] = {};
+	DrainTarget targets[ALL_QUEUE_COUNT];
 	int target_count = 0;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
@@ -4132,8 +4646,8 @@ bool Win32Backend::drain_all_queues(uint32_t p_timeout_ms) {
 			drain_counter_access_hook();
 		}
 #endif
-		for (int i = 0; i < QUEUE_COUNT; i++) {
-			const QueueState &queue = priority_queues[i];
+		for (int i = 0; i < active_queue_count; i++) {
+			const QueueState &queue = queue_at(i);
 			fences[i] = queue.completion_fence;
 			if (queue.completion_fence && queue.completion_fence_value != 0 && queue.completion_event) {
 				targets[target_count++] = { i, queue.completion_fence, queue.completion_fence_value, queue.completion_event };
@@ -4144,7 +4658,7 @@ bool Win32Backend::drain_all_queues(uint32_t p_timeout_ms) {
 	// The fence queries, SetEventOnCompletion() and the wait stay outside
 	// batch_mutex: the wait can park for the whole drain budget, and holding the
 	// lock across it would stall every enqueue, submit and batch completion.
-	HANDLE wait_events[QUEUE_COUNT];
+	HANDLE wait_events[ALL_QUEUE_COUNT];
 	int event_count = 0;
 	bool arm_failed = false;
 	for (int i = 0; i < target_count; i++) {
@@ -4319,7 +4833,7 @@ void Win32Backend::shutdown() {
 		release_all_resource_guards();
 	}
 
-	for (QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < ALL_QUEUE_COUNT; queue_index++) { QueueState &queue = queue_at(queue_index);
 		for (BatchSlot &slot : queue.batch_slots) {
 			close_slot_files(slot);
 			{
@@ -4427,13 +4941,13 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		}
 		return false;
 	};
-	// DirectStorage 1.3 has no Zstd compression format. Fail closed before any
-	// other gate, including an uninitialized backend, so a Zstd payload can
-	// never fall through the binary GDEFLATE checks below and be staged as
-	// COMPRESSION_NONE.
-	if (p_request.is_valid() && p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+	// Zstd is only serviceable through the optional DirectStorage 1.4 queue
+	// family. Fail closed before any other gate so a Zstd payload can never
+	// fall through the binary GDEFLATE checks below and be staged as NONE.
+	if (p_request.is_valid() && p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD &&
+			!zstd_family_enabled.load(std::memory_order_acquire)) {
 		return reject(p_request,
-				"Win32Backend: COMPRESSION_ZSTD is unsupported by DirectStorage 1.3; use the software fallback backend or a DS 1.4 runtime.",
+				"Win32Backend: COMPRESSION_ZSTD requires DirectStorage 1.4 with an active Zstd queue; use the software fallback backend or a DS 1.4 runtime.",
 				EnqueueOutcome::TERMINAL);
 	}
 	if (!accepting_requests.load() || p_request.is_null() || !factory) {
@@ -4461,8 +4975,10 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		}
 		return false;
 	}
-	int queue_index = priority_to_queue_index(p_request->get_priority());
-	QueueState &queue = priority_queues[queue_index];
+	const int queue_priority = priority_to_queue_index(p_request->get_priority());
+	const bool zstd_request = p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD;
+	const int queue_index = queue_index_of(queue_priority, zstd_request);
+	QueueState &queue = queue_at(queue_index);
 	if (!queue.queue) {
 		return reject(p_request, "Win32Backend priority queue is not initialized.", EnqueueOutcome::TERMINAL);
 	}
@@ -4548,6 +5064,20 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		}
 	}
 
+	if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD &&
+			(has_row_region || p_request->get_destination_type() == DSRequest::DESTINATION_MEMORY ||
+					p_request->get_destination_type() == DSRequest::DESTINATION_GPU_BUFFER)) {
+		String zstd_error;
+		if (!validate_zstd_stream_size(p_request->get_file_path(), p_request->get_offset(),
+					src_size, uncompressed_size, zstd_error)) {
+			DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
+			if (err_handler) {
+				err_handler->report_error(zstd_error);
+			}
+			return reject(p_request, zstd_error, EnqueueOutcome::TERMINAL);
+		}
+	}
+
 	Vector<DSTexMipEntryV2> texture_mip_entries;
 	// Both codecs upload a GPU texture mip by mip from the container's padded
 	// footprints, so the mip table is required for NONE payloads too.
@@ -4597,9 +5127,12 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		// with a valid GDeflate tile-stream header whose uncompressed size matches
 		// the mip table (#0252 / #0257). Feeding raw NONE bytes to the GPU GDeflate
 		// compute shader spins the dispatch past the 2 s TDR threshold.
-		const DSCompressionFormat requested_format = (p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE)
-				? DSCompressionFormat::GDEFLATE
-				: DSCompressionFormat::NONE;
+		DSCompressionFormat requested_format = DSCompressionFormat::NONE;
+		if (p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE) {
+			requested_format = DSCompressionFormat::GDEFLATE;
+		} else if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+			requested_format = DSCompressionFormat::ZSTD;
+		}
 		if (requested_format != container_format) {
 			String codec_error = "Win32Backend: GPU texture request declared compression format " +
 					String::num_int64(static_cast<int64_t>(requested_format)) +
@@ -4633,6 +5166,20 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 						err_handler->report_error(stream_error);
 					}
 					return reject(p_request, stream_error, EnqueueOutcome::TERMINAL);
+				}
+			}
+		}
+		if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+			for (uint32_t mip_index = 0; mip_index < texture_subresource_count; mip_index++) {
+				const DSTexMipEntryV2 &mip_entry = texture_mip_entries[texture_first_subresource + mip_index];
+				String zstd_error;
+				if (!validate_zstd_stream_size(p_request->get_file_path(), mip_entry.offset,
+							mip_entry.compressed_size, mip_entry.uncompressed_size, zstd_error)) {
+					DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
+					if (err_handler) {
+						err_handler->report_error(zstd_error);
+					}
+					return reject(p_request, zstd_error, EnqueueOutcome::TERMINAL);
 				}
 			}
 		}
@@ -4741,8 +5288,8 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		if (!p_resource) {
 			return false;
 		}
-		for (int check_queue = 0; check_queue < QUEUE_COUNT; check_queue++) {
-			const QueueState &check_state = priority_queues[check_queue];
+		for (int check_queue = 0; check_queue < active_queue_count; check_queue++) {
+			const QueueState &check_state = queue_at(check_queue);
 			for (int check_slot = 0; check_slot < BATCH_SLOT_COUNT; check_slot++) {
 				const BatchSlot &check = check_state.batch_slots[check_slot];
 				if (&check == &slot || check.completion_ready) {
@@ -5002,9 +5549,19 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 			texture_row_region ? DSTORAGE_REQUEST_DESTINATION_TEXTURE_REGION :
 			gpu_texture_destination ? DSTORAGE_REQUEST_DESTINATION_MULTIPLE_SUBRESOURCES_RANGE :
 			DSTORAGE_REQUEST_DESTINATION_MEMORY;
-	request.Options.CompressionFormat = (p_child->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE)
-			? DSTORAGE_COMPRESSION_FORMAT_GDEFLATE
-			: DSTORAGE_COMPRESSION_FORMAT_NONE;
+	switch (p_child->get_compression_format()) {
+		case DSRequest::COMPRESSION_GDEFLATE:
+			request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_GDEFLATE;
+			break;
+		case DSRequest::COMPRESSION_ZSTD:
+			request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
+			break;
+		case DSRequest::COMPRESSION_NONE:
+		default:
+			request.Options.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_NONE;
+			break;
+	}
+	request.Options.GaclTransformType = DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE;
 
 	request.Source.File.Source = file;
 	request.Source.File.Offset = p_child->get_offset();
@@ -5364,21 +5921,21 @@ bool Win32Backend::submit_async() {
 	const bool pipelining = can_pipeline(queue_capacity);
 	int submit_slot_index = 0;
 	// Enqueue payload staged under batch_mutex and consumed after it is released.
-	std::vector<DSTORAGE_REQUEST> local_dstorage[QUEUE_COUNT];
-	bool enqueue_queue[QUEUE_COUNT] = { false };
+	std::vector<DSTORAGE_REQUEST> local_dstorage[ALL_QUEUE_COUNT];
+	bool enqueue_queue[ALL_QUEUE_COUNT] = { false };
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
 		submit_slot_index = active_batch_slot.load();
 		if (pipelining) {
 			bool target_busy = false;
-			for (const QueueState &queue : priority_queues) {
+			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 				const BatchSlot &target = queue.batch_slots[submit_slot_index];
 				target_busy = target_busy || target.submitted || target.closing || target.completion_ready;
 			}
 			if (target_busy) {
 				const int alternate = 1 - submit_slot_index;
 				bool alternate_free = true;
-				for (const QueueState &queue : priority_queues) {
+				for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 					const BatchSlot &slot = queue.batch_slots[alternate];
 					alternate_free = alternate_free && !slot.submitted && !slot.closing && !slot.completion_ready;
 				}
@@ -5393,7 +5950,7 @@ bool Win32Backend::submit_async() {
 		// states must count on the target slot. Two slots may now be in flight at
 		// once because each one's admission budget is halved; tiny queues that
 		// cannot be split keep the old all-slot serialization.
-		for (const QueueState &queue : priority_queues) {
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 			const BatchSlot &target = queue.batch_slots[submit_slot_index];
 			if (target.submitted || target.closing || target.completion_ready) {
 				return false;
@@ -5407,7 +5964,7 @@ bool Win32Backend::submit_async() {
 			}
 		}
 		bool has_work = false;
-		for (const QueueState &queue : priority_queues) {
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 			const BatchSlot &slot = queue.batch_slots[submit_slot_index];
 			if (slot.submitted || slot.closing || slot.completion_ready) {
 				return false;
@@ -5419,8 +5976,8 @@ bool Win32Backend::submit_async() {
 		if (!has_work) {
 			return true;
 		}
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-			QueueState &queue = priority_queues[queue_index];
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+			QueueState &queue = queue_at(queue_index);
 			BatchSlot &slot = queue.batch_slots[submit_slot_index];
 			slot.closing = true;
 			// Take the payload out of the slot while the lock is held. The loop
@@ -5454,11 +6011,11 @@ bool Win32Backend::submit_async() {
 	// Dispatch EnqueueRequest to DirectStorage outside batch_mutex to prevent
 	// queue back-pressure deadlocks with completion polling. The payload is the
 	// stack-local copy taken above, never the slot's own container.
-	for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
 		if (!enqueue_queue[queue_index] || local_dstorage[queue_index].empty()) {
 			continue;
 		}
-		priority_queues[queue_index].queue->EnqueueRequests(
+		queue_at(queue_index).queue->EnqueueRequests(
 				local_dstorage[queue_index].data(),
 				static_cast<UINT>(local_dstorage[queue_index].size()),
 				nullptr,
@@ -5469,8 +6026,8 @@ bool Win32Backend::submit_async() {
 	std::deque<BatchMetadata> submitted_batches;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-		QueueState &queue = priority_queues[queue_index];
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+		QueueState &queue = queue_at(queue_index);
 		BatchSlot &slot = queue.batch_slots[submit_slot_index];
 		slot.closing = false;
 		if (!queue.queue || slot.requests.size() == 0) {
@@ -5570,7 +6127,7 @@ bool Win32Backend::has_pending_results() {
 	poll_batch_status();
 	std::lock_guard<std::mutex> lock(batch_mutex);
 	int active_slot_index = active_batch_slot.load();
-	for (const QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 		if (queue.batch_slots[1 - active_slot_index].completion_ready || queue.batch_slots[active_slot_index].completion_ready) {
 			return true;
 		}
@@ -5586,7 +6143,7 @@ bool Win32Backend::collect_completed_batch(uint64_t &r_fence_value, int &r_compl
 	int active_slot_index = active_batch_slot.load();
 	for (int pass = 0; pass < 2; pass++) {
 		int slot_index = pass == 0 ? 1 - active_slot_index : active_slot_index;
-		for (QueueState &queue : priority_queues) {
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { QueueState &queue = queue_at(queue_index);
 			BatchSlot &slot = queue.batch_slots[slot_index];
 			if (!slot.completion_ready) {
 				continue;
@@ -5634,7 +6191,7 @@ void Win32Backend::submit_batch() {
 		sync_batch_in_flight.store(true);
 		submit_slot_index = active_batch_slot.load();
 		auto slot_is_available = [this](int p_slot_index) {
-			for (const QueueState &queue : priority_queues) {
+			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
 				const BatchSlot &slot = queue.batch_slots[p_slot_index];
 				if (slot.submitted || slot.completion_ready) {
 					return false;
@@ -5643,7 +6200,7 @@ void Win32Backend::submit_batch() {
 			return true;
 		};
 		auto reclaim_slot_if_completed = [this](int p_slot_index) {
-			for (QueueState &queue : priority_queues) {
+			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { QueueState &queue = queue_at(queue_index);
 				BatchSlot &slot = queue.batch_slots[p_slot_index];
 				if (!slot.submitted && slot.completion_ready) {
 					close_slot_files(slot);
@@ -5676,12 +6233,12 @@ void Win32Backend::submit_batch() {
 	}
 
 	// Enqueue payload staged under batch_mutex and consumed after it is released.
-	std::vector<DSTORAGE_REQUEST> local_dstorage[QUEUE_COUNT];
-	bool enqueue_queue[QUEUE_COUNT] = { false };
+	std::vector<DSTORAGE_REQUEST> local_dstorage[ALL_QUEUE_COUNT];
+	bool enqueue_queue[ALL_QUEUE_COUNT] = { false };
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-			QueueState &queue = priority_queues[queue_index];
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+			QueueState &queue = queue_at(queue_index);
 			BatchSlot &slot = queue.batch_slots[submit_slot_index];
 			slot.closing = true;
 			// Same contract as submit_async(): the payload leaves the slot while the
@@ -5709,11 +6266,11 @@ void Win32Backend::submit_batch() {
 	// Dispatch EnqueueRequest to DirectStorage outside batch_mutex to prevent
 	// queue back-pressure deadlocks with completion polling. The payload is the
 	// stack-local copy taken above, never the slot's own container.
-	for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
 		if (!enqueue_queue[queue_index] || local_dstorage[queue_index].empty()) {
 			continue;
 		}
-		priority_queues[queue_index].queue->EnqueueRequests(
+		queue_at(queue_index).queue->EnqueueRequests(
 				local_dstorage[queue_index].data(),
 				static_cast<UINT>(local_dstorage[queue_index].size()),
 				nullptr,
@@ -5724,8 +6281,8 @@ void Win32Backend::submit_batch() {
 	Vector<int> submitted_queues;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-			QueueState &queue = priority_queues[queue_index];
+		for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+			QueueState &queue = queue_at(queue_index);
 			BatchSlot &slot = queue.batch_slots[submit_slot_index];
 			slot.closing = false;
 			if (!queue.queue || !queue.completion_fence || slot.requests.size() == 0) {
@@ -5787,7 +6344,7 @@ void Win32Backend::submit_batch() {
 		bool completed = stop_signal.wait_for(lock, std::chrono::milliseconds(sync_timeout_ms), [this, submit_slot_index, &submitted_queues]() {
 			for (int i = 0; i < submitted_queues.size(); i++) {
 				int q_idx = submitted_queues[i];
-				const BatchSlot &slot = priority_queues[q_idx].batch_slots[submit_slot_index];
+				const BatchSlot &slot = queue_at(q_idx).batch_slots[submit_slot_index];
 				if (slot.submitted || !slot.completion_ready) {
 					return false;
 				}
@@ -5798,7 +6355,7 @@ void Win32Backend::submit_batch() {
 		if (completed) {
 			for (int i = 0; i < submitted_queues.size(); i++) {
 				int q_idx = submitted_queues[i];
-				BatchSlot &slot = priority_queues[q_idx].batch_slots[submit_slot_index];
+				BatchSlot &slot = queue_at(q_idx).batch_slots[submit_slot_index];
 				slot.requests.clear();
 				slot.request_names.clear();
 				slot.request_name_map.clear();
@@ -5825,7 +6382,7 @@ void Win32Backend::submit_batch() {
 			}
 			for (int i = 0; i < submitted_queues.size(); i++) {
 				int q_idx = submitted_queues[i];
-				BatchSlot &slot = priority_queues[q_idx].batch_slots[submit_slot_index];
+				BatchSlot &slot = queue_at(q_idx).batch_slots[submit_slot_index];
 				slot.is_sync_submission = false;
 				if (slot.submitted || !slot.completion_ready) {
 					std::unordered_set<uint64_t> tags;
@@ -5836,9 +6393,9 @@ void Win32Backend::submit_batch() {
 							slot.requests[r]->set_error_message("Batch submission timed out.");
 						}
 					}
-					if (priority_queues[q_idx].queue) {
+					if (queue_at(q_idx).queue) {
 						for (uint64_t tag : tags) {
-							priority_queues[q_idx].queue->CancelRequestsWithTag(UINT64_MAX, tag);
+							queue_at(q_idx).queue->CancelRequestsWithTag(UINT64_MAX, tag);
 						}
 					}
 					ZombieBatchSlot zombie;
@@ -5884,7 +6441,7 @@ void Win32Backend::submit_batch() {
 void Win32Backend::cancel_requests_with_tag(uint64_t p_tag) {
 #ifdef _WIN32
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	for (QueueState &queue : priority_queues) {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { QueueState &queue = queue_at(queue_index);
 		if (queue.queue) {
 			queue.queue->CancelRequestsWithTag(UINT64_MAX, p_tag);
 		}
@@ -5982,8 +6539,8 @@ bool Win32Backend::is_resource_in_flight(const RID &p_rid) const {
 	//   - submitted : the historical case, DMA is on the hardware queue.
 	// Zombie batches (synchronous flush timed out, hardware still running) are not
 	// in any slot at all, so they are scanned separately below.
-	for (int q = 0; q < QUEUE_COUNT; q++) {
-		const QueueState &queue = priority_queues[q];
+	for (int q = 0; q < active_queue_count; q++) {
+		const QueueState &queue = queue_at(q);
 		for (int s = 0; s < BATCH_SLOT_COUNT; s++) {
 			const BatchSlot &slot = queue.batch_slots[s];
 			if (slot.completion_ready) {
@@ -6023,8 +6580,8 @@ void Win32Backend::_debug_zombify_active_batch_for_testing() {
 	// dsgd_extension/sync_flush_timeout_ms cannot produce on demand (it is clamped
 	// to [500, 10000]). Never bound in _bind_methods().
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	for (int queue_index = 0; queue_index < QUEUE_COUNT; queue_index++) {
-		QueueState &queue = priority_queues[queue_index];
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+		QueueState &queue = queue_at(queue_index);
 		for (int slot_index = 0; slot_index < BATCH_SLOT_COUNT; slot_index++) {
 			BatchSlot &slot = queue.batch_slots[slot_index];
 			if (!slot.submitted || slot.requests.is_empty()) {
@@ -6083,11 +6640,11 @@ void Win32Backend::_debug_set_queue_fence_counters_for_testing(int p_queue_index
 	// every queue whose completion_fence_value is non-zero, and a pinned value the
 	// real fence never reaches would burn that drain budget.
 	// Never bound in _bind_methods().
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT) {
 		return;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	QueueState &queue = priority_queues[p_queue_index];
+	QueueState &queue = queue_at(p_queue_index);
 	queue.completion_fence_value = p_completion_value;
 	queue.completed_fence_value = MIN(p_completed_value, p_completion_value);
 #endif
@@ -6114,7 +6671,7 @@ void Win32Backend::_debug_get_last_drain_counters_for_testing(int p_queue_index,
 	// shutdown() zeroes the live counters, so this is the only post-drain observer.
 	// Never bound in _bind_methods().
 #ifdef _WIN32
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT) {
 		return;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
@@ -6131,11 +6688,11 @@ void *Win32Backend::_debug_get_queue_completion_fence_for_testing(int p_queue_in
 	// Test-only seam. One queue's completion fence, so a test can drive it to a
 	// value the GPU has not reached on its own. Never bound in _bind_methods().
 #ifdef _WIN32
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT) {
 		return nullptr;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	return priority_queues[p_queue_index].completion_fence;
+	return queue_at(p_queue_index).completion_fence;
 #else
 	(void)p_queue_index;
 	return nullptr;
@@ -6157,9 +6714,9 @@ int Win32Backend::_debug_pending_enqueue_count() const {
 	// the hook, and 0 is exactly the state the fix guarantees - the payload is
 	// owned by the submitting stack frame, not by any slot.
 	int pending = 0;
-	for (int q = 0; q < QUEUE_COUNT; q++) {
+	for (int q = 0; q < active_queue_count; q++) {
 		for (int s = 0; s < BATCH_SLOT_COUNT; s++) {
-			pending = std::max(pending, static_cast<int>(priority_queues[q].batch_slots[s].dstorage_requests.size()));
+			pending = std::max(pending, static_cast<int>(queue_at(q).batch_slots[s].dstorage_requests.size()));
 		}
 	}
 	return pending;
@@ -6270,7 +6827,7 @@ void Win32Backend::_debug_inject_queue_error_for_testing(int p_queue_index, cons
 	// reporting half is exercised while only the SDK read is bypassed. Naming a
 	// staged request routes the record exactly like a real one (by name, to the
 	// slot that holds it); without a name it lands on the first completing slot.
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT) {
 		return;
 	}
 	QueueErrorInfo injected;
@@ -6281,7 +6838,7 @@ void Win32Backend::_debug_inject_queue_error_for_testing(int p_queue_index, cons
 	QueueErrorInfo immediate;
 	{
 		std::lock_guard<std::mutex> lock(batch_mutex);
-		stash_queue_error_locked(priority_queues[p_queue_index], injected, &immediate);
+		stash_queue_error_locked(queue_at(p_queue_index), injected, &immediate);
 	}
 	report_queue_error(immediate);
 #else
@@ -6323,12 +6880,12 @@ String Win32Backend::_debug_render_queue_error_attributed_twice_for_testing(cons
 
 void Win32Backend::_debug_mark_queue_slots_submitted_for_testing(int p_queue_index) {
 #ifdef _WIN32
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT) {
 		return;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
 	for (int i = 0; i < BATCH_SLOT_COUNT; ++i) {
-		priority_queues[p_queue_index].batch_slots[i].submitted = true;
+		queue_at(p_queue_index).batch_slots[i].submitted = true;
 	}
 #endif
 }
@@ -6339,11 +6896,11 @@ PackedStringArray Win32Backend::_debug_staged_request_names_for_testing(int p_qu
 	// Test-only seam, never bound in _bind_methods(). Reads the slot's staging
 	// order so a test can name a real staged request in an injected record
 	// without touching the slot's containers.
-	if (p_queue_index < 0 || p_queue_index >= QUEUE_COUNT || p_slot_index < 0 || p_slot_index >= BATCH_SLOT_COUNT) {
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT || p_slot_index < 0 || p_slot_index >= BATCH_SLOT_COUNT) {
 		return names;
 	}
 	std::lock_guard<std::mutex> lock(batch_mutex);
-	const std::vector<std::string> &staged = priority_queues[p_queue_index].batch_slots[p_slot_index].request_names;
+	const std::vector<std::string> &staged = queue_at(p_queue_index).batch_slots[p_slot_index].request_names;
 	for (size_t i = 0; i < staged.size(); i++) {
 		names.push_back(String(staged[i].c_str()));
 	}

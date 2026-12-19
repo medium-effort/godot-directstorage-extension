@@ -490,3 +490,13 @@
 // ForceFileBuffering was enabled without disabling BypassIO.
 //
 #define E_DSTORAGE_FILEBUFFERING_REQUIRES_DISABLED_BYPASSIO ((HRESULT)0x89240041L)
+
+//
+// MessageId: E_DSTORAGE_SCRATCH_BUFFER_TOO_SMALL
+//
+// MessageText:
+//
+// The scratch buffer given to the driver is too small
+// to decompress buffers successfully.
+//
+#define E_DSTORAGE_SCRATCH_BUFFER_TOO_SMALL ((HRESULT)0x89240042L)

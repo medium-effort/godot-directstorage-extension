@@ -665,6 +665,15 @@ int DSContext::get_gpu_decompression_support_tier() const {
 	return 0;
 }
 
+int DSContext::get_zstd_support_tier() const {
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	if (!initialized.load(std::memory_order_acquire) ||
+			shut_down.load(std::memory_order_acquire) || !active_backend) {
+		return 0;
+	}
+	return active_backend->get_zstd_support_tier();
+}
+
 String DSContext::get_gpu_decompression_queue_type() const {
 #ifdef _WIN32
 	if (!is_d3d12_backend()) {

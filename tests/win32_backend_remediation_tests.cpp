@@ -333,9 +333,10 @@ GDEX_TEST_T(win32_remediation, uninitialized_backend_contracts, TAG_UNIT) {
 #endif
 }
 
-// DirectStorage 1.3 has no Zstd format. The guard must win over every other
-// refusal path, including an uninitialized backend, so a Zstd payload can never
-// fall through the binary GDEFLATE checks and be staged as COMPRESSION_NONE.
+// Zstd is only serviceable through the optional DirectStorage 1.4 queue
+// family. The guard must win over every other refusal path, including an
+// uninitialized backend, so a Zstd payload can never fall through the binary
+// GDEFLATE checks and be staged as COMPRESSION_NONE.
 GDEX_TEST_T(win32_remediation, zstd_request_fails_closed, TAG_UNIT) {
 #ifdef _WIN32
     godot::Win32Backend *backend = memnew(godot::Win32Backend);
@@ -352,7 +353,7 @@ GDEX_TEST_T(win32_remediation, zstd_request_fails_closed, TAG_UNIT) {
             static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::TERMINAL));
     GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
             static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
-    GDEX_EXPECT_TRUE(req->get_error_message().find("COMPRESSION_ZSTD is unsupported") != -1);
+    GDEX_EXPECT_TRUE(req->get_error_message().find("COMPRESSION_ZSTD requires DirectStorage 1.4") != -1);
 #else
     (void)ctx;
     GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");

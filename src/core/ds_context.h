@@ -416,6 +416,9 @@ public:
 	void set_prefer_gpu(bool p_prefer_gpu);
 	bool get_prefer_gpu() const;
 	int get_gpu_decompression_support_tier() const;
+	// C++-only: Zstd queue-family support tier. 0 = absent/unsupported,
+	// 1 = CPU fallback, 2 = GPU fallback, 3 = GPU optimized.
+	int get_zstd_support_tier() const;
 	String get_gpu_decompression_queue_type() const;
 	bool is_gpu_decompression_optimized() const;
 	// DXGI identity of the exact D3D12 adapter Godot runs on (matched by

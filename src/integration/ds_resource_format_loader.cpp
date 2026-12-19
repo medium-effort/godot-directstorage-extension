@@ -98,6 +98,26 @@ LoaderArchiveResolution &loader_archive_resolution() {
 	return s;
 }
 
+// Which codecs the loader may hand to the DirectStorage GPU path.
+//
+// GDeflate and uncompressed payloads have always been eligible. Zstd is gated
+// behind dsgd_extension/loader_zstd_gpu (default false) because its GPU path is
+// not uniformly a win: on an adapter without a driver Zstd meta command the
+// runtime runs its built-in compute-shader fallback, which is measurably slower
+// than the GDeflate driver path. With the setting off, a Zstd payload is decoded
+// by libzstd on the CPU exactly as before.
+bool loader_gpu_codec_allowed(int p_compression_format) {
+	const bool built_in = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
+			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	if (built_in) {
+		return true;
+	}
+	if (p_compression_format != static_cast<int>(DSCompressionFormat::ZSTD)) {
+		return false;
+	}
+	return static_cast<bool>(dsgd_settings::get_setting("loader_zstd_gpu", "loader_zstd_gpu", false));
+}
+
 } // namespace
 
 void DSResourceFormatLoader::_bind_methods() {
@@ -610,8 +630,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	// set_enabled(false).
 
 	bool can_attempt_gpu = false;
-	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
-			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format);
 	// Every outcome is recorded. The availability flags in
 	// get_capability_report() cannot tell "GPU path configured" from "GPU path
 	// taken", and a threaded load falls back with print_verbose only.
@@ -1229,8 +1248,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	// (texture_rd.cpp: ERR_FAIL_COND(tf.array_layers <= 1)), and silently returns
 	// a wrapper with no RID. One-slice atlases must take the CPU Texture2DArray
 	// path instead, even though the container is explicitly a 2D_ARRAY.
-	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
-			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
+	const bool gpu_codec_ok = loader_gpu_codec_allowed(p_compression_format);
 	const GpuSourceGate source_gate = _check_gpu_source(p_file_path, p_use_sub_threads);
 	const bool can_attempt_gpu = gpu_active && ds_ctx->get_prefer_gpu() && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
 			source_gate.ok() && rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&

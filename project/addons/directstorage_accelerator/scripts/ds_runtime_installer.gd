@@ -75,12 +75,18 @@ const RUNTIME_FILES := [
 ##
 ## FALLBACK_VERSIONS keeps the baseline installable when that file is missing,
 ## unreadable or partially synced: a stripped copy of the addon must still be
-## able to fetch 1.3.0. These are the same values as the manifest's baseline
+## able to fetch 1.4.0. These are the same values as the manifest's baseline
 ## entry, and tools/check_runtime_versions.ps1 fails the build when the two
 ## drift apart.
 const VERSIONS_MANIFEST_PATH: String = "res://addons/directstorage_accelerator/runtime_versions.json"
 
 const FALLBACK_VERSIONS: Dictionary = {
+	"1.4.0": {
+		"url": "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.4.0/microsoft.direct3d.directstorage.1.4.0.nupkg",
+		"sha512": "lAXI2eA/kkQoZp+jbDQymp4WKiCpuhv7q4MckzYnAdo+j8lmqIIfeGVdHjUsDGQW8HoNWPjiOllUlXCI05BQYw==",
+		"size": 4521454,
+		"preview": false,
+	},
 	"1.3.0": {
 		"url": "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.3.0/microsoft.direct3d.directstorage.1.3.0.nupkg",
 		"sha512": "WJqDGU6eBWVFI7nKEEAZgtI126qZHIU1gH1bn4Udh3KBQX15oCEPd7RsD2URT4BfShLwS3vbPeigD+IMeN73kQ==",

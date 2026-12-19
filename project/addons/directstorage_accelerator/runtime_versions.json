@@ -4,13 +4,13 @@
     "sha512": "WJqDGU6eBWVFI7nKEEAZgtI126qZHIU1gH1bn4Udh3KBQX15oCEPd7RsD2URT4BfShLwS3vbPeigD+IMeN73kQ==",
     "size": 2816824,
     "preview": false,
-    "import_lib": true
+    "import_lib": false
   },
   "1.4.0": {
     "url": "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.directstorage/1.4.0/microsoft.direct3d.directstorage.1.4.0.nupkg",
     "sha512": "lAXI2eA/kkQoZp+jbDQymp4WKiCpuhv7q4MckzYnAdo+j8lmqIIfeGVdHjUsDGQW8HoNWPjiOllUlXCI05BQYw==",
     "size": 4521454,
     "preview": false,
-    "import_lib": false
+    "import_lib": true
   }
 }

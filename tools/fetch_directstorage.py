@@ -35,7 +35,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-DEFAULT_VERSION = "1.3.0"
+DEFAULT_VERSION = "1.4.0"
 
 # The source checkout keeps the addon under project/; a game or benchmark
 # checkout keeps it at the repository root.

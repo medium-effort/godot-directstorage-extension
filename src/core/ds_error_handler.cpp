@@ -253,6 +253,8 @@ String DSErrorHandler::describe_hresult(uint32_t p_hresult) {
 			return "A GPU memory destination request was enqueued into a queue created without a D3D device, or destination type is unknown.";
 		case 0x89240041U:
 			return "DirectStorage ForceFileBuffering was enabled without disabling BypassIO.";
+		case 0x89240042U:
+			return "The DirectStorage scratch buffer is too small to decompress the request.";
 		default:
 			break;
 	}

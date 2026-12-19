@@ -2762,34 +2762,82 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	}
 	file->close();
 
-	// Repack the decoded footprints into the requested codec. The container has
-	// one codec word, so the shrink decision is per file: if any Zstd frame is
-	// not smaller than its footprint, fall the whole file back to NONE.
-	std::vector<PackedByteArray> payloads(mip_footprints);
+	// Repack the decoded footprints into the requested codec. Zstd is emitted as
+	// one independent frame per row-aligned chunk of about 256 KiB: DirectStorage
+	// treats one request as one GPU unit, so a whole-mip frame both risks the
+	// staging buffer on large textures and loses GPU parallelism. GDeflate and
+	// NONE keep the historical one-payload-per-mip shape.
+	std::vector<std::vector<PackedByteArray>> chunk_payloads(total_subresources_u32);
+	std::vector<std::vector<uint32_t>> chunk_uncompressed_sizes(total_subresources_u32);
 	int out_format = p_format;
 	uint64_t total_compressed = 0;
+	bool any_chunked = false;
+
+	auto emit_uncompressed_mips = [&]() {
+		out_format = static_cast<int>(DSCompressionFormat::NONE);
+		chunk_payloads.clear();
+		chunk_payloads.resize(total_subresources_u32);
+		chunk_uncompressed_sizes.clear();
+		chunk_uncompressed_sizes.resize(total_subresources_u32);
+		for (uint32_t m = 0; m < total_subresources_u32; ++m) {
+			chunk_payloads[m].push_back(mip_footprints[m]);
+			chunk_uncompressed_sizes[m].push_back(static_cast<uint32_t>(mip_footprints[m].size()));
+		}
+	};
+
 	if (target_zstd) {
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 		bool all_shrink = true;
+		const int zstd_level = std::clamp(p_level, 1, 19);
+		const int godot_format = static_cast<int>(rd_format_to_godot_format(static_cast<int>(pixel_format)));
+		const bool block_format = godot_format != static_cast<int>(Image::FORMAT_MAX) &&
+				dstex_is_block_format(godot_format);
 		for (uint32_t m = 0; m < total_subresources_u32; ++m) {
-			PackedByteArray frame;
-			const Error err = zstd_codec::compress(mip_footprints[m].ptr(),
-					static_cast<size_t>(mip_footprints[m].size()), p_level, frame);
-			if (err != OK || frame.size() <= 0 || frame.size() >= mip_footprints[m].size()) {
+			const PackedByteArray &mip = mip_footprints[m];
+			const uint32_t pitch = static_cast<uint32_t>(src_mip_pitches[m]);
+			if (pitch == 0 || mip.size() <= 0 ||
+					static_cast<uint64_t>(mip.size()) % static_cast<uint64_t>(pitch) != 0) {
 				all_shrink = false;
 				break;
 			}
-			payloads[m] = std::move(frame);
+			const uint32_t rows = static_cast<uint32_t>(static_cast<uint64_t>(mip.size()) / pitch);
+			uint32_t rows_per_chunk = static_cast<uint32_t>(std::max<uint64_t>(1, (256ULL * 1024ULL) / pitch));
+			if (block_format) {
+				rows_per_chunk -= rows_per_chunk % 4U;
+				if (rows_per_chunk == 0) {
+					rows_per_chunk = 4;
+				}
+			}
+			if (rows_per_chunk >= rows) {
+				rows_per_chunk = rows;
+			}
+			for (uint32_t row = 0; row < rows; row += rows_per_chunk) {
+				const uint32_t chunk_rows = std::min(rows_per_chunk, rows - row);
+				const uint32_t chunk_bytes = chunk_rows * pitch;
+				PackedByteArray slice;
+				slice.resize(chunk_bytes);
+				memcpy(slice.ptrw(), mip.ptr() + static_cast<int64_t>(row) * pitch, chunk_bytes);
+				PackedByteArray frame;
+				const Error err = zstd_codec::compress(reinterpret_cast<const uint8_t *>(slice.ptr()),
+						static_cast<size_t>(slice.size()), zstd_level, frame);
+				if (err != OK || frame.size() <= 0 || frame.size() >= slice.size()) {
+					all_shrink = false;
+					break;
+				}
+				chunk_payloads[m].push_back(std::move(frame));
+				chunk_uncompressed_sizes[m].push_back(chunk_bytes);
+			}
+			if (!all_shrink) {
+				break;
+			}
 		}
 		if (all_shrink) {
 			out_format = static_cast<int>(DSCompressionFormat::ZSTD);
 		} else {
-			out_format = static_cast<int>(DSCompressionFormat::NONE);
-			payloads = mip_footprints;
+			emit_uncompressed_mips();
 		}
 #else
-		out_format = static_cast<int>(DSCompressionFormat::NONE);
-		payloads = mip_footprints;
+		emit_uncompressed_mips();
 #endif
 	} else if (target_gdeflate) {
 		Ref<GDeflateCompressor> encoder;
@@ -2802,40 +2850,76 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 				all_shrink = false;
 				break;
 			}
-			payloads[m] = frame;
+			chunk_payloads[m].push_back(frame);
+			chunk_uncompressed_sizes[m].push_back(static_cast<uint32_t>(mip_footprints[m].size()));
 		}
 		if (all_shrink) {
 			out_format = static_cast<int>(DSCompressionFormat::GDEFLATE);
 		} else {
-			out_format = static_cast<int>(DSCompressionFormat::NONE);
-			payloads = mip_footprints;
+			emit_uncompressed_mips();
 		}
+	} else {
+		emit_uncompressed_mips();
 	}
 	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
-		const uint64_t payload_size = static_cast<uint64_t>(payloads[m].size());
-		if (payload_size > DSTEX_MAX_TOTAL_BYTES - total_compressed) {
-			UtilityFunctions::push_error("DSTex: Repacked payload exceeds the container limit: ", p_src_path);
-			return PackedByteArray();
+		for (size_t c = 0; c < chunk_payloads[m].size(); ++c) {
+			const uint64_t payload_size = static_cast<uint64_t>(chunk_payloads[m][c].size());
+			if (payload_size > DSTEX_MAX_TOTAL_BYTES - total_compressed) {
+				UtilityFunctions::push_error("DSTex: Repacked payload exceeds the container limit: ", p_src_path);
+				return PackedByteArray();
+			}
+			total_compressed += payload_size;
 		}
-		total_compressed += payload_size;
+		if (chunk_payloads[m].size() > 1) {
+			any_chunked = true;
+		}
 	}
 
-	uint64_t data_offset = sizeof(DSTexHeaderV3) + (sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(total_subresources_u32));
+	uint64_t chunk_table_bytes = 0;
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
+		if (chunk_payloads[m].size() > 1) {
+			const uint64_t entries_bytes = static_cast<uint64_t>(chunk_payloads[m].size()) * sizeof(DSChunkEntry);
+			if (chunk_table_bytes > std::numeric_limits<uint64_t>::max() - entries_bytes) {
+				return PackedByteArray();
+			}
+			chunk_table_bytes += entries_bytes;
+		}
+	}
+	uint64_t data_offset = sizeof(DSTexHeaderV3) +
+			(sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(total_subresources_u32)) + chunk_table_bytes;
 	if (!align_up(data_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, data_offset)) {
 		return PackedByteArray();
 	}
 	std::vector<DSTexMipEntryV2> mip_entries(total_subresources_u32);
+	std::vector<std::vector<DSChunkEntry>> chunk_entries(total_subresources_u32);
 	uint64_t running_offset = data_offset;
 	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
 		if (!align_up(running_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, running_offset)) {
 			return PackedByteArray();
 		}
-		mip_entries[m].offset = running_offset;
-		mip_entries[m].compressed_size = static_cast<uint32_t>(payloads[m].size());
-		mip_entries[m].uncompressed_size = static_cast<uint32_t>(mip_footprints[m].size());
-		mip_entries[m].row_pitch = static_cast<uint32_t>(src_mip_pitches[m]);
-		mip_entries[m].chunk_count = 1;
-		running_offset += static_cast<uint64_t>(payloads[m].size());
+		DSTexMipEntryV2 entry{};
+		entry.offset = running_offset;
+		entry.uncompressed_size = static_cast<uint32_t>(mip_footprints[m].size());
+		entry.row_pitch = static_cast<uint32_t>(src_mip_pitches[m]);
+		entry.chunk_count = static_cast<uint32_t>(chunk_payloads[m].size());
+		uint64_t mip_compressed = 0;
+		for (size_t c = 0; c < chunk_payloads[m].size(); ++c) {
+			if (c > 0 && !align_up(running_offset, 8, running_offset)) {
+				return PackedByteArray();
+			}
+			DSChunkEntry chunk{};
+			chunk.offset = running_offset;
+			chunk.compressed_size = static_cast<uint32_t>(chunk_payloads[m][c].size());
+			chunk.uncompressed_size = chunk_uncompressed_sizes[m][c];
+			chunk_entries[m].push_back(chunk);
+			mip_compressed += chunk.compressed_size;
+			running_offset += chunk.compressed_size;
+		}
+		if (mip_compressed > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+			return PackedByteArray();
+		}
+		entry.compressed_size = static_cast<uint32_t>(mip_compressed);
+		mip_entries[m] = entry;
 	}
 
 	DSTexHeader out_hdr{};
@@ -2848,7 +2932,9 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	out_hdr.mip_count = mip_count;
 	out_hdr.original_size = footprint_total;
 	out_hdr.compressed_size = total_compressed;
-	out_hdr.reserved = static_cast<uint64_t>(out_format) | (source_layered ? DSTEX_CAP_LAYERED : 0ULL);
+	out_hdr.reserved = static_cast<uint64_t>(out_format) |
+			(any_chunked ? DSTEX_CAP_CHUNKED : 0ULL) |
+			(source_layered ? DSTEX_CAP_LAYERED : 0ULL);
 
 	DSTexHeaderV3Ext out_ext{};
 	out_ext.logical_width = (logical_width != width || logical_height != height) ? logical_width : 0;
@@ -2863,8 +2949,21 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 	memcpy(dst, &out_hdr, sizeof(DSTexHeader));
 	memcpy(dst + sizeof(DSTexHeader), &out_ext, sizeof(DSTexHeaderV3Ext));
 	memcpy(dst + sizeof(DSTexHeaderV3), mip_entries.data(), sizeof(DSTexMipEntryV2) * total_subresources_u32);
+	uint64_t chunk_table_cursor = sizeof(DSTexHeaderV3) +
+			sizeof(DSTexMipEntryV2) * static_cast<uint64_t>(total_subresources_u32);
 	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
-		memcpy(dst + mip_entries[m].offset, payloads[m].ptr(), static_cast<size_t>(payloads[m].size()));
+		if (chunk_entries[m].size() <= 1) {
+			continue;
+		}
+		memcpy(dst + chunk_table_cursor, chunk_entries[m].data(),
+				sizeof(DSChunkEntry) * chunk_entries[m].size());
+		chunk_table_cursor += sizeof(DSChunkEntry) * chunk_entries[m].size();
+	}
+	for (uint32_t m = 0; m < total_subresources_u32; ++m) {
+		for (size_t c = 0; c < chunk_payloads[m].size(); ++c) {
+			memcpy(dst + chunk_entries[m][c].offset, chunk_payloads[m][c].ptr(),
+					static_cast<size_t>(chunk_payloads[m][c].size()));
+		}
 	}
 	return out_buf;
 }

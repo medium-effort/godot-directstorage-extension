@@ -105,6 +105,13 @@ static void register_directstorage_project_settings() {
 	register_setting(dsgd_settings::key("max_cpu_threads"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,32,1");
 	register_setting(dsgd_settings::key("debug_break_on_error"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("queue_capacity"), Variant::INT, 512, PROPERTY_HINT_RANGE, "128,8192,64");
+	register_setting(dsgd_settings::key("enable_zstd_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
+	// Advanced (experimental) setting: lets the resource loader hand Zstd payloads
+	// to the DirectStorage GPU path. Off by default because tiers differ per
+	// adapter: on a machine without a driver Zstd meta command the runtime runs
+	// its compute-shader fallback, which is slower than the GDeflate driver path.
+	register_setting(dsgd_settings::key("loader_zstd_gpu"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
+	ps->set_as_basic(dsgd_settings::key("loader_zstd_gpu"), false);
 	// Startup configuration for the texture cache: DSTextureCache is constructed
 	// at MODULE_INITIALIZATION_LEVEL_SCENE and reads texture_cache_enabled,
 	// texture_cache_max_entries, and texture_cache_max_vram_mb in its constructor;

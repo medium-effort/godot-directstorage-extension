@@ -93,6 +93,14 @@ func _fixture_path(chunk_kb: int, index: int) -> String:
 	return _chunk_dir(chunk_kb).path_join("tex_%04d.dstex" % index)
 
 
+func _zstd_fixture_path(chunk_kb: int, index: int) -> String:
+	return _chunk_dir(chunk_kb).path_join("zstd").path_join("tex_%04d.dstex" % index)
+
+
+func _fixture_for(codec: String, chunk_kb: int, index: int) -> String:
+	return _zstd_fixture_path(chunk_kb, index) if codec == "zstd" else _fixture_path(chunk_kb, index)
+
+
 func _payload() -> PackedByteArray:
 	var payload := PackedByteArray()
 	payload.resize(BYTES_PER_TEXTURE)
@@ -104,6 +112,26 @@ func _payload() -> PackedByteArray:
 	return payload
 
 
+## Same generator as tests/gpu_zstd_throughput_tests.cpp::make_compressible_image:
+## a smooth two-axis gradient with low-frequency variation. Used to compare this
+## harness against the request-level throughput suite on identical bytes.
+func _payload_gradient() -> PackedByteArray:
+	var payload := PackedByteArray()
+	payload.resize(BYTES_PER_TEXTURE)
+	var out := payload
+	var width_span := WIDTH - 1
+	var height_span := HEIGHT - 1
+	for y in HEIGHT:
+		for x in WIDTH:
+			var idx := (y * WIDTH + x) * 4
+			var v := int((((x * 255) / width_span) + ((y * 255) / height_span)) / 2) & 0xFF
+			out[idx + 0] = v
+			out[idx + 1] = v ^ ((x >> 4) & 0x03)
+			out[idx + 2] = (v + ((y >> 4) & 0x03)) & 0xFF
+			out[idx + 3] = 255
+	return out
+
+
 func _generate() -> void:
 	if not ClassDB.class_exists("DSTex"):
 		_fail("DSTex is not registered")
@@ -111,27 +139,63 @@ func _generate() -> void:
 	var chunks := _ints(String(_args.get("chunk-list", "8192,1024,256")), [8192])
 	var count := maxi(1, int(_args.get("count", 8)))
 	var level := int(_args.get("level", 3))
+	var codec := String(_args.get("codec", "gdeflate"))
+	if codec != "gdeflate" and codec != "zstd":
+		_fail("unknown --codec '%s' (use gdeflate or zstd)" % codec)
+		return
+	var payload_kind := String(_args.get("payload", "ramp"))
+	if payload_kind != "ramp" and payload_kind != "gradient":
+		_fail("unknown --payload '%s' (use ramp or gradient)" % payload_kind)
+		return
 	var dstex: Variant = ClassDB.instantiate("DSTex")
-	var payload := _payload()
+	var payload := _payload_gradient() if payload_kind == "gradient" else _payload()
 	for chunk_kb in chunks:
 		var dir := _chunk_dir(int(chunk_kb))
 		var mk := DirAccess.make_dir_recursive_absolute(dir)
 		if mk != OK and mk != ERR_ALREADY_EXISTS:
 			_fail("cannot create %s (error %d)" % [dir, mk])
 			return
+		if codec == "zstd":
+			var zstd_dir := dir.path_join("zstd")
+			var mk_zstd := DirAccess.make_dir_recursive_absolute(zstd_dir)
+			if mk_zstd != OK and mk_zstd != ERR_ALREADY_EXISTS:
+				_fail("cannot create %s (error %d)" % [zstd_dir, mk_zstd])
+				return
 		var started := Time.get_ticks_msec()
 		for i in count:
+			# Always write the GDeflate fixture: it is the A arm, and it is the
+			# source the Zstd repack reads.
 			var err: int = dstex.write_to_file(_fixture_path(int(chunk_kb), i), payload,
 				WIDTH, HEIGHT, FORMAT, 1, level, false, false, 0, 0, 0, int(chunk_kb))
 			if err != OK:
 				_fail("write failed for chunk_kb=%d index=%d (error %d)" % [chunk_kb, i, err])
 				return
+			if codec == "zstd":
+				# Repack the same payload to Zstd chunks of about 256 KiB. Same
+				# pixels, same chunk geometry as the GDeflate fixture, so the two
+				# arms differ only in codec and decode path.
+				var repacked: PackedByteArray = dstex.repack_with_compression_to_buffer(
+					_fixture_path(int(chunk_kb), i), 2, level, -1)
+				if repacked.is_empty():
+					_fail("zstd repack failed for chunk_kb=%d index=%d" % [chunk_kb, i])
+					return
+				var out := FileAccess.open(_zstd_fixture_path(int(chunk_kb), i), FileAccess.WRITE)
+				if out == null:
+					_fail("cannot open %s for write" % _zstd_fixture_path(int(chunk_kb), i))
+					return
+				out.store_buffer(repacked)
+				out.close()
 		var header: Dictionary = dstex.read_header(_fixture_path(int(chunk_kb), 0))
-		print("[BenchChunked] generated chunk_kb=", chunk_kb, " count=", count,
+		print("[BenchChunked] generated codec=", codec, " payload=", payload_kind, " chunk_kb=", chunk_kb, " count=", count,
 			" ms=", Time.get_ticks_msec() - started,
 			" chunked=", header.get("chunked", false),
 			" chunks=", header.get("mip_chunk_counts", PackedInt32Array()),
 			" min_staging_bytes=", header.get("min_staging_bytes", 0))
+		if codec == "zstd":
+			var zheader: Dictionary = dstex.read_header(_zstd_fixture_path(int(chunk_kb), 0))
+			print("[BenchChunked] zstd header codec=", zheader.get("compression_format", -1),
+				" chunked=", zheader.get("chunked", false),
+				" chunks=", zheader.get("mip_chunk_counts", PackedInt32Array()))
 
 
 # One entry per request this texture needs, mirroring the loader's chunk loop
@@ -227,6 +291,10 @@ func _sweep() -> void:
 	var repeats := maxi(1, int(_args.get("repeats", 3)))
 	var max_requests := maxi(1, int(_args.get("max-requests", MAX_REQUESTS_DEFAULT)))
 	var capacity := maxi(128, int(_args.get("capacity", int(ProjectSettings.get_setting("dsgd_extension/queue_capacity", 512)))))
+	var codec := String(_args.get("codec", "gdeflate"))
+	if codec != "gdeflate" and codec != "zstd":
+		_fail("unknown --codec '%s' (use gdeflate or zstd)" % codec)
+		return
 	var dstex: Variant = ClassDB.instantiate("DSTex")
 
 	# Resolve fixtures and their request plan once per chunk size.
@@ -236,9 +304,9 @@ func _sweep() -> void:
 	for chunk_kb in chunks:
 		var paths: Array[String] = []
 		for i in count:
-			var path := _fixture_path(int(chunk_kb), i)
+			var path := _fixture_for(codec, int(chunk_kb), i)
 			if not FileAccess.file_exists(path):
-				_fail("missing fixture %s (run with --generate first)" % path)
+				_fail("missing fixture %s (run with --generate --codec=%s first)" % [path, codec])
 				return
 			paths.append(path)
 		var header: Dictionary = dstex.read_header(paths[0])
@@ -249,7 +317,7 @@ func _sweep() -> void:
 		paths_by_chunk[int(chunk_kb)] = paths
 		plans_by_chunk[int(chunk_kb)] = plan
 		codec_by_chunk[int(chunk_kb)] = int(header.get("compression_format", 1))
-		print("[BenchChunked] fixture chunk_kb=", chunk_kb, " requests_per_texture=", plan.size(),
+		print("[BenchChunked] fixture codec=", codec, " chunk_kb=", chunk_kb, " requests_per_texture=", plan.size(),
 			" chunks=", header.get("mip_chunk_counts", PackedInt32Array()),
 			" min_staging_bytes=", header.get("min_staging_bytes", 0))
 
@@ -284,7 +352,7 @@ func _sweep() -> void:
 		var median: float = samples[samples.size() / 2]
 		var used := clampi(max_requests / plans_by_chunk[arm[0]].size(), 1, count)
 		var bytes_mib := float(used * BYTES_PER_TEXTURE) / 1048576.0
-		print("[BenchChunked] RESULT chunk_kb=", arm[0], " staging_mb=", arm[1],
+		print("[BenchChunked] RESULT codec=", codec, " chunk_kb=", arm[0], " staging_mb=", arm[1],
 			" capacity=", capacity,
 			" requests_per_texture=", plans_by_chunk[arm[0]].size(),
 			" textures=", used,
@@ -331,7 +399,7 @@ func _measure(chunk_kb: int, staging_mb: int, paths: Array[String], plan: Array,
 
 	var requests: Array = []
 	var rejected := 0
-	var started := Time.get_ticks_usec()
+	var created_start := Time.get_ticks_usec()
 	for i in used:
 		for entry in plan:
 			var request := DSRequest.new()
@@ -350,8 +418,13 @@ func _measure(chunk_kb: int, staging_mb: int, paths: Array[String], plan: Array,
 			if not bool(_ctx.call("enqueue_request", request, false)):
 				rejected += 1
 			requests.append(request)
+	# Split the timing: staging/enqueue is CPU work that the request-level
+	# throughput suite excludes, flush_batch() is the flush-to-fence leg.
+	var enqueue_ms := float(Time.get_ticks_usec() - created_start) / 1000.0
+	var flush_start := Time.get_ticks_usec()
 	_ctx.call("flush_batch")
-	var elapsed_ms := float(Time.get_ticks_usec() - started) / 1000.0
+	var flush_ms := float(Time.get_ticks_usec() - flush_start) / 1000.0
+	var elapsed_ms := float(Time.get_ticks_usec() - created_start) / 1000.0
 
 	var completed := 0
 	var failed := 0
@@ -373,6 +446,8 @@ func _measure(chunk_kb: int, staging_mb: int, paths: Array[String], plan: Array,
 		" failed=", failed,
 		" ms=", snappedf(elapsed_ms, 0.01),
 		" mib_per_s=", snappedf(bytes_mib / maxf(elapsed_ms / 1000.0, 0.000001), 0.1),
+		" enqueue_ms=", snappedf(enqueue_ms, 0.01),
+		" flush_ms=", snappedf(flush_ms, 0.01),
 		(" err=" + first_error) if not first_error.is_empty() else "")
 	if record and failed == 0 and rejected == 0:
 		results["%d:%d" % [chunk_kb, staging_mb]].append(elapsed_ms)

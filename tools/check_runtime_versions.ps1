@@ -3,7 +3,7 @@
     Cross-check the addon's built-in runtime package pin against runtime_versions.json.
 
 .DESCRIPTION
-    The baseline runtime (1.3.0) is pinned twice on purpose:
+    The baseline runtime (1.4.0) is pinned twice on purpose:
 
       * project/addons/directstorage_accelerator/runtime_versions.json is the
         maintained table the in-editor installer and tools/fetch_directstorage.ps1
@@ -40,7 +40,7 @@ $RepoRoot = (Resolve-Path -LiteralPath $RepoRoot).Path.TrimEnd('\', '/')
 
 $manifestPath = [System.IO.Path]::Combine($RepoRoot, 'project', 'addons', 'directstorage_accelerator', 'runtime_versions.json')
 $installerPath = [System.IO.Path]::Combine($RepoRoot, 'project', 'addons', 'directstorage_accelerator', 'scripts', 'ds_runtime_installer.gd')
-$baselineKey = '1.3.0'
+$baselineKey = '1.4.0'
 
 $problems = [System.Collections.Generic.List[string]]::new()
 

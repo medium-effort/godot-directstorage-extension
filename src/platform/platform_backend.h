@@ -41,6 +41,10 @@ public:
 	// True when the live backend instance was configured with DirectStorage GPU
 	// decompression locked off. Re-enabling that instance needs a fresh init.
 	virtual bool is_gpu_decompression_config_locked_off() const { return false; }
+	// Query-only: compression-support tier of the backend's Zstd queue family.
+	// 0 = absent/unsupported, 1 = CPU fallback, 2 = GPU fallback, 3 = GPU
+	// optimized. Backends without a Zstd queue family return 0.
+	virtual int get_zstd_support_tier() const { return 0; }
 
 	// How a backend refusal should be treated by the caller's retry loop.
 	// STAGED is "accepted". TRANSIENT is "resource busy, retry once the slot

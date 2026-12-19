@@ -71,6 +71,8 @@ private:
 	static std::atomic<bool> gpu_decompression_config_locked_off;
 #ifdef _WIN32
 	static constexpr int QUEUE_COUNT = 3;
+	static constexpr int QUEUE_FAMILY_COUNT = 2;
+	static constexpr int ALL_QUEUE_COUNT = QUEUE_COUNT * QUEUE_FAMILY_COUNT;
 	static constexpr int BATCH_SLOT_COUNT = 2;
 	struct BatchSlot {
 		HANDLE event = nullptr;
@@ -158,13 +160,30 @@ private:
 	};
 
 	IDStorageFactory *factory = nullptr;
+	// Legacy family: index 0..QUEUE_COUNT-1. Zstd family: QUEUE_COUNT..ALL_QUEUE_COUNT-1.
 	std::array<QueueState, QUEUE_COUNT> priority_queues;
+	std::array<QueueState, QUEUE_COUNT> zstd_priority_queues;
+	// Number of initialized queue families: QUEUE_COUNT for a 1.3 runtime, ALL_QUEUE_COUNT
+	// when the optional Zstd family was created. Written before the completion thread starts.
+	int active_queue_count = QUEUE_COUNT;
+	// Read by enqueue/submit threads. True only when every Zstd priority queue is ready.
+	std::atomic<bool> zstd_family_enabled{ false };
+
+	QueueState &queue_at(int p_index) {
+		return p_index < QUEUE_COUNT ? priority_queues[p_index] : zstd_priority_queues[p_index - QUEUE_COUNT];
+	}
+	const QueueState &queue_at(int p_index) const {
+		return p_index < QUEUE_COUNT ? priority_queues[p_index] : zstd_priority_queues[p_index - QUEUE_COUNT];
+	}
+	static int queue_index_of(int p_priority, bool p_zstd) {
+		return (p_zstd ? QUEUE_COUNT : 0) + p_priority;
+	}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Record of the per-queue watermarks the last successful drain left behind.
 	// shutdown() zeroes the live counters, so this is the only post-drain observer.
 	// Written under batch_mutex. Never bound in _bind_methods().
-	uint64_t debug_last_drain_completion[QUEUE_COUNT] = {};
-	uint64_t debug_last_drain_completed[QUEUE_COUNT] = {};
+	uint64_t debug_last_drain_completion[ALL_QUEUE_COUNT] = {};
+	uint64_t debug_last_drain_completed[ALL_QUEUE_COUNT] = {};
 #endif
 	// Backend-level open-file cache: normalized path -> handle plus its live
 	// owner count. Exported builds funnel a whole batch through one archive,
@@ -420,6 +439,25 @@ public:
 	Win32Backend() = default;
 	~Win32Backend() override { shutdown(); }
 
+	int get_zstd_support_tier() const override;
+	// Diagnostics-only: enumerate the D3D12 device's driver meta-commands as
+	// "<guid> <name>" lines. DirectStorage's optimized decompression path is a
+	// driver meta-command when GetCompressionSupport reports GPU_OPTIMIZED.
+	static PackedStringArray get_decompression_meta_commands();
+	// Diagnostics-only: dump every D3D12 meta-command's creation/initialization/
+	// execution parameter descriptors, so a codec-specific command is visible.
+	static PackedStringArray get_decompression_meta_command_parameters();
+	// Diagnostics-only: build a throwaway DirectStorage queue against the current
+	// D3D12 device and report the raw DSTORAGE_COMPRESSION_SUPPORT flags the
+	// runtime returns for GDeflate and Zstd, decoded. This is the authoritative
+	// answer for "which path will this adapter take"; nothing below the runtime
+	// (meta-command enumeration included) can attribute a codec to a path.
+	static PackedStringArray probe_compression_support_matrix();
+	// Diagnostics-only: the driver's "Direct Storage" meta command takes a Format
+	// at creation time. Try to create one per codec id and report the HRESULT.
+	// Format=1 (GDeflate) is the control: if it also fails, the creation struct
+	// guess is wrong and the probe proves nothing about Zstd.
+	static PackedStringArray probe_driver_decompression_formats();
 	bool is_gpu_decompression_config_locked_off() const override;
 	// Diagnostics-only: drain this backend's signalled queue error events through
 	// the same handler the completion thread uses, so the backend stays the sole

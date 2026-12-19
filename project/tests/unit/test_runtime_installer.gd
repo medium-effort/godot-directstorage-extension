@@ -17,7 +17,8 @@ func after_each() -> void:
 
 func test_versions_manifest_and_fallback_parity() -> void:
 	var versions := Installer.get_versions()
-	assert_true(versions.has("1.3.0"), "baseline 1.3.0 is present")
+	assert_true(versions.has("1.4.0"), "baseline 1.4.0 is present")
+	assert_true(versions.has("1.3.0"), "1.3.0 remains installable")
 	for ver in Installer.FALLBACK_VERSIONS:
 		assert_true(versions.has(ver), "fallback version %s is present" % ver)
 		assert_true(Installer._is_valid_entry(versions[ver]), "entry %s is valid" % ver)

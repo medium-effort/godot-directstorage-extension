@@ -15,7 +15,7 @@
 #include <d3d12.h>
 #include <dstorageerr.h>
 
-#define DSTORAGE_SDK_VERSION 300
+#define DSTORAGE_SDK_VERSION 400
 
 interface ID3D12Resource;
 interface ID3D12Fence;
@@ -183,11 +183,141 @@ enum DSTORAGE_COMPRESSION_FORMAT : UINT8 {
     DSTORAGE_COMPRESSION_FORMAT_GDEFLATE = 1,
 
     /// <summary>
+    /// The data is compressed using the built-in Zstd format. DirectStorage
+    /// decompresses only the first data frame in each Zstd request and ignores any
+    /// subsequent frames. Zstd requests require a queue created with
+    /// IDStorageFactory1::CreateQueue1.
+    /// </summary>
+    DSTORAGE_COMPRESSION_FORMAT_ZSTD     = 2,
+
+    /// <summary>
+    /// Specifies that no compression format was declared for the queue. This value
+    /// is output-only (IDStorageQueue4::Query1) and is not valid for requests or
+    /// queue creation.
+    /// </summary>
+    DSTORAGE_COMPRESSION_FORMAT_UNSPECIFIED = 0x0F,
+
+    /// <summary>
     /// The data is stored in an application-defined custom format. The
     /// application must use IDStorageCustomDecompressionQueue to implement
     /// custom decompression.  Additional custom compression formats can be
     /// used, for example `(DSTORAGE_CUSTOM_COMPRESSION_0 + 1)`.
     DSTORAGE_CUSTOM_COMPRESSION_0        = 0x80,
+};
+
+/// <summary>
+/// The DSTORAGE_QUEUE_DESC1 structure contains the properties of a DirectStorage
+/// queue for the queue's creation, including the compression format that the
+/// queue services.
+/// </summary>
+struct DSTORAGE_QUEUE_DESC1 {
+    /// <summary>
+    /// The source type of requests that this DirectStorage queue can accept.
+    /// </summary>
+    DSTORAGE_REQUEST_SOURCE_TYPE SourceType;
+
+    /// <summary>
+    /// The maximum number of requests that the queue can hold.
+    /// </summary>
+    UINT16 Capacity;
+
+    /// <summary>
+    /// The priority of the requests in this queue.
+    /// </summary>
+    DSTORAGE_PRIORITY Priority;
+
+    /// <summary>
+    /// Optional name of the queue. Used for debugging.
+    /// </summary>
+    _In_opt_z_ const CHAR *Name;
+
+    /// <summary>
+    /// Optional device to use for writing to destination resources and
+    /// performing GPU decompression. The destination resource's device
+    /// must match this device.
+    ///
+    /// This member may be null. If you specify a null device, then the
+    /// destination type must be DSTORAGE_REQUEST_DESTINATION_MEMORY.
+    /// </summary>
+    ID3D12Device* Device;
+
+    /// <summary>
+    /// A DSTORAGE_COMPRESSION_FORMAT enum value that specifies the compression
+    /// format serviced by the queue. Any DSTORAGE_CUSTOM_COMPRESSION_n value
+    /// declares that the queue services application-defined formats.
+    /// Uncompressed requests are accepted by every queue.
+    /// </summary>
+    DSTORAGE_COMPRESSION_FORMAT CompressionFormat;
+
+    /// <summary>
+    /// Specifies whether the queue submits requests that use a GACL shuffle
+    /// transform. Requires CompressionFormat to be DSTORAGE_COMPRESSION_FORMAT_ZSTD
+    /// and a non-null Device.
+    /// </summary>
+    BOOL UsesGaclShuffleTransform;
+};
+
+/// <summary>
+/// The DSTORAGE_QUEUE_INFO1 structure contains the properties and current state
+/// of a DirectStorage queue, including the queue's compression format.
+/// </summary>
+struct DSTORAGE_QUEUE_INFO1 {
+    /// <summary>
+    /// The DSTORAGE_QUEUE_DESC1 structure used for the queue's creation. 
+    /// </summary>
+    DSTORAGE_QUEUE_DESC1 Desc;
+
+    /// <summary>
+    /// The number of available empty slots. If a queue is empty, then the number
+    /// of empty slots equals capacity - 1. The reserved slot is used to
+    /// distinguish between empty and full cases.
+    /// </summary>
+    UINT16 EmptySlotCount;
+
+    /// <summary>
+    /// The number of entries that would need to be enqueued in order to trigger
+    /// automatic submission.
+    /// </summary>
+    UINT16 RequestCountUntilAutoSubmit;
+};
+
+/// <summary>
+/// The Game Asset Conditioning Library shuffle transform type applied to the source data. The transform will
+/// be reversed by DirectStorage before the data is written to the destination. Requires
+/// DSTORAGE_COMPRESSION_FORMAT_ZSTD, a GPU destination, and a queue created with CreateQueue1 that set
+/// DSTORAGE_QUEUE_DESC1::UsesGaclShuffleTransform.
+/// </summary>
+enum DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE : UINT8
+{
+    /// <summary>
+    /// No GACL shuffle transform.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_NONE = 0,
+
+    /// <summary>
+    /// GACL shuffle transform for BC1 format.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC1 = 1,
+
+    /// <summary>
+    /// GACL shuffle transform for BC3 format.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC3 = 2,
+
+    /// <summary>
+    /// GACL shuffle transform for BC4 format.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC4 = 3,
+
+    /// <summary>
+    /// GACL shuffle transform for BC5 format.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC5 = 4,
+
+    /// <summary>
+    /// GACL shuffle transform for BC7 format.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_BC7 = 5,
 };
 
 /// <summary>
@@ -200,9 +330,14 @@ struct DSTORAGE_REQUEST_OPTIONS {
     DSTORAGE_COMPRESSION_FORMAT CompressionFormat : 8;
 
     /// <summary>
+    /// DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE indicating the shuffle transform type applied to the source data.
+    /// </summary>
+    DSTORAGE_GACL_SHUFFLE_TRANSFORM_TYPE GaclTransformType : 8;
+
+    /// <summary>
     /// Reserved fields. Must be 0.
     /// </summary>
-    UINT8 Reserved1[7];
+    UINT8 Reserved1[6];
 
     /// <summary>
     /// DSTORAGE_REQUEST_SOURCE_TYPE enum value indicating whether the
@@ -219,7 +354,7 @@ struct DSTORAGE_REQUEST_OPTIONS {
     /// <summary>
     /// Reserved fields. Must be 0.
     /// </summary>
-    UINT64 Reserved : 48;
+    UINT64 Reserved : 56;
 };
 
 /// <summary>
@@ -900,6 +1035,28 @@ DECLARE_INTERFACE_IID_(IDStorageFactory, IUnknown, "6924ea0c-c3cd-4826-b10a-f64f
 };
 
 /// <summary>
+/// Represents the static DirectStorage object used to create DirectStorage
+/// queues that declare the compression format they service.
+/// </summary>
+DECLARE_INTERFACE_IID_(IDStorageFactory1, IDStorageFactory, "1e0da17e-b6d9-4c17-91b0-e57ae9bda12e")
+{
+    /// <summary>
+    /// Creates a DirectStorage queue object that services a declared compression
+    /// format.
+    /// </summary>
+    /// <param name="desc">Descriptor to specify the properties of the queue.</param>
+    /// <param name="riid">Specifies the DirectStorage queue interface, such as
+    /// __uuidof(IDStorageQueue4).</param>
+    /// <param name="ppv">Receives the new queue created.</param>
+    /// <returns>Standard HRESULT error code. Returns E_INVALIDARG if desc does not
+    /// meet the requirements documented on DSTORAGE_QUEUE_DESC1; enable the debug
+    /// layer for the specific reason. Returns E_DSTORAGE_INVALID_QUEUE_CAPACITY if
+    /// desc->Capacity is out of range, and E_NOINTERFACE if the queue does not
+    /// implement riid.</returns>
+    virtual HRESULT STDMETHODCALLTYPE CreateQueue1(const DSTORAGE_QUEUE_DESC1 *desc, REFIID riid, _COM_Outptr_ void **ppv) = 0;
+};
+
+/// <summary>
 /// Represents an array of status entries to receive completion results for the
 /// read requests before them.
 /// </summary>
@@ -1141,6 +1298,23 @@ DECLARE_INTERFACE_IID_(IDStorageQueue3, IDStorageQueue2, "deb54c52-eca8-46b3-82a
 };
 
 /// <summary>
+/// Represents a DirectStorage queue to perform read operations.
+/// </summary>
+DECLARE_INTERFACE_IID_(IDStorageQueue4, IDStorageQueue3, "639ff1a7-739e-4291-b672-c721c5f2a3da")
+{
+    /// <summary>
+    /// Obtains information about the queue. It includes the DSTORAGE_QUEUE_DESC1
+    /// structure used for the queue's creation as well as the number of empty slots
+    /// and number of entries that need to be enqueued to trigger automatic
+    /// submission. For a queue created with IDStorageFactory::CreateQueue,
+    /// Desc.CompressionFormat is DSTORAGE_COMPRESSION_FORMAT_UNSPECIFIED and
+    /// Desc.UsesGaclShuffleTransform is FALSE.
+    /// </summary>
+    /// <param name="info">Receives the queue information.</param>
+    virtual void STDMETHODCALLTYPE Query1(_Out_ DSTORAGE_QUEUE_INFO1 *info) = 0;
+};
+
+/// <summary>
 /// Disables built-in decompression.
 ///
 /// Set NumBuiltInCpuDecompressionThreads in DSTORAGE_CONFIGURATION to
@@ -1215,7 +1389,8 @@ struct DSTORAGE_CONFIGURATION {
 };
 
 /// <summary>
-/// DirectStorage Configuration. Zero initializing this will result in the default values.
+/// DirectStorage Configuration, with added file buffering option.
+/// Zero initializing this will result in the default values.
 /// </summary>
 struct DSTORAGE_CONFIGURATION1
 {
@@ -1295,6 +1470,95 @@ struct DSTORAGE_CONFIGURATION1
     /// is also disabled. Default=FALSE.
     /// </summary>
     BOOL ForceFileBuffering;
+};
+/// <summary>
+/// DirectStorage Configuration. Zero initializing this will result in the default values.
+/// </summary>
+struct DSTORAGE_CONFIGURATION2
+{
+    /// <summary>
+    /// Sets the number of threads to use for submitting IO operations.
+    /// Specifying 0 means use the system's best guess at a good value.
+    /// Default == 0.
+    /// </summary>
+    UINT32 NumSubmitThreads;
+
+    /// <summary>
+    /// Sets the number of threads to be used by the DirectStorage runtime to
+    /// decompress data using the CPU for built-in compressed formats
+    /// that cannot be decompressed using the GPU.
+    ///
+    /// Specifying 0 means to use the system's best guess at a good value.
+    ///
+    /// Specifying DSTORAGE_DISABLE_BUILTIN_CPU_DECOMPRESSION means no decompression
+    /// threads will be created and the title is fully responsible for checking
+    /// the custom decompression queue and pulling off ALL entries to decompress.
+    ///
+    /// Default == 0.
+    /// </summary>
+    INT32 NumBuiltInCpuDecompressionThreads;
+
+    /// <summary>
+    /// Forces the use of the IO mapping layer, even when running on an
+    /// operation system that doesn't require it.  This may be useful during
+    /// development, but should be set to the FALSE for release. Default=FALSE.
+    /// </summary>
+    BOOL ForceMappingLayer;
+
+    /// <summary>
+    /// Disables the use of the bypass IO optimization, even if it is available.
+    /// This might be useful during development, but should be set to FALSE
+    /// for release unless ForceFileBuffering is set to TRUE.
+    /// Default == FALSE.
+    /// </summary>
+    BOOL DisableBypassIO;
+
+    /// <summary>
+    /// Disables the reporting of telemetry data when set to TRUE.
+    /// Telemetry data is enabled by default in the DirectStorage runtime.
+    /// Default == FALSE.
+    /// </summary>
+    BOOL DisableTelemetry;
+
+    /// <summary>
+    /// Disables the use of a decompression metacommand, even if one
+    /// is available. This will force the runtime to use the built-in GPU decompression
+    /// fallback shader.
+    /// This may be useful during development, but should be set to the FALSE
+    /// for release. Default == FALSE.
+    /// </summary>
+    BOOL DisableGpuDecompressionMetacommand;
+
+    /// <summary>
+    /// Disables the use of GPU based decompression, even if it is available.
+    /// This will force the runtime to use the CPU. Default=FALSE.
+    /// </summary>
+    BOOL DisableGpuDecompression;
+
+    /// <summary>
+    /// Forces the use of the built-in file caching behaviors supported
+    /// within the Windows operating system by not setting
+    /// FILE_FLAG_NO_BUFFERING when opening files.
+    ///
+    /// DisableBypassIO must be set to TRUE when using this option or
+    /// E_DSTORAGE_FILEBUFFERING_REQUIRES_DISABLED_BYPASSIO will be returned.
+    ///
+    /// It is the title's responsibility to know when to use this setting.
+    /// This feature should ONLY be enabled for slower HDD drives that will
+    /// benefit from the OS file buffering features.
+    ///
+    /// WARNING: Enabling file buffering on high speed drives may reduce
+    /// overall performance when reading from that drive because BypassIO
+    /// is also disabled. Default=FALSE.
+    /// </summary>
+    BOOL ForceFileBuffering;
+
+    /// <summary>
+    /// Allows applications to specify a global CreatorID that applies to
+    /// all D3D12 command queues created by DirectStorage on a per - D3D12
+    /// device basis.
+    /// </summary>
+    GUID CreatorID;
 };
 
 /// <summary>
@@ -1394,6 +1658,16 @@ HRESULT WINAPI DStorageSetConfiguration(DSTORAGE_CONFIGURATION const* configurat
 /// when no queue is created and no files are open,
 /// E_DSTORAGE_STAGING_BUFFER_LOCKED is returned if this is not the case.</returns>
 HRESULT WINAPI DStorageSetConfiguration1(DSTORAGE_CONFIGURATION1 const* configuration);
+
+/// <summary>
+/// Configures DirectStorage. This must be called before the first call to
+/// DStorageGetFactory. If this is not called, then default values are used.
+/// </summary>
+/// <param name="configuration">Specifies the configuration.</param>
+/// <returns>Standard HRESULT error code.  The configuration can only be changed
+/// when no queue is created and no files are open,
+/// E_DSTORAGE_STAGING_BUFFER_LOCKED is returned if this is not the case.</returns>
+HRESULT WINAPI DStorageSetConfiguration2(DSTORAGE_CONFIGURATION2 const* configuration);
 
 /// <summary>
 /// Returns the static DirectStorage factory object used to create DirectStorage queues,

@@ -2,6 +2,7 @@
 #include "gdextest/registry.h"
 
 #include "formats/dstex_format.h"
+#include "compression/zstd_codec.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -717,4 +718,76 @@ GDEX_TEST_T(dstex, write_compression_level_zero_writes_none_roundtrip, TAG_INTEG
     godot::DirAccess::remove_absolute(godot::String(single_path));
     godot::DirAccess::remove_absolute(godot::String(chunked_path));
     godot::DirAccess::remove_absolute(godot::String(repacked_path));
+}
+
+GDEX_TEST_T(dstex, zstd_repack_emits_256k_chunks, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+    (void)ctx;
+    GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+    const char *src_path = "user://gdextest_dstex_zstd_chunk_src.dstex";
+    const char *out_path = "user://gdextest_dstex_zstd_chunk_out.dstex";
+    godot::DirAccess::remove_absolute(godot::String(src_path));
+    godot::DirAccess::remove_absolute(godot::String(out_path));
+
+    const int w = 512;
+    const int h = 512;
+    godot::PackedByteArray payload;
+    payload.resize(w * h * 4);
+    for (int i = 0; i < payload.size(); ++i) {
+        payload.ptrw()[i] = static_cast<uint8_t>((i / 4096) & 0xFF);
+    }
+
+    godot::Ref<godot::DSTex> dstex;
+    dstex.instantiate();
+    GDEX_ASSERT_TRUE(dstex.is_valid());
+    GDEX_ASSERT_EQ(static_cast<int64_t>(dstex->write_to_file(
+                           godot::String(src_path), payload, w, h, godot::Image::FORMAT_RGBA8, 1, 1,
+                           false, false, 0, 0, 0, 0)),
+            static_cast<int64_t>(godot::OK));
+
+    godot::PackedByteArray repacked = dstex->repack_with_compression_to_buffer(
+            godot::String(src_path), static_cast<int>(godot::DSCompressionFormat::ZSTD), 3, -1);
+    GDEX_ASSERT_TRUE(repacked.size() > 0);
+
+    godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(out_path), godot::FileAccess::WRITE);
+    GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+    out->store_buffer(repacked);
+    out->close();
+
+    godot::Dictionary hdr = dstex->read_header(godot::String(out_path));
+    GDEX_ASSERT_TRUE(!hdr.is_empty());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(hdr["compression_format"]),
+            static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+    GDEX_EXPECT_TRUE(static_cast<bool>(hdr["chunked"]));
+
+    godot::PackedInt32Array chunk_counts = hdr["mip_chunk_counts"];
+    GDEX_ASSERT_EQ(chunk_counts.size(), static_cast<int64_t>(1));
+    GDEX_ASSERT_TRUE(chunk_counts[0] > 1);
+
+    godot::PackedInt64Array chunk_offsets = hdr["chunk_offsets"];
+    godot::PackedInt32Array chunk_compressed = hdr["chunk_compressed_sizes"];
+    godot::PackedInt32Array chunk_uncompressed = hdr["chunk_uncompressed_sizes"];
+    GDEX_ASSERT_EQ(chunk_offsets.size(), static_cast<int64_t>(chunk_counts[0]));
+    GDEX_ASSERT_EQ(chunk_compressed.size(), static_cast<int64_t>(chunk_counts[0]));
+    GDEX_ASSERT_EQ(chunk_uncompressed.size(), static_cast<int64_t>(chunk_counts[0]));
+
+    godot::Ref<godot::FileAccess> in = godot::FileAccess::open(godot::String(out_path), godot::FileAccess::READ);
+    GDEX_ASSERT_TRUE(in.is_valid() && in->is_open());
+    for (int i = 0; i < chunk_counts[0]; ++i) {
+        in->seek(chunk_offsets[i]);
+        godot::PackedByteArray frame = in->get_buffer(chunk_compressed[i]);
+        GDEX_ASSERT_EQ(frame.size(), static_cast<int64_t>(chunk_compressed[i]));
+        GDEX_EXPECT_TRUE(static_cast<uint64_t>(chunk_uncompressed[i]) <= 256ULL * 1024ULL);
+        GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                               reinterpret_cast<const uint8_t *>(frame.ptr()),
+                               static_cast<size_t>(frame.size()),
+                               static_cast<uint64_t>(chunk_uncompressed[i]))),
+                static_cast<int64_t>(godot::OK));
+    }
+    in->close();
+
+    godot::DirAccess::remove_absolute(godot::String(src_path));
+    godot::DirAccess::remove_absolute(godot::String(out_path));
+#endif
 }
