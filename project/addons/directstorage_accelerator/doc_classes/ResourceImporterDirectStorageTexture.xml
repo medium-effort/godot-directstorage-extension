@@ -33,6 +33,13 @@
 			Splits each mip into independent GDeflate chunks of at most this many uncompressed kibibytes; [code]0[/code] keeps one stream per mip. Hidden for [b]Zstd[/b], which always uses row-aligned frames of about [code]256[/code] KiB.
 			Chunks bound the largest DirectStorage request, so a large texture no longer forces the staging buffer to hold a whole mip. Block-compressed formats keep every chunk boundary on a 4-row block boundary.
 		</member>
+		<member name="compression/bler_reduction" type="int" setter="" getter="" default="0">
+			Opt-in, [b]lossy[/b] import-time Block-Level Entropy Reduction (BLER) applied after VRAM block compression on supported BCn payloads (BC1, BC3, BC4, BC5, and BC7). The encoded result is ordinary BCn data with no runtime reverse transform.
+			[b]Off (0):[/b] Disabled (default); output is unchanged.
+			[b]Conservative (10):[/b] Targets about 10% duplicate 4x4 blocks. Safer starting point when enabling BLER.
+			[b]Aggressive (25):[/b] Targets about 25% duplicate blocks for larger size savings; requires visual review on the target content.
+			BLER merges similar 4x4 blocks into identical encodings to improve disk compression. Unsupported formats (including BC2 and BC6H) and VRAM Uncompressed imports are skipped safely. [b]Warning:[/b] BLER is lossy and permanent for the imported asset. PSNR is not a sufficient perceptual metric; review affected textures visually, especially normal maps, masks, and UI or gradient content.
+		</member>
 		<member name="compression/color_space" type="int" setter="" getter="" default="1">
 			Selects the color space stored in the [code].dstex[/code] header:
 			[b]Linear:[/b] Linear data such as normal maps, roughness, metallic, masks, or lookup tables. The loader creates a linear (UNORM) GPU format.

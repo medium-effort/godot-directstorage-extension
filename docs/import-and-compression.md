@@ -46,7 +46,15 @@ On export, `dsgd_extension/export_texture_compression` can recompress `.dspkg` p
 
 ---
 
-## 3. Chunked Payloads
+## 3. Lossy BLER Conditioning (Opt-in)
+
+`compression/bler_reduction` (default `0` = Off) enables import-time Block-Level Entropy Reduction on VRAM-compressed BCn payloads: `10` = Conservative, `25` = Aggressive. BLER runs after block compression on supported formats (BC1, BC3, BC4, BC5, BC7) and merges similar 4x4 blocks into identical encodings so GDeflate, Zstd, or None finds more matches. The output is ordinary BCn data, so runtime loading needs no reverse transform or DirectStorage 1.4 feature; unsupported formats (such as BC2 or BC6H) and VRAM Uncompressed imports are skipped safely. Both the 2D and layered `Texture2DArray` importers expose the option, and existing `.import` sidecars keep their stored value (missing means Off).
+
+BLER is lossy and permanent for the imported asset. Start with `10` when enabling it and review the affected textures on the target content before using `25`. PSNR is not a sufficient perceptual metric for BLER output; check normal maps, masks, gradients, and small details visually. In the importer log the enabled result is reported as `BLER: 10% (lossy)` (or `25% (lossy)`), and the importer emits a warning when conditioning is applied.
+
+---
+
+## 4. Chunked Payloads
 
 `compression/chunk_size_kb` (default `8192`) splits each mip into independent GDeflate chunks of at most that many uncompressed KiB; `0` restores the legacy one-stream-per-mip layout, which forces the Windows backend to split each mip at load time and to size the staging buffer for a whole mip.
 

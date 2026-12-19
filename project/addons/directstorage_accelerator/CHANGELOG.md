@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Opt-in, lossy import-time BLER conditioning via `compression/bler_reduction` (`0` = Off default, `10` = Conservative, `25` = Aggressive) for the 2D and layered importers, applied after block compression on BC1/BC3/BC4/BC5/BC7 only and skipped safely on unsupported or uncompressed paths. Added `DSTex.bler_condition()` (no runtime transform) and lossy warnings/docs noting that PSNR is not a sufficient perceptual metric. Disabled imports remain byte-identical and existing `.import` files keep their stored values.
 - Project-wide `dsgd_extension/default_import_disk_compression` setting (`0` = None, `1` = GDeflate, `2` = Zstd; default `1`) for new imports and migration-tool sidecars, plus import-time Zstd encoding with `compression/zstd_level` (`1`-`19`, default `3`) and ~256 KiB row-aligned frames.
 - DirectStorage 1.4 GPU Zstd support: optional Zstd queue family (`dsgd_extension/enable_zstd_gpu_queues`, default `true`; measured about 13 MiB host commit and 4 MiB dedicated VRAM with no Zstd assets; old `enable_zstd_gpu` migrates; 1.3 runtimes continue without it), Zstd support tier reporting, GPU-tier-gated Zstd loader/prewarm decompression (`dsgd_extension/use_gpu_zstd_decompression`, default `true`; set `false` to force CPU decode; old `loader_zstd_gpu` migrates), chunked ~256 KiB Zstd payloads, and GPU Zstd prewarm eligibility with counted fallback on non-GPU tiers.
 

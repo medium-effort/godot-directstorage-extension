@@ -9,6 +9,16 @@
 	<tutorials>
 	</tutorials>
 	<methods>
+		<method name="bler_condition" qualifiers="static">
+			<return type="PackedByteArray" />
+			<param index="0" name="raw_data" type="PackedByteArray" />
+			<param index="1" name="width" type="int" />
+			<param index="2" name="height" type="int" />
+			<param index="3" name="format" type="int" />
+			<param index="4" name="mip_count" type="int" />
+			<param index="5" name="reduction_percent" type="int" />
+			<description>Applies lossy, import-time Block-Level Entropy Reduction (BLER) to a tightly packed BCn mip chain in [param raw_data] and returns a [PackedByteArray] of the same size. [param format] is an [Image] format; supported formats are BC1 ([constant Image.FORMAT_DXT1]), BC3 ([constant Image.FORMAT_DXT5]), BC4 ([constant Image.FORMAT_RGTC_R]), BC5 ([constant Image.FORMAT_RGTC_RG]), and BC7 ([constant Image.FORMAT_BPTC_RGBA]). [param reduction_percent] targets that percentage of duplicate 4x4 blocks (for example 10 or 25) and is clamped to 0-100; 0 returns [param raw_data] unchanged. The output is ordinary BCn data with no runtime reverse transform. Unsupported or uncompressed formats, invalid parameters, and inputs whose byte size does not match the declared mip layout are returned unchanged. BLER is lossy and permanent for the imported asset, and PSNR is not a sufficient perceptual metric; review results visually before relying on enabled values.</description>
+		</method>
 		<method name="get_file_info">
 			<return type="Dictionary" />
 			<param index="0" name="path" type="String" />

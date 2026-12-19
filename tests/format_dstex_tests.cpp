@@ -2,6 +2,7 @@
 #include "gdextest/registry.h"
 
 #include "formats/dstex_format.h"
+#include "compression/bler_conditioner.h"
 #include "compression/zstd_codec.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 // Spike suite: pure DSTex helpers only — no engine singletons, no files.
 // Real API from src/formats/dstex_format.h (verified):
@@ -267,6 +269,87 @@ GDEX_TEST(dstex, remap_channels_r8_to_rg_on_demand) {
     GDEX_EXPECT_NEAR(c.g, 0.5f, 2e-3f);
     GDEX_EXPECT_NEAR(c.b, 0.0f, 2e-3f);
     GDEX_EXPECT_NEAR(c.a, 1.0f, 2e-3f);
+}
+
+GDEX_TEST(dstex, bler_condition_blocks_merges_similar_blocks) {
+    const uint32_t block_count = 4;
+    std::vector<uint8_t> decoded(block_count * 64, 0);
+    std::vector<uint8_t> encoded(block_count * 16, 0);
+    const uint8_t fills[block_count] = { 100, 100, 200, 200 };
+    for (uint32_t b = 0; b < block_count; ++b) {
+        for (uint32_t i = 0; i < 64; ++i) {
+            decoded[b * 64 + i] = fills[b];
+        }
+        for (uint32_t i = 0; i < 16; ++i) {
+            encoded[b * 16 + i] = static_cast<uint8_t>(b * 16 + i + 1);
+        }
+    }
+    const std::vector<uint8_t> before = encoded;
+    godot::BLERConditioner::condition_blocks(encoded.data(), block_count, 16,
+            decoded.data(), 0.25f);
+    GDEX_EXPECT_TRUE(encoded != before);
+    for (uint32_t i = 0; i < 16; ++i) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(encoded[16 + i]),
+                static_cast<int64_t>(encoded[i]));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(encoded[48 + i]),
+                static_cast<int64_t>(encoded[32 + i]));
+    }
+}
+
+GDEX_TEST(dstex, bler_condition_wrapper_skips_unsupported_and_conditions_bc4) {
+    // 8x8 BC4 (RGTC_R) has four 8-byte blocks. Two pairs differ by one in the
+    // red endpoint, which is close enough for the default BLER distance limits.
+    godot::PackedByteArray payload;
+    payload.resize(32);
+    uint8_t *data = payload.ptrw();
+    const uint8_t endpoints[4][2] = { { 100, 100 }, { 101, 101 }, { 200, 200 }, { 201, 201 } };
+    for (uint32_t b = 0; b < 4; ++b) {
+        std::memset(data + b * 8, 0, 8);
+        data[b * 8] = endpoints[b][0];
+        data[b * 8 + 1] = endpoints[b][1];
+    }
+
+    // Disabled, unsupported, uncompressed, and malformed inputs stay identical.
+    GDEX_EXPECT_TRUE(godot::DSTex::bler_condition(payload, 8, 8,
+                               godot::Image::FORMAT_RGTC_R, 1, 0) == payload);
+    GDEX_EXPECT_TRUE(godot::DSTex::bler_condition(payload, 8, 8,
+                               godot::Image::FORMAT_DXT3, 1, 25) == payload);
+    GDEX_EXPECT_TRUE(godot::DSTex::bler_condition(payload, 8, 8,
+                               godot::Image::FORMAT_RGBA8, 1, 25) == payload);
+    GDEX_EXPECT_TRUE(godot::DSTex::bler_condition(payload, 8, 8,
+                               godot::Image::FORMAT_RGTC_R, 1, 25).size() == 32);
+    GDEX_EXPECT_TRUE(godot::DSTex::bler_condition(payload, 16, 16,
+                               godot::Image::FORMAT_RGTC_R, 1, 25) == payload);
+
+    godot::PackedByteArray conditioned = godot::DSTex::bler_condition(payload, 8, 8,
+            godot::Image::FORMAT_RGTC_R, 1, 25);
+    GDEX_ASSERT_EQ(conditioned.size(), payload.size());
+    GDEX_EXPECT_TRUE(conditioned != payload);
+    // The near-identical partner block is replaced by the earlier block's code.
+    for (uint32_t i = 0; i < 8; ++i) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(conditioned[8 + i]),
+                static_cast<int64_t>(conditioned[i]));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(conditioned[24 + i]),
+                static_cast<int64_t>(conditioned[16 + i]));
+    }
+
+    // A second, single-block mip is too small to merge and stays byte-identical.
+    godot::PackedByteArray multi_mip;
+    multi_mip.resize(40);
+    uint8_t *multi = multi_mip.ptrw();
+    std::memcpy(multi, payload.ptr(), 32);
+    std::memset(multi + 32, 0, 8);
+    multi[32] = 150;
+    multi[33] = 150;
+    godot::PackedByteArray conditioned_multi = godot::DSTex::bler_condition(multi_mip, 8, 8,
+            godot::Image::FORMAT_RGTC_R, 2, 25);
+    GDEX_ASSERT_EQ(conditioned_multi.size(), multi_mip.size());
+    const uint8_t *multi_out = conditioned_multi.ptr();
+    for (uint32_t i = 0; i < 8; ++i) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(multi_out[32 + i]),
+                static_cast<int64_t>(multi_mip[32 + i]));
+    }
+    GDEX_EXPECT_TRUE(conditioned_multi != multi_mip);
 }
 
 // The writer must never leave a truncated .dstex behind: a short file still

@@ -200,6 +200,13 @@ public:
 	/// Identity (0, 1, 2, 3) on a full-channel image is a no-op. Operates on
 	/// the base level only; the importer calls it before mip generation.
 	static void remap_channels(const Ref<Image> &p_image, int p_red, int p_green, int p_blue, int p_alpha);
+	/// Lossy, import-time Block-Level Entropy Reduction for a tightly packed BCn
+	/// mip chain. p_reduction_percent is the target percentage of duplicate
+	/// blocks (0 disables). Supported formats are BC1, BC3, BC4, BC5 and BC7;
+	/// unsupported/uncompressed formats, invalid parameters, and mismatched byte
+	/// sizes are returned unchanged. Output stays ordinary BCn data, so runtime
+	/// loading needs no reverse transform.
+	static PackedByteArray bler_condition(const PackedByteArray &p_raw_data, int p_width, int p_height, int p_image_format, int p_mip_count, int p_reduction_percent);
 
 	static bool is_format_supported(int p_image_format);
 	static int godot_format_to_rd_format(int p_image_format, bool p_is_srgb = false);

@@ -57,6 +57,10 @@ Three presets are provided in the Import dock:
 
   Splits each GDeflate or uncompressed mip into independent chunks of at most this many uncompressed KiB (`0` keeps one stream per mip). Chunks bound the largest DirectStorage request so large textures do not force the staging buffer to hold a whole mip. Block-compressed formats keep every chunk boundary on a 4-row block boundary. Zstd always uses row-aligned frames of about 256 KiB regardless of this option.
 
+- **`compression/bler_reduction`** (`int`, default: `0`)
+
+  Opt-in, **lossy** import-time Block-Level Entropy Reduction (BLER) applied after VRAM block compression, on supported BCn formats only (BC1, BC3, BC4, BC5, and BC7). **Off (`0`)** is the default and leaves output byte-identical; **Conservative 10% (`10`)** is the safer starting point when enabling BLER; **Aggressive 25% (`25`)** targets more duplicate 4x4 blocks for larger disk savings and needs visual review. BLER merges similar blocks into identical encodings so the disk codec finds more matches; the stored texture is still ordinary BCn data with no runtime reverse transform. It works with GDeflate, Zstd, and None. Unsupported formats (including BC2 and BC6H) and VRAM Uncompressed imports are skipped safely. **Warning:** BLER is lossy and permanent for the imported asset. PSNR is not a sufficient perceptual metric; review affected textures visually, especially normal maps, masks, and UI or gradient content.
+
 - **`compression/color_space`** (`int`, default: `1`)
 
   Selects the color space stored in the `.dstex` header: **Linear (`0`)** for normal maps, roughness, metallic, masks, or lookup tables (creates a linear UNORM GPU format); **sRGB (`1`)** for standard color textures such as albedo/diffuse maps (creates the sRGB counterpart GPU format so hardware sampling decodes to linear). Independent from channel packing.

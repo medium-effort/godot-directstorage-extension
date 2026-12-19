@@ -45,6 +45,13 @@
 		<member name="compression/chunk_size_kb" type="int" setter="" getter="" default="8192">
 			Split large GDeflate mips into independently staged chunks. Zstd always uses row-aligned frames of about 256 KiB.
 		</member>
+		<member name="compression/bler_reduction" type="int" setter="" getter="" default="0">
+			Opt-in, [b]lossy[/b] import-time Block-Level Entropy Reduction (BLER) applied to each VRAM-compressed slice after block compression, on supported BCn formats only (BC1, BC3, BC4, BC5, and BC7). The encoded result remains ordinary BCn data with no runtime reverse transform.
+			[b]Off (0):[/b] Disabled (default); output is unchanged.
+			[b]Conservative (10):[/b] Targets about 10% duplicate 4x4 blocks.
+			[b]Aggressive (25):[/b] Targets about 25% duplicate blocks and requires visual review.
+			Unsupported formats (for example BC6H HDR slices) and uncompressed slices are skipped safely. [b]Warning:[/b] BLER is lossy and permanent for the imported asset. PSNR is not a sufficient perceptual metric; review affected textures visually.
+		</member>
 		<member name="compatibility/as_image_texture" type="bool" setter="" getter="" default="false">
 			Force CPU ImageTexture loading even on D3D12.
 		</member>

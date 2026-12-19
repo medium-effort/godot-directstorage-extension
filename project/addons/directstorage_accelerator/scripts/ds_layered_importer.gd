@@ -146,6 +146,12 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 			"hint_string": "0,65536,1024,or_greater",
 		},
 		{
+			"name": "compression/bler_reduction",
+			"default_value": IMPORTER.BLER_REDUCTION_OFF,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": IMPORTER.BLER_REDUCTION_HINT_STRING,
+		},
+		{
 			"name": "compatibility/as_image_texture",
 			"default_value": false,
 		},
@@ -153,7 +159,8 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 
 
 func _get_option_visibility(_path: String, option_name: StringName, options: Dictionary) -> bool:
-	if option_name == &"compress/high_quality" or option_name == &"compress/channel_pack":
+	if option_name == &"compress/high_quality" or option_name == &"compress/channel_pack" \
+			or option_name == &"compression/bler_reduction":
 		return _is_vram_compressed(int(options.get("compress/mode", 0)))
 	var disk_compression := int(options.get("compression/disk_compression", IMPORTER.default_disk_compression()))
 	if option_name == &"compression/gdeflate_level":
@@ -281,9 +288,25 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 		layer_data.append(slice.get_data())
 		final_mip_count = (slice.get_mipmap_count() + 1) if slice.has_mipmaps() else 1
 
+	var bler_reduction: int = clampi(int(options.get("compression/bler_reduction", IMPORTER.BLER_REDUCTION_OFF)), 0, 100)
+	var bler_applied := false
 	var layers: Array[PackedByteArray] = []
 	for data in layer_data:
-		layers.append(data)
+		var layer_payload := data
+		if bler_reduction > 0 and vram_compressed and IMPORTER.BLER_SUPPORTED_FORMATS.has(output_format):
+			var conditioned: PackedByteArray = ClassDB.class_call_static(
+				"DSTex", "bler_condition", data, output_width, output_height,
+				output_format, final_mip_count, bler_reduction)
+			if conditioned.size() == data.size():
+				layer_payload = conditioned
+				bler_applied = true
+			else:
+				push_warning(LOG_PREFIX + "BLER conditioning returned an unexpected size; keeping the unconditioned payload.")
+		layers.append(layer_payload)
+	if bler_applied:
+		push_warning(LOG_PREFIX + "BLER %d%% is lossy. It merges similar 4x4 BCn slice blocks for smaller disk payloads; review results visually because PSNR is not a sufficient perceptual metric." % bler_reduction)
+	elif bler_reduction > 0 and vram_compressed:
+		push_warning(LOG_PREFIX + "BLER skipped for unsupported or uncompressed slice format %d." % output_format)
 
 	# compression/gdeflate_level == 0 already means "store raw footprints" for
 	# legacy sidecars; new imports choose the codec explicitly below.

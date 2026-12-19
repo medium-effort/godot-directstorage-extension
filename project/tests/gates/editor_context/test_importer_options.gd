@@ -77,6 +77,11 @@ func _run() -> void:
 	_check(_importer._get_option_visibility("", &"compress/channel_pack", {"compression/mode": 0}), "channel_pack visible in compressed mode")
 	_check(not _importer._get_option_visibility("", &"compress/channel_pack", {"compression/mode": 1}), "channel_pack hidden in uncompressed mode")
 	_check(_importer._get_option_visibility("", &"compress/normal_map", {"compression/mode": 1}), "normal_map stays visible when uncompressed")
+	_check(d3d.has("compression/bler_reduction"), "BLER option exists")
+	_check(int(d3d["compression/bler_reduction"]) == 0, "BLER defaults off")
+	_check(int(d2d["compression/bler_reduction"]) == 0, "BLER defaults off in 2D preset")
+	_check(_importer._get_option_visibility("", &"compression/bler_reduction", {"compression/mode": 0}), "BLER visible in compressed mode")
+	_check(not _importer._get_option_visibility("", &"compression/bler_reduction", {"compression/mode": 1}), "BLER hidden in uncompressed mode")
 
 	var mode_usage := 0
 	for option in opts_3d:
@@ -163,6 +168,35 @@ func _run() -> void:
 			var pixel := remap_image.get_pixel(0, 0)
 			_check(absf(pixel.r - 0.25) < 0.02 and absf(pixel.b - 0.0) < 0.02, "channel remap swaps red and blue")
 
+	# BLER: default/0 byte parity, enabled BCn mutation, and safe skip on uncompressed.
+	var bler_common := _with(d3d, {
+		"compression/disk_compression": 0,
+		"compression/high_quality": false,
+		"compression/color_space": 1,
+		"mipmaps/generate": true,
+	})
+	var bler_off_opts := _with(bler_common, {"compression/bler_reduction": 0})
+	var bler_25_opts := _with(bler_common, {"compression/bler_reduction": 25})
+	var bler_off := _import_fixture(rgba_fixture, "bler_off", bler_off_opts)
+	var bler_25 := _import_fixture(rgba_fixture, "bler_25", bler_25_opts)
+	if bler_off.has("path") and bler_25.has("path"):
+		_check(_file_bytes(bler_off["path"]) != _file_bytes(bler_25["path"]), "BLER 25% mutates supported BCn payload")
+		_check(int(bler_off["header"]["pixel_format"]) == int(bler_25["header"]["pixel_format"]), "BLER keeps the pixel format")
+		_check(int(bler_off["header"]["mip_count"]) == int(bler_25["header"]["mip_count"]), "BLER keeps the mip count")
+		_check(int(bler_25["header"]["compression_format"]) == 0, "BLER works with the None disk codec")
+		var bler_tex: Texture2D = load(bler_25["path"])
+		_check(bler_tex != null, "BLER conditioned texture loads")
+	var bler_uncomp_opts := _with(bler_common, {
+		"compression/mode": 1,
+		"mipmaps/generate": false,
+		"compression/bler_reduction": 25,
+	})
+	var bler_uncomp := _import_fixture(rgba_fixture, "bler_uncomp", bler_uncomp_opts)
+	if bler_uncomp.has("path"):
+		var bler_uncomp_off := _import_fixture(rgba_fixture, "bler_uncomp_off", _with(bler_uncomp_opts, {"compression/bler_reduction": 0}))
+		if bler_uncomp_off.has("path"):
+			_check(_file_bytes(bler_uncomp["path"]) == _file_bytes(bler_uncomp_off["path"]), "BLER is skipped for VRAM Uncompressed imports")
+
 	var normal_fixture := TMP_DIR + "/normal.png"
 	_make_normal_png(normal_fixture, 8, 8)
 	_cleanup.append(normal_fixture)
@@ -237,6 +271,10 @@ func _test_layered_importer() -> void:
 	var layered_importer := ResourceImporterDirectStorageTexture2DArray.new()
 	var options := _defaults(layered_importer._get_import_options("", 0))
 	options["compression/gdeflate_level"] = 0 # raw footprints, no codec round-trip
+	_check(options.has("compression/bler_reduction"), "layered BLER option exists")
+	_check(int(options["compression/bler_reduction"]) == 0, "layered BLER defaults off")
+	_check(layered_importer._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 0}), "layered BLER visible in compressed mode")
+	_check(not layered_importer._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 1}), "layered BLER hidden in uncompressed mode")
 
 	# Two-slice stacked sheet: layers are sliced horizontally.
 	var sheet_path := TMP_DIR + "/layered_sheet.png"
@@ -254,6 +292,17 @@ func _test_layered_importer() -> void:
 		_check(int(header.get("texture_type", 0)) == 1, "layered import is a 2D_ARRAY")
 		_check(int(header.get("width", 0)) == 32, "layered import slice width is 32")
 		_check(int(header.get("height", 0)) == 64, "layered import slice height is 64")
+		var bler_layers: Array[String] = []
+		options["compression/bler_reduction"] = 25
+		error = layered_importer._import(sheet_path, TMP_DIR + "/layered_two_bler", options, [], bler_layers)
+		_check(error == OK, "layered importer accepts BLER 25%% (%s)" % error_string(error))
+		if error == OK and not bler_layers.is_empty():
+			_cleanup.append(bler_layers[0])
+			_check(_file_bytes(generated[0]) != _file_bytes(bler_layers[0]), "layered BLER 25% mutates slice payloads")
+			var bler_header: Dictionary = dstex.read_header(bler_layers[0])
+			_check(int(bler_header.get("depth_or_layers", 0)) == 2, "layered BLER keeps the layer count")
+			_check(int(bler_header.get("pixel_format", -1)) == int(header.get("pixel_format", -2)), "layered BLER keeps the slice format")
+		options["compression/bler_reduction"] = 0
 
 	# One-slice LightmapGI atlas stays a 2D_ARRAY container.
 	var single_path := TMP_DIR + "/layered_single.png"
@@ -290,6 +339,15 @@ func _test_layered_importer() -> void:
 		ProjectSettings.set_setting(ONE_SLICE_SETTING, prev_setting)
 	else:
 		ProjectSettings.clear(ONE_SLICE_SETTING)
+
+
+func _file_bytes(path: String) -> PackedByteArray:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return PackedByteArray()
+	var data := file.get_buffer(int(file.get_length()))
+	file.close()
+	return data
 
 
 func _defaults(options: Array) -> Dictionary:

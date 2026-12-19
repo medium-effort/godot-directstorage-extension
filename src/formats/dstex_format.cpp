@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "dstex_format.h"
+#include "compression/bler_conditioner.h"
 #include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_decompressor.h"
@@ -1030,6 +1031,11 @@ void DSTex::_bind_methods() {
 	ClassDB::bind_static_method("DSTex", D_METHOD("get_srgb_rd_format", "rd_format"), &DSTex::get_srgb_rd_format);
 	ClassDB::bind_static_method("DSTex", D_METHOD("normalize_image", "image"), &DSTex::normalize_image);
 	ClassDB::bind_static_method("DSTex", D_METHOD("remap_channels", "image", "red", "green", "blue", "alpha"), &DSTex::remap_channels);
+	ClassDB::bind_static_method("DSTex", D_METHOD("bler_condition", "raw_data", "width", "height", "format", "mip_count", "reduction_percent"), &DSTex::bler_condition);
+}
+
+PackedByteArray DSTex::bler_condition(const PackedByteArray &p_raw_data, int p_width, int p_height, int p_image_format, int p_mip_count, int p_reduction_percent) {
+	return BLERConditioner::condition(p_raw_data, p_width, p_height, p_image_format, p_mip_count, p_reduction_percent);
 }
 
 DSTex::DSTex() {

@@ -179,6 +179,182 @@ func test_dstex_writers_accept_zstd_codec() -> void:
 	assert_eq(int(flat_header.get("compression_format", -1)), 2)
 
 
+func test_bler_native_condition_contract() -> void:
+	if not ClassDB.class_exists("DSTex"):
+		pending("DSTex class requires the built GDExtension")
+		return
+	var payload := PackedByteArray()
+	payload.resize(32)
+	var endpoints := [[100, 100], [101, 101], [200, 200], [201, 201]]
+	for b in 4:
+		payload[b * 8] = endpoints[b][0]
+		payload[b * 8 + 1] = endpoints[b][1]
+	var disabled: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", payload, 8, 8, Image.FORMAT_RGTC_R, 1, 0)
+	assert_true(disabled == payload)
+	var unsupported_dxt3: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", payload, 8, 8, Image.FORMAT_DXT3, 1, 25)
+	assert_true(unsupported_dxt3 == payload)
+	var unsupported_rgba8: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", payload, 8, 8, Image.FORMAT_RGBA8, 1, 25)
+	assert_true(unsupported_rgba8 == payload)
+	var wrong_size: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", payload, 16, 16, Image.FORMAT_RGTC_R, 1, 25)
+	assert_true(wrong_size == payload)
+	var conditioned: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", payload, 8, 8, Image.FORMAT_RGTC_R, 1, 25)
+	assert_eq(conditioned.size(), payload.size())
+	assert_true(conditioned != payload)
+	for i in 8:
+		assert_eq(conditioned[8 + i], conditioned[i])
+		assert_eq(conditioned[24 + i], conditioned[16 + i])
+
+
+func test_bler_option_defaults_and_visibility() -> void:
+	if not ClassDB.can_instantiate("EditorImportPlugin"):
+		pending("EditorImportPlugin requires --editor context")
+		return
+	var importer := ResourceImporterDirectStorageTexture.new()
+	assert_eq(IMPORTER_SCRIPT.BLER_REDUCTION_OFF, 0)
+	assert_eq(IMPORTER_SCRIPT.BLER_REDUCTION_CONSERVATIVE, 10)
+	assert_eq(IMPORTER_SCRIPT.BLER_REDUCTION_AGGRESSIVE, 25)
+	assert_true(IMPORTER_SCRIPT.BLER_REDUCTION_HINT_STRING.contains("Off:0"))
+	assert_true(IMPORTER_SCRIPT.BLER_REDUCTION_HINT_STRING.contains("10"))
+	assert_true(IMPORTER_SCRIPT.BLER_REDUCTION_HINT_STRING.contains("25"))
+	assert_true(IMPORTER_SCRIPT.BLER_REDUCTION_HINT_STRING.to_lower().contains("lossy"))
+	var d3d := _defaults(importer._get_import_options("", 1))
+	var d2d := _defaults(importer._get_import_options("", 2))
+	assert_true(d3d.has("compression/bler_reduction"))
+	assert_eq(int(d3d["compression/bler_reduction"]), 0)
+	assert_eq(int(d2d["compression/bler_reduction"]), 0)
+	assert_true(importer._get_option_visibility("", &"compression/bler_reduction", {"compression/mode": 0}))
+	assert_false(importer._get_option_visibility("", &"compression/bler_reduction", {"compression/mode": 1}))
+
+	var layered := ResourceImporterDirectStorageTexture2DArray.new()
+	var layered_defaults := _defaults(layered._get_import_options("", 0))
+	assert_true(layered_defaults.has("compression/bler_reduction"))
+	assert_eq(int(layered_defaults["compression/bler_reduction"]), 0)
+	assert_true(layered._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 0}))
+	assert_false(layered._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 1}))
+	assert_true(layered._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 2}))
+	assert_false(layered._get_option_visibility("", &"compression/bler_reduction", {"compress/mode": 3}))
+
+
+func test_bler_off_parity_enabled_conditioning_and_skip() -> void:
+	if not ClassDB.can_instantiate("EditorImportPlugin"):
+		pending("EditorImportPlugin requires --editor context")
+		return
+	var importer := ResourceImporterDirectStorageTexture.new()
+	var base := _defaults(importer._get_import_options("", 1))
+	var fixture := TMP_DIR.path_join("bler_gradient.png")
+	_make_png(fixture, 128, 128, Image.FORMAT_RGBA8, false)
+	var common := _with(base, {
+		"compression/mode": 0,
+		"compression/disk_compression": 0,
+		"compression/high_quality": false,
+		"compression/color_space": 1,
+		"mipmaps/generate": true,
+	})
+	var omitted_opts := common.duplicate()
+	omitted_opts.erase("compression/bler_reduction")
+	var off := _import_fixture(importer, fixture, "bler_off", omitted_opts)
+	var zero := _import_fixture(importer, fixture, "bler_zero", _with(common, {"compression/bler_reduction": 0}))
+	assert_true(_file_bytes(off["path"]) == _file_bytes(zero["path"]), "BLER default/0 must be byte-identical")
+	var supported_rd_formats := [
+		RenderingDevice.DATA_FORMAT_BC1_RGB_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC1_RGB_SRGB_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC1_RGBA_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC1_RGBA_SRGB_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC3_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC3_SRGB_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC4_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC5_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC7_UNORM_BLOCK,
+		RenderingDevice.DATA_FORMAT_BC7_SRGB_BLOCK,
+	]
+	assert_true(supported_rd_formats.has(int(off["header"]["pixel_format"])), "fixture must import as a BLER-supported BCn format")
+
+	var conditioned_opts := _with(common, {"compression/bler_reduction": 25})
+	var conditioned := _import_fixture(importer, fixture, "bler_25", conditioned_opts)
+	assert_eq(int(conditioned["header"]["pixel_format"]), int(off["header"]["pixel_format"]))
+	assert_eq(int(conditioned["header"]["mip_count"]), int(off["header"]["mip_count"]))
+	assert_eq(int(conditioned["header"]["compression_format"]), 0)
+	assert_true(_file_bytes(conditioned["path"]) != _file_bytes(off["path"]), "BLER 25% must mutate supported BCn payloads")
+	assert_not_null(load(conditioned["path"]))
+
+	# VRAM Uncompressed never invokes BLER: the file stays byte-identical to Off.
+	var uncomp_common := _with(common, {"compression/mode": 1, "mipmaps/generate": false})
+	var uncomp_off := _import_fixture(importer, fixture, "bler_uncomp_off", _with(uncomp_common, {"compression/bler_reduction": 0}))
+	var uncomp_on := _import_fixture(importer, fixture, "bler_uncomp_on", _with(uncomp_common, {"compression/bler_reduction": 25}))
+	assert_true(_file_bytes(uncomp_off["path"]) == _file_bytes(uncomp_on["path"]))
+
+	# Unsupported and uncompressed formats are returned unchanged by the native helper.
+	var synthetic := PackedByteArray()
+	synthetic.resize(32)
+	for i in synthetic.size():
+		synthetic[i] = i
+	var unsupported_dxt3: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", synthetic, 8, 8, Image.FORMAT_DXT3, 1, 25)
+	var unsupported_rgba8: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", synthetic, 8, 8, Image.FORMAT_RGBA8, 1, 25)
+	var disabled_rgtc: PackedByteArray = ClassDB.class_call_static(
+		"DSTex", "bler_condition", synthetic, 8, 8, Image.FORMAT_RGTC_R, 1, 0)
+	assert_true(unsupported_dxt3 == synthetic)
+	assert_true(unsupported_rgba8 == synthetic)
+	assert_true(disabled_rgtc == synthetic)
+
+
+func test_bler_layered_importer_off_parity_and_enabled_conditioning() -> void:
+	if not ClassDB.can_instantiate("EditorImportPlugin"):
+		pending("EditorImportPlugin requires --editor context")
+		return
+	var layered := ResourceImporterDirectStorageTexture2DArray.new()
+	var base := _defaults(layered._get_import_options("", 0))
+	var fixture := TMP_DIR.path_join("bler_layered_sheet.png")
+	_make_png(fixture, 64, 64, Image.FORMAT_RGBA8, false)
+	var common := _with(base, {
+		"slices/horizontal": 2,
+		"slices/vertical": 1,
+		"compress/mode": 0,
+		"compress/high_quality": false,
+		"compress/color_space": 1,
+		"mipmaps/generate": false,
+		"compression/disk_compression": 0,
+	})
+	var omitted_opts := common.duplicate()
+	omitted_opts.erase("compression/bler_reduction")
+	var off_generated := _layered_import_fixture(layered, fixture, "bler_layered_off", omitted_opts)
+	var zero_generated := _layered_import_fixture(layered, fixture, "bler_layered_zero", _with(common, {"compression/bler_reduction": 0}))
+	assert_true(_file_bytes(off_generated[0]) == _file_bytes(zero_generated[0]), "layered BLER default/0 must be byte-identical")
+	var on_generated := _layered_import_fixture(layered, fixture, "bler_layered_25", _with(common, {"compression/bler_reduction": 25}))
+	assert_true(_file_bytes(on_generated[0]) != _file_bytes(off_generated[0]), "layered BLER 25% must mutate supported BCn slices")
+	var dstex: Variant = ClassDB.instantiate("DSTex")
+	var off_header: Dictionary = dstex.read_header(off_generated[0])
+	var on_header: Dictionary = dstex.read_header(on_generated[0])
+	assert_eq(int(on_header.get("depth_or_layers", 0)), 2)
+	assert_eq(int(on_header.get("pixel_format", 0)), int(off_header.get("pixel_format", -1)))
+	assert_eq(int(on_header.get("width", 0)), 32)
+	assert_eq(int(on_header.get("height", 0)), 64)
+
+
+func _file_bytes(path: String) -> PackedByteArray:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return PackedByteArray()
+	var data := file.get_buffer(int(file.get_length()))
+	file.close()
+	return data
+
+
+func _layered_import_fixture(importer: ResourceImporterDirectStorageTexture2DArray, source: String, tag: String, options: Dictionary) -> Array[String]:
+	var generated: Array[String] = []
+	var save_base := TMP_DIR.path_join(tag)
+	var error: Error = importer._import(source, save_base, options, [], generated)
+	assert_eq(error, OK)
+	assert_false(generated.is_empty())
+	return generated
+
+
 func _defaults(options: Array) -> Dictionary:
 	var result := {}
 	for option in options:

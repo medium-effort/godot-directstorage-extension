@@ -32,6 +32,17 @@ const FORMAT_VERSION := 5
 ## Shared default for new imports and migration adopt sidecars.
 const DEFAULT_GDEFLATE_LEVEL := 3
 const DEFAULT_ZSTD_LEVEL := 3
+const BLER_REDUCTION_OFF := 0
+const BLER_REDUCTION_CONSERVATIVE := 10
+const BLER_REDUCTION_AGGRESSIVE := 25
+const BLER_REDUCTION_HINT_STRING := "Off:0,Conservative 10% (Lossy):10,Aggressive 25% (Lossy):25"
+const BLER_SUPPORTED_FORMATS := [
+	Image.FORMAT_DXT1,
+	Image.FORMAT_DXT5,
+	Image.FORMAT_RGTC_R,
+	Image.FORMAT_RGTC_RG,
+	Image.FORMAT_BPTC_RGBA,
+]
 
 # Replaces the single v5 compression/source enum. The sRGB flag is the only
 # part .dstex stores explicitly; channel interpretation is a compression-time
@@ -101,6 +112,13 @@ const COLOR_OPTION_KEYS := ["compression/color_space", "compress/normal_map", "c
 ##   stream at load time and the staging buffer has to cover a whole mip, so keep
 ##   it non-zero for new assets. Zstd always uses row-aligned frames of about
 ##   256 KiB regardless of this option.
+## - [b]compression/bler_reduction[/b]: opt-in, LOSSY import-time Block-Level
+##   Entropy Reduction (BLER) applied after VRAM block compression on BC1, BC3,
+##   BC4, BC5, and BC7 payloads. 0 = Off (default), 10 = Conservative, 25 =
+##   Aggressive. It merges similar 4x4 blocks into identical encodings to improve
+##   disk compression; output remains ordinary BCn data with no runtime
+##   transform. Unsupported formats and VRAM Uncompressed imports are skipped.
+##   Review enabled results visually: PSNR is not a sufficient perceptual metric.
 ## - [b]mipmaps/generate[/b]: Generate a full mip chain.
 ## - [b]process/size_limit[/b]: Resize the longer edge before mip generation.
 ## - [b]process/channel_remap/red|green|blue|alpha[/b]: Swizzle, invert, or replace channels (e.g. pack PBR masks, flip normal-map Y).
@@ -247,6 +265,12 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 			"hint_string": "0,65536,1024,or_greater",
 		},
 		{
+			"name": "compression/bler_reduction",
+			"default_value": BLER_REDUCTION_OFF,
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": BLER_REDUCTION_HINT_STRING,
+		},
+		{
 			"name": "mipmaps/generate",
 			"default_value": not is_2d,
 			"property_hint": PROPERTY_HINT_NONE,
@@ -304,7 +328,8 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 
 ## Hides options that do not apply to the current compression mode or disk compression codec.
 func _get_option_visibility(path: String, option_name: StringName, options: Dictionary) -> bool:
-	if option_name == &"compression/high_quality" or option_name == &"compress/channel_pack":
+	if option_name == &"compression/high_quality" or option_name == &"compress/channel_pack" \
+			or option_name == &"compression/bler_reduction":
 		return int(options.get("compression/mode", 0)) == 0
 	var disk_compression := int(options.get("compression/disk_compression", default_disk_compression()))
 	if option_name == &"compression/gdeflate_level":
@@ -600,6 +625,20 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	var height := img.get_height()
 	var format := img.get_format()
 	var mip_count: int = (img.get_mipmap_count() + 1) if img.has_mipmaps() else 1
+	var bler_reduction: int = clampi(int(options.get("compression/bler_reduction", BLER_REDUCTION_OFF)), 0, 100)
+	var bler_applied := false
+	if bler_reduction > 0 and compression_mode == 0 and BLER_SUPPORTED_FORMATS.has(format):
+		var conditioned: PackedByteArray = ClassDB.class_call_static(
+			"DSTex", "bler_condition", raw_data, width, height, format, mip_count, bler_reduction)
+		if conditioned.size() == raw_data.size():
+			raw_data = conditioned
+			bler_applied = true
+		else:
+			push_warning("[DirectStorage Importer] Asset '%s': BLER conditioning returned an unexpected size; keeping the unconditioned payload." % source_file)
+	elif bler_reduction > 0 and compression_mode == 0:
+		push_warning("[DirectStorage Importer] Asset '%s': BLER skipped for unsupported or uncompressed format %d." % [source_file, format])
+	if bler_applied:
+		push_warning("[DirectStorage Importer] Asset '%s': BLER %d%% is lossy. It merges similar 4x4 BCn blocks for smaller disk payloads; review results visually because PSNR is not a sufficient perceptual metric." % [source_file, bler_reduction])
 	var disk_compression: int = int(options.get("compression/disk_compression", default_disk_compression()))
 	if disk_compression != DISK_COMPRESSION_NONE and disk_compression != DISK_COMPRESSION_GDEFLATE \
 			and disk_compression != DISK_COMPRESSION_ZSTD:
@@ -650,5 +689,8 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	elif disk_compression == DISK_COMPRESSION_ZSTD:
 		codec_label = "Zstd"
 		codec_level = zstd_level
-	print("[DirectStorage Importer] Imported ", source_file, " -> ", out_file_path, " (Mode: ", effective_codec, ", Disk Codec: ", codec_label, ", Level: ", codec_level, ", As ImageTexture: ", as_image_texture, ")")
+	var bler_label := "Off"
+	if bler_reduction > 0:
+		bler_label = (str(bler_reduction) + "% (lossy)") if bler_applied else (str(bler_reduction) + "% (skipped)")
+	print("[DirectStorage Importer] Imported ", source_file, " -> ", out_file_path, " (Mode: ", effective_codec, ", Disk Codec: ", codec_label, ", Level: ", codec_level, ", BLER: ", bler_label, ", As ImageTexture: ", as_image_texture, ")")
 	return OK
