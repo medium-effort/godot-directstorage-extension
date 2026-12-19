@@ -2499,6 +2499,9 @@ bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 		if (ctx == nullptr || ctx->get_zstd_support_tier() < 2) {
 			return false;
 		}
+		if (!static_cast<bool>(dsgd_settings::get_setting("loader_zstd_gpu", "loader_zstd_gpu", true))) {
+			return false;
+		}
 	}
 	if (p_payload.as_image_texture) {
 		return false;

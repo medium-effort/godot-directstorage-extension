@@ -242,10 +242,11 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 				"usage": PROPERTY_USAGE_DEFAULT
 			},
 			# Windows keeps the source codec by default. The shipped 1.4
-			# DirectStorage runtime has an opt-in GPU Zstd path
-			# (loader_zstd_gpu) that can use the shader fallback; other
-			# platforms use Zstd by default because the software fallback
-			# and CPU loader decode it and repack is fast enough.
+			# DirectStorage runtime has a GPU Zstd path (loader_zstd_gpu,
+			# default on for GPU-capable tiers) that can use the shader
+			# fallback; other platforms use Zstd by default because the
+			# software fallback and CPU loader decode it and repack is fast
+			# enough.
 			"default_value": 2 if not _is_windows_platform(platform) else 0,
 		},
 		{

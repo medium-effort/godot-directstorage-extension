@@ -1509,8 +1509,8 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 		return counts.has(key) ? static_cast<int64_t>(counts[key]) : static_cast<int64_t>(0);
 	};
 
-	// Default opt-in is off: the Zstd payload must stay on the CPU loader and
-	// record the dedicated zstd_gpu_unavailable fallback reason, not gpu_failed.
+	// Explicit opt-out: the Zstd payload must stay on the CPU loader and record
+	// the dedicated zstd_gpu_unavailable fallback reason, not gpu_failed.
 	ps->set_setting(loader_gate_key, false);
 	const godot::Dictionary before = ds->get_loader_stats();
 	const int64_t gpu_loads_before = static_cast<int64_t>(before["loader_gpu_loads"]);

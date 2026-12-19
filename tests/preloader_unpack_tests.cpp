@@ -464,6 +464,18 @@ GDEX_TEST_T(preloader_gpu, zstd_gpu_tier_gating, TAG_UNIT) {
 		GDEX_SKIP("DSContext singleton unavailable.");
 	}
 	ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String loader_gate_key("dsgd_extension/loader_zstd_gpu");
+	const bool had_loader_gate = ps->has_setting(loader_gate_key);
+	const godot::Variant previous_loader_gate = had_loader_gate ? ps->get_setting(loader_gate_key) : godot::Variant();
+	ctx.add_teardown([ps, loader_gate_key, had_loader_gate, previous_loader_gate]() {
+		if (had_loader_gate) {
+			ps->set_setting(loader_gate_key, previous_loader_gate);
+		} else {
+			ps->clear(loader_gate_key);
+		}
+	});
 
 	godot::DSPreloader::Payload plain;
 	plain.engine_path = "res://test_gpu_zstd_plain.dstex";
@@ -484,6 +496,9 @@ GDEX_TEST_T(preloader_gpu, zstd_gpu_tier_gating, TAG_UNIT) {
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
 	ds->_debug_set_zstd_support_tier_override_for_testing(3);
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+	ps->set_setting(loader_gate_key, false);
+	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
+	ps->set_setting(loader_gate_key, true);
 	ds->_debug_set_zstd_support_tier_override_for_testing(1);
 	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(plain));
 	ds->_debug_set_zstd_support_tier_override_for_testing(0);
