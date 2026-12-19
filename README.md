@@ -63,6 +63,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 - [Migration Guide](docs/migration-guide.md) - Batch-converting existing project textures to `.dstex` and rolling back
 - [Texture Import & Compression](docs/import-and-compression.md) - `.dstex` workflow, NPOT sizing, GDeflate level guidance, and chunked payloads
 - [Runtime Streaming, Prewarm & Caching](docs/runtime-streaming-and-prewarm.md) - GPU/CPU fallback, volume I/O, `DSPreloader` streaming, `DSTextureCache` ownership, stall diagnostics, and Runtime API
+- [Scene Mounting & Progressive Attach](docs/scene-mounting-and-progressive-attach.md) - Designing game scenes for frame-budgeted mounting, deferred-call ordering, `current_scene` handoff, and safe shell teardown
 - [Diagnostics, Profiling & Benchmarking](docs/diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` capability/loader diagnostics, `DSRuntime` slice telemetry, and mode-switching
 - [Benchmarks & Performance Analysis](docs/benchmarks.md) - Full cold-boot, background-streaming, and footprint breakdown for `arena_v2` and `bistro`
 - [Addon Reference](project/addons/directstorage_accelerator/README.md) - `.dstex` import settings, `dsgd_extension/*` Project Settings, export preset options, and the LightmapGI layered-texture workflow

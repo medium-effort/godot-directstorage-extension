@@ -1,6 +1,6 @@
 # DSGD Project Quirks, Design Contracts & Real-World Lessons
 
-Last updated: 11 December 2026
+Last updated: 15 December 2026
 
 Project-owned half of the quirk split. Engine-owned behavior lives in `GODOT_QUIRKS.md` (`Q01`-`Q91`); this file carries the entries whose subject is this extension's own design, formats, caches, benchmarks, and build pipeline. A stock Godot project would not hit these without the extension.
 
@@ -36,6 +36,7 @@ Engine-doc tombstones and the project quick reference are not written yet.
 | P15 | Q47 | active (updated) | Fixture Deletes on Fresh res:// Files Fail (Defender Locks and the DirectStorage File Cache) |
 | P16 | Q48 | retired | Background Ingestion Tasks Must Not Starve Main-Thread GPU Texture Completion |
 | P17 | Q51 | active | GDExtension Editor Binary Redundancy & The 2-Binary Model |
+| P18 | new | active | Progressive Attach Breaks Deferred-Call and First-Process Ordering |
 
 ---
 
@@ -475,5 +476,36 @@ windows.editor.x86_64 = "bin/dsgd_64.debug.dll"
 windows.debug.x86_64 = "bin/dsgd_64.debug.dll"
 windows.release.x86_64 = "bin/dsgd_64.dll"
 ```
+
+---
+
+## P18. Progressive Attach Breaks Deferred-Call and First-Process Ordering
+
+Formerly: new project quirk (not moved from an engine entry). Related to `Q16`.
+
+Status: active.
+
+### Why This Is a Project Quirk
+
+Stock Godot enters a scene synchronously: `PackedScene.instantiate()` builds the tree and `add_child()` enters every branch in one call, so all `_ready()` callbacks run before any deferred call flushes or any `_process()` callback runs. DSGD's sliced mount deliberately spreads instantiation, attachment, and optional reveal across frames, which changes that ordering contract. A stock Godot project does not take this path without opting into the extension's frame-budgeted mounting.
+
+This is distinct from engine lifecycle quirks such as `Q16`; the ordering difference comes from DSGD's progressive attach, not from an engine defect.
+
+### The Trap / Symptom
+
+A game that assumes native `_ready()` ordering can crash with an access violation under a sliced mount even though it runs cleanly on the synchronous fallback path. In the DOGWALK integration, a menu branch scheduled `call_deferred("init_camera")` from `_ready()`; the deferred callback ran at frame end while the world branch was still parked, read a still-null `Context.level` (which the world branch had not entered yet to assign), and crashed in `Node::find_child` on the invalid reference. Guarding that exposed a second failure class: per-frame consumers such as `mouse_cursor._process` read null `Context.camera` and `Context.chocomel` while the world branch was not attached yet.
+
+Game-side guards in 17 files removed the crash and the budget-4000 run completed clean with all expected marks. The fix was game-side because the slicer attached branches exactly as configured; the missing contract was in game design assumptions and documentation.
+
+### The Rule
+
+Treat `_ready()` in a progressively attached scene as structural setup only, not as proof that sibling branches or scene-assigned globals exist:
+
+- Start gameplay or initialize cross-branch state after `await DSGD.mount_scene_async(...)` returns, or wait for an explicit handoff signal from the boot shell.
+- Guard `call_deferred()` callbacks and `_process()` / `_physics_process()` consumers with `is_instance_valid(reference) and reference.is_inside_tree()` before dereferencing shared nodes or singleton fields.
+- Assign shared `Context` / singleton state from outside the mounted scene, or guard every reader until the mount completes.
+- Keep the default `make_current = false` unless the caller is mounting under `SceneTree.root` and wants the root retargeted before `_ready()`. With `make_current = true`, the previous current scene stays in the tree unless `free_previous_scene = true`, and shell teardown remains the caller's responsibility by default.
+
+The API contract is documented on `DSGD.mount_scene_async()` (`project/addons/directstorage_accelerator/scripts/dsgd.gd`) and `DSSceneSlicer` (`project/addons/directstorage_accelerator/doc_classes/DSSceneSlicer.xml`). The full game-design guide is [Scene Mounting & Progressive Attach](docs/scene-mounting-and-progressive-attach.md).
 
 ---

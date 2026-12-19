@@ -28,6 +28,8 @@ This document covers the **Installation Quick Start**, **DSTexture Import Settin
 4. **Import & Export**: Newly imported textures use the `.dstex` importer (`3D (Streaming)` preset by default) and load transparently through `ResourceLoader.load()`. On export, the `dsgd` export plugin (`dsgd Extension`) packs them into `textures.dspkg` automatically.
 5. **Inspect Diagnostics**: Open **Project > Tools > dsgd Tools... (DirectStorage) > Diagnostics...** for a read-only Editor-process snapshot (dockable on Godot 4.7+ with **Dock to Right / Make Floating**, or a standalone window on 4.3-4.6; includes chips, warnings, Overview cards, baseline diffing, and full report), or add `DSGDDebugOverlay` (`ds_debug_overlay.tscn`) to a game scene for an opt-in in-game HUD (`F3` hide/show, `F4` compact/details, draggable title bar). See [Diagnostics, Profiling & Benchmarking](../../../docs/diagnostics-and-profiling.md) for details.
 
+For frame-budgeted scene mounting and progressive-attach design rules (deferred-call ordering, per-frame guards, and `current_scene` handoff), see [Scene Mounting & Progressive Attach](../../../docs/scene-mounting-and-progressive-attach.md).
+
 
 ## DSTexture Import Settings
 
