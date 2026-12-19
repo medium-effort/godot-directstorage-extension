@@ -50,7 +50,6 @@ const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator
 const UPDATE_CHECKER_SCRIPT = preload("uid://bymj2q6myvs3")
 const MANIFEST = preload("uid://bpvs13oyasrxr")
 const IMPORT_PROFILE_SETTING: String = "dsgd_extension/default_import_profile"
-const IMPORT_DISK_COMPRESSION_SETTING: String = "dsgd_extension/default_import_disk_compression"
 const AUTO_CONVERT_LIGHTMAP_SETTING: String = "dsgd_extension/auto_convert_baked_lightmaps"
 const LAYERED_IMPORTER_NAME: String = "directstorage_texture_2d_array"
 const LEGACY_IMPORT_PROFILE_SETTING: String = "directstorage/import/default_profile"
@@ -840,16 +839,18 @@ func _register_import_profile() -> void:
 	})
 	ProjectSettings.set_as_basic(IMPORT_PROFILE_SETTING, true)
 
-	if not ProjectSettings.has_setting(IMPORT_DISK_COMPRESSION_SETTING):
-		ProjectSettings.set_setting(IMPORT_DISK_COMPRESSION_SETTING, 1)
-	ProjectSettings.set_initial_value(IMPORT_DISK_COMPRESSION_SETTING, 1)
+	var disk_compression_setting: String = MANIFEST.IMPORTER_SCRIPT.IMPORT_DISK_COMPRESSION_SETTING
+	var disk_compression_default: int = MANIFEST.IMPORTER_SCRIPT.DISK_COMPRESSION_GDEFLATE
+	if not ProjectSettings.has_setting(disk_compression_setting):
+		ProjectSettings.set_setting(disk_compression_setting, disk_compression_default)
+	ProjectSettings.set_initial_value(disk_compression_setting, disk_compression_default)
 	ProjectSettings.add_property_info({
-		"name": IMPORT_DISK_COMPRESSION_SETTING,
+		"name": disk_compression_setting,
 		"type": TYPE_INT,
 		"hint": PROPERTY_HINT_ENUM,
 		"hint_string": "None,GDeflate",
 	})
-	ProjectSettings.set_as_basic(IMPORT_DISK_COMPRESSION_SETTING, true)
+	ProjectSettings.set_as_basic(disk_compression_setting, true)
 
 	if ProjectSettings.has_setting("importer_defaults/directstorage_texture"):
 		push_warning(

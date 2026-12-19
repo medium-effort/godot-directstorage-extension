@@ -1,6 +1,7 @@
 extends GutTest
 
 const CORE = preload("res://addons/directstorage_accelerator/tools/ds_migration_core.gd")
+const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
 const Helpers = preload("res://tests/unit/_gut_helpers.gd")
 
 const IMPORTER_SCRIPT_PATH := "res://addons/directstorage_accelerator/scripts/ds_importer.gd"
@@ -1195,7 +1196,7 @@ func test_layered_importer_accepts_godot_vram_modes() -> void:
 	assert_false(LayeredImporter._is_vram_compressed(1))
 	assert_false(LayeredImporter._is_vram_compressed(3))
 
-	var key := "dsgd_extension/default_import_disk_compression"
+	var key: String = IMPORTER.IMPORT_DISK_COMPRESSION_SETTING
 	var had := ProjectSettings.has_setting(key)
 	var prev: Variant = ProjectSettings.get_setting(key) if had else null
 	ProjectSettings.set_setting(key, 0)

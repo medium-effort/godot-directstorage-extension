@@ -682,7 +682,7 @@ func test_migration_defaults_match_importer_gdeflate_level() -> void:
 
 
 func test_default_import_disk_compression_setting_applies_to_migration() -> void:
-	var key := "dsgd_extension/default_import_disk_compression"
+	var key: String = IMPORTER.IMPORT_DISK_COMPRESSION_SETTING
 	var had := ProjectSettings.has_setting(key)
 	var prev: Variant = ProjectSettings.get_setting(key) if had else null
 	ProjectSettings.set_setting(key, 0)

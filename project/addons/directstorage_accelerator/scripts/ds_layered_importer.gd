@@ -18,11 +18,11 @@ const COLOR_SPACE_LINEAR := 0
 const COLOR_SPACE_SRGB := 1
 const CHANNEL_PACK_SRGB_FRIENDLY := 0
 const CHANNEL_PACK_OPTIMIZED := 1
-const IMPORT_DISK_COMPRESSION_SETTING := "dsgd_extension/default_import_disk_compression"
+const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
 
 
 static func _default_gdeflate_level() -> int:
-	return 0 if int(ProjectSettings.get_setting(IMPORT_DISK_COMPRESSION_SETTING, 1)) == 0 else 3
+	return 0 if IMPORTER.default_disk_compression() == IMPORTER.DISK_COMPRESSION_NONE else IMPORTER.DEFAULT_GDEFLATE_LEVEL
 
 
 ## Godot's 2d_array_texture writes compress/mode = 2 (VRAM Compressed) and 3
