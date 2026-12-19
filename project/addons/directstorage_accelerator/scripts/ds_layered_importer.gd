@@ -18,7 +18,7 @@ const COLOR_SPACE_LINEAR := 0
 const COLOR_SPACE_SRGB := 1
 const CHANNEL_PACK_SRGB_FRIENDLY := 0
 const CHANNEL_PACK_OPTIMIZED := 1
-const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
+const IMPORTER = preload("uid://kqg57i3wmiw")
 
 
 static func _default_gdeflate_level() -> int:

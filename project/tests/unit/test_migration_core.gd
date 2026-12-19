@@ -1,7 +1,7 @@
 extends GutTest
 
 const CORE = preload("res://addons/directstorage_accelerator/tools/ds_migration_core.gd")
-const IMPORTER = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
+const IMPORTER = preload("uid://kqg57i3wmiw")
 const Helpers = preload("res://tests/unit/_gut_helpers.gd")
 
 const IMPORTER_SCRIPT_PATH := "res://addons/directstorage_accelerator/scripts/ds_importer.gd"

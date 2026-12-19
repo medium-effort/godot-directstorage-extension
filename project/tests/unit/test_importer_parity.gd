@@ -1,7 +1,7 @@
 extends GutTest
 
 const Helpers = preload("res://tests/unit/_gut_helpers.gd")
-const IMPORTER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_importer.gd")
+const IMPORTER_SCRIPT = preload("uid://kqg57i3wmiw")
 
 const PROFILE_SETTING := "dsgd_extension/default_import_profile"
 const DISK_COMPRESSION_SETTING = IMPORTER_SCRIPT.IMPORT_DISK_COMPRESSION_SETTING
