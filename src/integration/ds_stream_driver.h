@@ -35,6 +35,15 @@ struct DSStreamPacingConfig {
 	bool slice_debug = false;
 };
 
+// Adaptive slice thresholds for one tick. Pure result of compute_thresholds_for().
+struct DSStreamThresholds {
+	double mild_at = 20.0;
+	double heavy_at = 45.0;
+	double warm_at = 10.0;
+	double gpu_mild_budget = 16.6;
+	double gpu_heavy_budget = 33.3;
+};
+
 // Per-frame stream coordinator. Owned by DSContext, which creates it lazily on
 // the first tick_stream() and joins every native task before backend teardown.
 // This class is deliberately not ClassDB-bound: the thin DSRuntime autoload
@@ -75,6 +84,15 @@ public:
 	static int step_gpu_window(int p_current_window, const String &p_label, double p_frame_ms,
 			double p_mild_budget_ms, int64_t p_dedicated_vram_mb,
 			int p_max_window, int &r_streak);
+	// Pure threshold computation shared by tick() and gdextest. The slow branch
+	// runs only when both p_slow_baseline and p_baseline_init are true.
+	static DSStreamThresholds compute_thresholds_for(bool p_background_pacing, bool p_frame_capped,
+			bool p_slow_baseline, bool p_baseline_init, double p_baseline_ema_ms, double p_target_ms);
+	// Enter slow-baseline pacing above target * 1.05; exit at or below target.
+	static bool update_slow_baseline_active(bool p_current, bool p_baseline_init,
+			double p_baseline_ema_ms, double p_target_ms);
+	// Slow-baseline scenes cap the background GPU window at 2 chunks.
+	static int gpu_bg_window_ceiling(int p_configured_max_window, bool p_slow_baseline);
 	bool should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms);
 	void step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
 			double p_heavy_at, int p_cores, bool p_did_pump);
@@ -92,6 +110,7 @@ public:
 	int get_cpu_pump_cooldown_frames() const { return cpu_pump_cooldown_frames; }
 	int get_cpu_poll_cooldown_frames() const { return cpu_poll_cooldown_frames; }
 	double get_baseline_ema_ms() const;
+	bool get_slow_baseline_active() const { return slow_baseline_active; }
 	int get_cpu_window_items() const { return cpu_window_items; }
 	int64_t get_cpu_window_bytes() const { return cpu_window_bytes; }
 	int get_cpu_loading_burst_streak() const { return cpu_loading_burst_streak; }
@@ -167,6 +186,8 @@ private:
 	bool slice_ema_init = false;
 	double baseline_ema_ms = 0.0;
 	bool baseline_init = false;
+	// Tick-thread-only hysteresis latch derived from baseline_ema_ms vs target.
+	bool slow_baseline_active = false;
 	int smooth_streak = 2;
 	String slice_label = "warm";
 	bool pressure_label_changed = false;

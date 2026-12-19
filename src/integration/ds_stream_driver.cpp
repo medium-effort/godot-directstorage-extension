@@ -27,6 +27,17 @@ namespace godot {
 namespace {
 constexpr double GPU_FRAME_BUDGET_MILD_MS = 16.6;
 constexpr double GPU_FRAME_BUDGET_HEAVY_MS = 33.3;
+// Naturally slow scenes anchor thresholds to their measured idle baseline
+// instead of the render target. Headroom above that baseline is bounded so a
+// 2 FPS scene cannot drift into an unlimited threshold, and the base is capped
+// at 100 ms so thresholds stay within the bounded-deadline range.
+constexpr double BASELINE_OUTLIER_MAX_MS = 250.0;
+constexpr double BASELINE_FLOOR_MAX_MS = 100.0;
+constexpr double SLOW_BASELINE_ENTER_RATIO = 1.05;
+constexpr double SLOW_BASELINE_EXIT_RATIO = 1.0;
+constexpr double SLOW_WARM_MAX_HEADROOM_MS = 2.0;
+constexpr double SLOW_MILD_MAX_HEADROOM_MS = 3.0;
+constexpr double SLOW_HEAVY_MAX_HEADROOM_MS = 8.0;
 constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
 
 // Bounds mirror _PACING_BOUNDS in ds_runtime.gd. Clamp in int64_t before
@@ -146,6 +157,60 @@ String DSStreamDriver::effective_gpu_slice_label(const String &p_label, double p
 		return "mild";
 	}
 	return "warm";
+}
+
+DSStreamThresholds DSStreamDriver::compute_thresholds_for(bool p_background_pacing, bool p_frame_capped,
+		bool p_slow_baseline, bool p_baseline_init, double p_baseline_ema_ms, double p_target_ms) {
+	DSStreamThresholds out;
+	if (p_background_pacing) {
+		if (p_slow_baseline && p_baseline_init) {
+			// Scene is naturally below target FPS while idle: pace against
+			// bounded regression above its measured baseline instead of locking
+			// permanently to "heavy".
+			const double base = std::min(p_baseline_ema_ms, BASELINE_FLOOR_MAX_MS);
+			out.warm_at = std::min(std::max(base * 1.05, base + 1.0), base + SLOW_WARM_MAX_HEADROOM_MS);
+			out.mild_at = std::min(std::max(base * 1.10, base + 1.5), base + SLOW_MILD_MAX_HEADROOM_MS);
+			out.heavy_at = std::min(std::max(out.mild_at + 4.0, base * 1.35), base + SLOW_HEAVY_MAX_HEADROOM_MS);
+		} else if (p_frame_capped) {
+			// delta includes frame-pacer sleep: back off only on real overshoot.
+			out.warm_at = std::max(p_target_ms * 1.05, p_target_ms + 1.0);
+			out.mild_at = std::max(p_target_ms * 1.10, p_target_ms + 1.5);
+			out.heavy_at = std::max(out.mild_at + 4.0, p_target_ms * 1.35);
+		} else {
+			out.mild_at = p_baseline_init ? std::min(p_target_ms * 0.65, std::max(6.0, p_baseline_ema_ms + 4.0)) : p_target_ms * 0.65;
+			out.heavy_at = std::max(out.mild_at + 4.0, p_target_ms * 0.95);
+			out.warm_at = std::max(4.0, out.mild_at * 0.75);
+		}
+		out.gpu_mild_budget = out.mild_at;
+		out.gpu_heavy_budget = out.heavy_at;
+		return out;
+	}
+	if (p_baseline_init) {
+		out.heavy_at = std::max(45.0, p_baseline_ema_ms * 2.5);
+		out.mild_at = std::max(20.0, p_baseline_ema_ms * 1.5);
+		out.warm_at = std::max(10.0, p_baseline_ema_ms * 1.1);
+	}
+	out.gpu_mild_budget = GPU_FRAME_BUDGET_MILD_MS;
+	out.gpu_heavy_budget = GPU_FRAME_BUDGET_HEAVY_MS;
+	return out;
+}
+
+bool DSStreamDriver::update_slow_baseline_active(bool p_current, bool p_baseline_init,
+		double p_baseline_ema_ms, double p_target_ms) {
+	if (!p_baseline_init) {
+		return false;
+	}
+	if (p_current) {
+		return !(p_baseline_ema_ms <= p_target_ms * SLOW_BASELINE_EXIT_RATIO);
+	}
+	return p_baseline_ema_ms > p_target_ms * SLOW_BASELINE_ENTER_RATIO;
+}
+
+int DSStreamDriver::gpu_bg_window_ceiling(int p_configured_max_window, bool p_slow_baseline) {
+	if (p_slow_baseline) {
+		return std::clamp(p_configured_max_window, 1, 2);
+	}
+	return p_configured_max_window;
 }
 
 int DSStreamDriver::step_gpu_window(int p_current_window, const String &p_label, double p_frame_ms,
@@ -461,33 +526,13 @@ double DSStreamDriver::target_frame_ms() {
 
 void DSStreamDriver::compute_thresholds(double &r_mild_at, double &r_heavy_at, double &r_warm_at,
 		double &r_gpu_mild_budget, double &r_gpu_heavy_budget) const {
-	if (pacing.background_pacing) {
-		const double target = target_frame_ms();
-		if (is_frame_capped()) {
-			// delta includes frame-pacer sleep: back off only on real overshoot.
-			r_warm_at = std::max(target * 1.05, target + 1.0);
-			r_mild_at = std::max(target * 1.10, target + 1.5);
-			r_heavy_at = std::max(r_mild_at + 4.0, target * 1.35);
-		} else {
-			r_mild_at = baseline_init ? std::min(target * 0.65, std::max(6.0, baseline_ema_ms + 4.0)) : target * 0.65;
-			r_heavy_at = std::max(r_mild_at + 4.0, target * 0.95);
-			r_warm_at = std::max(4.0, r_mild_at * 0.75);
-		}
-		r_gpu_mild_budget = r_mild_at;
-		r_gpu_heavy_budget = r_heavy_at;
-		return;
-	}
-	if (baseline_init) {
-		r_heavy_at = std::max(45.0, baseline_ema_ms * 2.5);
-		r_mild_at = std::max(20.0, baseline_ema_ms * 1.5);
-		r_warm_at = std::max(10.0, baseline_ema_ms * 1.1);
-	} else {
-		r_heavy_at = 45.0;
-		r_mild_at = 20.0;
-		r_warm_at = 10.0;
-	}
-	r_gpu_mild_budget = GPU_FRAME_BUDGET_MILD_MS;
-	r_gpu_heavy_budget = GPU_FRAME_BUDGET_HEAVY_MS;
+	const DSStreamThresholds thresholds = compute_thresholds_for(pacing.background_pacing,
+			is_frame_capped(), slow_baseline_active, baseline_init, baseline_ema_ms, target_frame_ms());
+	r_mild_at = thresholds.mild_at;
+	r_heavy_at = thresholds.heavy_at;
+	r_warm_at = thresholds.warm_at;
+	r_gpu_mild_budget = thresholds.gpu_mild_budget;
+	r_gpu_heavy_budget = thresholds.gpu_heavy_budget;
 }
 
 void DSStreamDriver::execute_task(TaskPayload *p_task) {
@@ -654,6 +699,7 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	// 3. Frame-time EMA and adaptive slice label.
 	const double frame_ms = p_delta * 1000.0;
 	const bool update_baseline = !p_streaming_active && !ctx->has_stream_pending() && cache->get_unbuilt_prewarm_count(0) == 0;
+	const double target_ms = target_frame_ms();
 	{
 		std::lock_guard<std::mutex> lock(slice_state_mutex);
 		if (!slice_ema_init) {
@@ -662,7 +708,10 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 		} else {
 			slice_ema_ms = 0.5 * frame_ms + 0.5 * slice_ema_ms;
 		}
-		if (update_baseline) {
+		// Outlier filter: a single long idle frame (alt-tab, debugger pause,
+		// first-use stall) must not seed or poison the baseline. Zero-delta
+		// ticks cannot seed it either.
+		if (update_baseline && frame_ms > 0.0 && frame_ms <= BASELINE_OUTLIER_MAX_MS) {
 			if (!baseline_init) {
 				baseline_ema_ms = frame_ms;
 				baseline_init = true;
@@ -671,6 +720,10 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			}
 		}
 	}
+	// Update the hysteresis latch outside the slice-state lock: target_frame_ms()
+	// queries Engine/DisplayServer, and the latch is tick-thread-only.
+	slow_baseline_active = update_slow_baseline_active(slow_baseline_active, baseline_init,
+			baseline_ema_ms, target_ms);
 
 	double mild_at = 20.0;
 	double heavy_at = 45.0;
@@ -720,7 +773,8 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 			// The low-VRAM guardrail lives in the pure step so it is testable
 			// without real hardware.
 			gpu_window_chunks = step_gpu_window(gpu_window_chunks, gpu_slice_label, frame_ms,
-					gpu_mild_budget, ctx->get_dedicated_vram_mb(), pacing.gpu_bg_max_window_chunks,
+					gpu_mild_budget, ctx->get_dedicated_vram_mb(),
+					gpu_bg_window_ceiling(pacing.gpu_bg_max_window_chunks, slow_baseline_active),
 					gpu_warm_streak);
 			if (gpu_slice_label == "warm") {
 				const uint64_t bg_budget = static_cast<uint64_t>(std::max(1, pacing.gpu_bg_budget_usec));

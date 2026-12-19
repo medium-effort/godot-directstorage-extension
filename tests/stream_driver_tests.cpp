@@ -594,6 +594,106 @@ GDEX_TEST_T(stream_driver, apply_pacing_config_clamps_all_ten_keys, TAG_UNIT) {
 	GDEX_EXPECT_FALSE(cfg.has("not_a_pacing_key"));
 }
 
+GDEX_TEST_T(stream_driver, thresholds_fast_branches_match_existing, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	using godot::DSStreamThresholds;
+
+	// Fast uncapped: baseline-aware formula unchanged.
+	const DSStreamThresholds uncapped = DSStreamDriver::compute_thresholds_for(
+			true, false, false, true, 8.0, 16.67);
+	GDEX_EXPECT_NEAR(uncapped.mild_at, 10.8355, 1e-9);
+	GDEX_EXPECT_NEAR(uncapped.heavy_at, 15.8365, 1e-9);
+	GDEX_EXPECT_NEAR(uncapped.warm_at, 8.126625, 1e-9);
+	GDEX_EXPECT_NEAR(uncapped.gpu_mild_budget, 10.8355, 1e-9);
+	GDEX_EXPECT_NEAR(uncapped.gpu_heavy_budget, 15.8365, 1e-9);
+
+	// Fast capped: target-headroom formula unchanged.
+	const DSStreamThresholds capped = DSStreamDriver::compute_thresholds_for(
+			true, true, false, true, 16.5, 16.67);
+	GDEX_EXPECT_NEAR(capped.warm_at, 17.67, 1e-9);
+	GDEX_EXPECT_NEAR(capped.mild_at, 18.337, 1e-9);
+	GDEX_EXPECT_NEAR(capped.heavy_at, 22.5045, 1e-9);
+	GDEX_EXPECT_NEAR(capped.gpu_mild_budget, 18.337, 1e-9);
+	GDEX_EXPECT_NEAR(capped.gpu_heavy_budget, 22.5045, 1e-9);
+}
+
+GDEX_TEST_T(stream_driver, thresholds_slow_baseline_and_outlier_cap, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	using godot::DSStreamThresholds;
+
+	// Slow capped dogwalk baseline (26.4 ms) and slow uncapped 144 Hz target.
+	const DSStreamThresholds dogwalk_capped = DSStreamDriver::compute_thresholds_for(
+			true, true, true, true, 26.4, 16.67);
+	const DSStreamThresholds dogwalk_uncapped = DSStreamDriver::compute_thresholds_for(
+			true, false, true, true, 26.4, 6.94);
+	const auto expect_dogwalk = [&](const DSStreamThresholds &t) {
+		GDEX_EXPECT_NEAR(t.warm_at, 27.72, 1e-9);
+		GDEX_EXPECT_NEAR(t.mild_at, 29.04, 1e-9);
+		GDEX_EXPECT_NEAR(t.heavy_at, 34.40, 1e-9);
+		GDEX_EXPECT_NEAR(t.gpu_mild_budget, 29.04, 1e-9);
+		GDEX_EXPECT_NEAR(t.gpu_heavy_budget, 34.40, 1e-9);
+	};
+	expect_dogwalk(dogwalk_capped);
+	expect_dogwalk(dogwalk_uncapped);
+
+	// Bounded additive headroom on very slow scenes; baseline clamps to 100 ms.
+	const DSStreamThresholds base_60 = DSStreamDriver::compute_thresholds_for(
+			true, true, true, true, 60.0, 16.67);
+	GDEX_EXPECT_NEAR(base_60.warm_at, 62.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_60.mild_at, 63.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_60.heavy_at, 68.0, 1e-9);
+	const DSStreamThresholds base_500 = DSStreamDriver::compute_thresholds_for(
+			true, true, true, true, 500.0, 16.67);
+	GDEX_EXPECT_NEAR(base_500.warm_at, 102.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_500.mild_at, 103.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_500.heavy_at, 108.0, 1e-9);
+
+	// Defensive fallback: slow flag with an uninitialized baseline uses the
+	// existing target-only formula.
+	const DSStreamThresholds fallback_uncapped = DSStreamDriver::compute_thresholds_for(
+			true, false, true, false, 100.0, 16.67);
+	GDEX_EXPECT_NEAR(fallback_uncapped.mild_at, 10.8355, 1e-9);
+	GDEX_EXPECT_NEAR(fallback_uncapped.heavy_at, 15.8365, 1e-9);
+	GDEX_EXPECT_NEAR(fallback_uncapped.warm_at, 8.126625, 1e-9);
+	const DSStreamThresholds fallback_capped = DSStreamDriver::compute_thresholds_for(
+			true, true, true, false, 100.0, 16.67);
+	GDEX_EXPECT_NEAR(fallback_capped.warm_at, 17.67, 1e-9);
+	GDEX_EXPECT_NEAR(fallback_capped.mild_at, 18.337, 1e-9);
+	GDEX_EXPECT_NEAR(fallback_capped.heavy_at, 22.5045, 1e-9);
+
+	// Loading-mode branch stays unchanged.
+	const DSStreamThresholds loading = DSStreamDriver::compute_thresholds_for(
+			false, true, true, true, 26.4, 16.67);
+	GDEX_EXPECT_NEAR(loading.warm_at, 29.04, 1e-9);
+	GDEX_EXPECT_NEAR(loading.mild_at, 39.6, 1e-9);
+	GDEX_EXPECT_NEAR(loading.heavy_at, 66.0, 1e-9);
+	GDEX_EXPECT_NEAR(loading.gpu_mild_budget, 16.6, 1e-9);
+	GDEX_EXPECT_NEAR(loading.gpu_heavy_budget, 33.3, 1e-9);
+}
+
+GDEX_TEST_T(stream_driver, slow_baseline_hysteresis_uses_bounded_exit, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	const double target = 16.67;
+
+	GDEX_EXPECT_FALSE(DSStreamDriver::update_slow_baseline_active(false, false, 100.0, target));
+	GDEX_EXPECT_FALSE(DSStreamDriver::update_slow_baseline_active(false, true, 17.50, target));
+	GDEX_EXPECT_TRUE(DSStreamDriver::update_slow_baseline_active(false, true, 17.51, target));
+	// Inside the dead band the latch holds either state until it exits at target.
+	GDEX_EXPECT_TRUE(DSStreamDriver::update_slow_baseline_active(true, true, 17.0, target));
+	GDEX_EXPECT_FALSE(DSStreamDriver::update_slow_baseline_active(true, true, 16.67, target));
+	GDEX_EXPECT_FALSE(DSStreamDriver::update_slow_baseline_active(true, true, 16.5, target));
+	GDEX_EXPECT_FALSE(DSStreamDriver::update_slow_baseline_active(true, false, 26.4, target));
+}
+
+GDEX_TEST_T(stream_driver, gpu_window_ceiling_caps_slow_baseline_at_two, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(4, true), 2);
+	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(16, true), 2);
+	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(4, false), 4);
+	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(1, true), 1);
+	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(0, true), 1);
+}
+
 GDEX_TEST_T(stream_driver, set_stream_pacing_config_clamps_bound_dictionary, TAG_INTEGRATION) {
 	godot::DSContext *ds = godot::DSContext::get_singleton();
 	if (ds == nullptr) {
@@ -873,5 +973,56 @@ GDEX_TEST_T(stream_driver, mild_capped_tick_pumps_gpu_on_stride, TAG_INTEGRATION
 	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
 	driver.tick(0.0200, true);
 	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
+	driver.shutdown();
+}
+
+GDEX_TEST_T(stream_driver, baseline_outlier_guard_and_slow_latch_via_tick, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_ASSERT_NOT_NULL(static_cast<void *>(ds));
+		return;
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	godot::Engine *engine = godot::Engine::get_singleton();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(engine));
+	const int prev_max_fps = engine->get_max_fps();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	ctx.add_teardown([engine, prev_max_fps, cache]() {
+		engine->set_max_fps(prev_max_fps);
+		cache->clear();
+		memdelete(cache);
+	});
+
+	engine->set_max_fps(60);
+	godot::DSStreamDriver driver;
+
+	// A zero-delta idle tick cannot seed baseline_init.
+	driver.tick(0.0, false);
+	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 0.0, 1e-9);
+	GDEX_EXPECT_FALSE(driver.get_slow_baseline_active());
+
+	// A 500 ms outlier cannot seed baseline_init on frame 0.
+	driver.tick(0.5, false);
+	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 0.0, 1e-9);
+	GDEX_EXPECT_FALSE(driver.get_slow_baseline_active());
+
+	// First valid idle frame initializes the baseline and enters slow mode for
+	// a 38 FPS scene (26.4 ms > 16.6667 ms * 1.05).
+	driver.tick(0.0264, false);
+	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 26.4, 1e-9);
+	GDEX_EXPECT_TRUE(driver.get_slow_baseline_active());
+
+	// Another outlier leaves the established baseline and latch untouched.
+	driver.tick(0.5, false);
+	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 26.4, 1e-9);
+	GDEX_EXPECT_TRUE(driver.get_slow_baseline_active());
+
+	// A valid fast idle frame moves the EMA and keeps the latch until target.
+	driver.tick(0.008, false);
+	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 0.05 * 8.0 + 0.95 * 26.4, 1e-9);
+	GDEX_EXPECT_TRUE(driver.get_slow_baseline_active());
 	driver.shutdown();
 }

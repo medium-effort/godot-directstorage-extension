@@ -341,6 +341,33 @@ func test_streaming_pressure_signal_emits_only_on_real_transitions() -> void:
 	rt.set_process(was_processing)
 
 
+func test_streaming_active_includes_registered_scene_slicers() -> void:
+	var rt: Node = _runtime_node()
+	assert_not_null(rt, "DSRuntime autoload present")
+	if rt == null:
+		return
+	var saved_tags: Dictionary = rt.get("_tracked_tags")
+	var saved_prewarms: Dictionary = rt.get("_scene_prewarms")
+	var saved_slicers: Array = rt.get("_active_slicers")
+	rt.set("_tracked_tags", {})
+	rt.set("_scene_prewarms", {})
+	var empty_slicers: Array[Dictionary] = []
+	rt.set("_active_slicers", empty_slicers)
+	assert_false(bool(rt.call("_is_streaming_active")), "idle runtime is not streaming")
+	rt.set("_tracked_tags", {1: true})
+	assert_true(bool(rt.call("_is_streaming_active")), "tracked tag counts as streaming")
+	rt.set("_tracked_tags", {})
+	rt.set("_scene_prewarms", {1: true})
+	assert_true(bool(rt.call("_is_streaming_active")), "scene prewarm counts as streaming")
+	rt.set("_scene_prewarms", {})
+	var active_slicers: Array[Dictionary] = [{"slicer": null, "budget_usec": 4000}]
+	rt.set("_active_slicers", active_slicers)
+	assert_true(bool(rt.call("_is_streaming_active")), "registered scene slicer counts as streaming")
+	rt.set("_tracked_tags", saved_tags)
+	rt.set("_scene_prewarms", saved_prewarms)
+	rt.set("_active_slicers", saved_slicers)
+
+
 func test_native_context_cache_rebuilds_after_reload() -> void:
 	var rt: Node = _runtime_node()
 	assert_not_null(rt, "DSRuntime autoload present")

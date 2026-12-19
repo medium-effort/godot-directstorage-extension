@@ -1044,15 +1044,23 @@ func _process(delta: float) -> void:
 		_poll_scene_prewarms()
 		_poll_scene_slicers()
 		return
-	var streaming_active: bool = (
-		not _tracked_tags.is_empty()
-		or not _scene_prewarms.is_empty()
-	)
+	var streaming_active: bool = _is_streaming_active()
 	if ctx.tick_stream(delta, streaming_active):
 		_publish_pressure_label(ctx)
 	_poll_prewarm_progress(ctx)
 	_poll_scene_prewarms()
 	_poll_scene_slicers()
+
+
+## True while a tracked tag, scene prewarm, or frame-sliced scene mount is
+## active. Slicers tick after tick_stream(), so standalone mount spikes would
+## otherwise pollute the idle baseline.
+func _is_streaming_active() -> bool:
+	return (
+		not _tracked_tags.is_empty()
+		or not _scene_prewarms.is_empty()
+		or not _active_slicers.is_empty()
+	)
 
 
 ## Derives every cached capability from one context, called at boot and on reload.
