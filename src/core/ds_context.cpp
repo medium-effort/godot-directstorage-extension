@@ -2232,6 +2232,18 @@ bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
 			stream_driver = new DSStreamDriver();
 			stream_driver->set_slice_debug(stream_slice_debug);
 			stream_driver->apply_pacing_config(stream_pacing_config);
+			stream_pacing_config_pending = false;
+			stream_slice_debug_pending = false;
+			stream_reset_stats_pending = false;
+		} else {
+			if (stream_pacing_config_pending) {
+				stream_driver->apply_pacing_config(stream_pacing_config);
+				stream_pacing_config_pending = false;
+			}
+			if (stream_slice_debug_pending) {
+				stream_driver->set_slice_debug(stream_slice_debug);
+				stream_slice_debug_pending = false;
+			}
 		}
 		// Consume the pacing request on the tick thread, under init_mutex and
 		// before tick() begins. A fresh driver already starts in the default
@@ -2240,12 +2252,17 @@ bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
 		if (stream_driver->get_pacing().background_pacing != requested_bg) {
 			stream_driver->set_background_pacing(requested_bg);
 		}
+		if (stream_reset_stats_pending) {
+			stream_driver->reset_stats();
+			stream_reset_stats_pending = false;
+		}
 		driver = stream_driver;
 	}
 	return driver->tick(p_delta, p_streaming_active || has_stream_pending());
 }
 
 String DSContext::get_stream_pressure_label() const {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	if (stream_driver == nullptr) {
 		return String();
 	}
@@ -2253,6 +2270,7 @@ String DSContext::get_stream_pressure_label() const {
 }
 
 double DSContext::get_stream_slice_ema_ms() const {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	if (stream_driver == nullptr) {
 		return 0.0;
 	}
@@ -2260,6 +2278,7 @@ double DSContext::get_stream_slice_ema_ms() const {
 }
 
 Dictionary DSContext::get_stream_slice_stats() const {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	if (stream_driver == nullptr) {
 		return Dictionary();
 	}
@@ -2267,16 +2286,13 @@ Dictionary DSContext::get_stream_slice_stats() const {
 }
 
 void DSContext::set_stream_pacing_config(const Dictionary &p_config) {
-	{
-		std::lock_guard<std::mutex> lock(init_mutex);
-		stream_pacing_config = p_config;
-		if (stream_driver != nullptr) {
-			stream_driver->apply_pacing_config(p_config);
-		}
-	}
+	std::lock_guard<std::mutex> lock(init_mutex);
+	stream_pacing_config = p_config.duplicate(true);
+	stream_pacing_config_pending = true;
 }
 
 Dictionary DSContext::get_stream_pacing_config() const {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	if (stream_driver != nullptr) {
 		return stream_driver->get_pacing_config();
 	}
@@ -2286,20 +2302,17 @@ Dictionary DSContext::get_stream_pacing_config() const {
 void DSContext::set_stream_slice_debug(bool p_enabled) {
 	std::lock_guard<std::mutex> lock(init_mutex);
 	stream_slice_debug = p_enabled;
-	if (stream_driver != nullptr) {
-		stream_driver->set_slice_debug(p_enabled);
-	}
+	stream_slice_debug_pending = true;
 }
 
 bool DSContext::is_stream_slice_debug() const {
+	std::lock_guard<std::mutex> lock(init_mutex);
 	return stream_slice_debug;
 }
 
 void DSContext::reset_stream_slice_stats() {
 	std::lock_guard<std::mutex> lock(init_mutex);
-	if (stream_driver != nullptr) {
-		stream_driver->reset_stats();
-	}
+	stream_reset_stats_pending = true;
 }
 
 int64_t DSContext::queue_scene_prep(int64_t p_scene_tag, const PackedStringArray &p_paths,

@@ -153,9 +153,15 @@ private:
 	// backend or the DSContext object once this is true. Cleared only by the
 	// debug-only test seam below after the worker is observed to have exited.
 	bool stream_worker_leaked = false;
-	// Last pacing config pushed from DSRuntime; applied if a driver is created later.
+	// Last pacing config requested through set_stream_pacing_config(); applied on
+	// the tick thread at tick start when stream_pacing_config_pending is true.
+	// The pending flags and plain request values below are guarded by init_mutex.
 	Dictionary stream_pacing_config;
+	bool stream_pacing_config_pending = false;
 	bool stream_slice_debug = false;
+	bool stream_slice_debug_pending = false;
+	// One-shot request from reset_stream_slice_stats(); coalesces until next tick.
+	bool stream_reset_stats_pending = false;
 	// Per-stage microseconds recorded by initialize_ds_locked() for startup
 	// attribution. POD so the getter can copy it under the mutex without
 	// touching engine objects while holding a lock; win32_startup_timings is
@@ -448,6 +454,8 @@ public:
 	Dictionary get_stream_slice_stats() const;
 	// Scalar edge getters: the GDScript shell calls these only when tick_stream()
 	// reports a pressure-label transition, so idle frames allocate no Dictionary.
+	// All stream forwarding getters serialize with init_mutex and the driver's
+	// published slice state; setters stage requests consumed at tick start.
 	String get_stream_pressure_label() const;
 	double get_stream_slice_ema_ms() const;
 	void set_stream_pacing_config(const Dictionary &p_config);

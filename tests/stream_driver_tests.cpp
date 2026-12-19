@@ -303,6 +303,129 @@ GDEX_TEST_T(stream_driver, background_pacing_toggle_never_tears_tick_state, TAG_
 	GDEX_EXPECT_EQ(driver->get_cpu_loading_burst_streak(), 0);
 }
 
+GDEX_TEST_T(stream_driver, pacing_config_setter_applies_on_next_tick, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	ds->tick_stream(0.016, false);
+	godot::DSStreamDriver *driver = ds->get_stream_driver();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+	const godot::Dictionary prev_config = driver->get_pacing_config();
+	ctx.add_teardown([ds, prev_config]() {
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		ds->set_stream_pacing_config(prev_config);
+		ds->tick_stream(0.016, false);
+		ds->reset_stream_slice_stats();
+		ds->tick_stream(0.016, false);
+	});
+
+	// Control leg: a normally queued config is adopted on the next tick.
+	godot::Dictionary config_a;
+	config_a["gpu_loading_max_chunks_per_frame"] = 4;
+	config_a["cpu_bg_max_items"] = 16;
+	ds->set_stream_pacing_config(config_a);
+	ds->tick_stream(0.016, false);
+	GDEX_EXPECT_EQ(driver->get_pacing().gpu_loading_max_chunks_per_frame, 4);
+	GDEX_EXPECT_EQ(driver->get_pacing().cpu_bg_max_items, 16);
+	driver->_debug_set_aimd_state_for_testing(2, 8, 8 * 1024 * 1024);
+
+	godot::Dictionary config_b;
+	config_b["gpu_loading_max_chunks_per_frame"] = 12;
+	config_b["cpu_bg_max_items"] = 4;
+	bool worker_done = false;
+	int observed_loading_chunks = -1;
+	int observed_cpu_items = -1;
+	int observed_window_items = -1;
+	godot::DSStreamDriver::_debug_arm_tick_gate_for_testing();
+	std::thread worker([&]() {
+		ds->set_stream_pacing_config(config_b);
+		observed_loading_chunks = driver->get_pacing().gpu_loading_max_chunks_per_frame;
+		observed_cpu_items = driver->get_pacing().cpu_bg_max_items;
+		observed_window_items = driver->get_cpu_window_items();
+		worker_done = true;
+		godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+	});
+	ds->tick_stream(0.016, true);
+	worker.join();
+
+	GDEX_EXPECT_TRUE(worker_done);
+	// The parked tick still sees config A, and the setter must not clamp the
+	// seeded window while the tick is in flight.
+	GDEX_EXPECT_EQ(observed_loading_chunks, 4);
+	GDEX_EXPECT_EQ(observed_cpu_items, 16);
+	GDEX_EXPECT_EQ(observed_window_items, 8);
+	GDEX_EXPECT_EQ(driver->get_pacing().gpu_loading_max_chunks_per_frame, 4);
+	GDEX_EXPECT_EQ(driver->get_cpu_window_items(), 8);
+	// Next tick adopts config B, including its window clamp.
+	ds->tick_stream(0.016, false);
+	GDEX_EXPECT_EQ(driver->get_pacing().gpu_loading_max_chunks_per_frame, 12);
+	GDEX_EXPECT_EQ(driver->get_pacing().cpu_bg_max_items, 4);
+	GDEX_EXPECT_EQ(driver->get_cpu_window_items(), 4);
+}
+
+GDEX_TEST_T(stream_driver, slice_debug_and_reset_requests_apply_on_next_tick, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	ds->tick_stream(0.016, false);
+	godot::DSStreamDriver *driver = ds->get_stream_driver();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+	const bool prev_debug = ds->is_stream_slice_debug();
+	ctx.add_teardown([ds, prev_debug]() {
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		ds->set_stream_slice_debug(prev_debug);
+		ds->tick_stream(0.016, false);
+		ds->reset_stream_slice_stats();
+		ds->tick_stream(0.016, false);
+	});
+	ds->set_stream_slice_debug(false);
+	ds->tick_stream(0.016, false);
+	// Warm the frame-time EMAs so the next ticks take the low-EMA increment
+	// branch and the expected smooth_streak values are deterministic.
+	for (int i = 0; i < 20; i++) {
+		ds->tick_stream(0.0, false);
+	}
+	driver->_debug_set_aimd_state_for_testing(7, 9, 9 * 1024 * 1024);
+
+	bool worker_done = false;
+	bool observed_debug = true;
+	int observed_streak = -1;
+	godot::DSStreamDriver::_debug_arm_tick_gate_for_testing();
+	std::thread worker([&]() {
+		ds->set_stream_slice_debug(true);
+		ds->reset_stream_slice_stats();
+		observed_debug = driver->is_slice_debug();
+		observed_streak = driver->get_smooth_streak();
+		worker_done = true;
+		godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+	});
+	ds->tick_stream(0.0, true);
+	worker.join();
+
+	GDEX_EXPECT_TRUE(worker_done);
+	GDEX_EXPECT_FALSE(observed_debug);
+	GDEX_EXPECT_EQ(observed_streak, 7);
+	GDEX_EXPECT_FALSE(driver->is_slice_debug());
+	// Next tick adopts both requests: debug turns on and the reset restarts
+	// smooth_streak at 2 before the low-EMA tick increments it to 3.
+	ds->tick_stream(0.0, false);
+	GDEX_EXPECT_TRUE(driver->is_slice_debug());
+	GDEX_EXPECT_EQ(driver->get_smooth_streak(), 3);
+	// Repeated reset requests before one tick coalesce to the same result.
+	ds->reset_stream_slice_stats();
+	ds->reset_stream_slice_stats();
+	ds->tick_stream(0.0, false);
+	GDEX_EXPECT_EQ(driver->get_smooth_streak(), 3);
+}
+
 GDEX_TEST_T(stream_driver, gpu_window_steps_up_only_after_warm_streak, TAG_UNIT) {
 	using godot::DSStreamDriver;
 	int streak = 0;

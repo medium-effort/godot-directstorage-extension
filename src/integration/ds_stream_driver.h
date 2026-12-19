@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 
 namespace godot {
 
@@ -82,14 +83,14 @@ public:
 			double p_frame_ms, double p_heavy_budget_ms, int &r_item_cap, int64_t &r_byte_cap);
 
 	Dictionary get_slice_stats() const;
-	int get_warm_slices() const { return warm_slices; }
-	int get_mild_slices() const { return mild_slices; }
-	int get_heavy_slices() const { return heavy_slices; }
-	String get_slice_label() const { return slice_label; }
-	double get_slice_ema_ms() const { return slice_ema_ms; }
+	int get_warm_slices() const;
+	int get_mild_slices() const;
+	int get_heavy_slices() const;
+	String get_slice_label() const;
+	double get_slice_ema_ms() const;
 	int get_smooth_streak() const { return smooth_streak; }
 	int get_cpu_poll_cooldown_frames() const { return cpu_poll_cooldown_frames; }
-	double get_baseline_ema_ms() const { return baseline_ema_ms; }
+	double get_baseline_ema_ms() const;
 	int get_cpu_window_items() const { return cpu_window_items; }
 	int64_t get_cpu_window_bytes() const { return cpu_window_bytes; }
 	int get_cpu_loading_burst_streak() const { return cpu_loading_burst_streak; }
@@ -154,6 +155,12 @@ private:
 			double &r_gpu_mild_budget, double &r_gpu_heavy_budget) const;
 
 	DSStreamPacingConfig pacing;
+
+	// Guards only the published slice model below (label, frame-time EMAs,
+	// slice counters) so getters can read from any thread. The tick thread is
+	// the sole writer of tick state and takes this lock only for those exposed
+	// fields, never across engine, cache, or worker-dispatch calls.
+	mutable std::mutex slice_state_mutex;
 
 	double slice_ema_ms = 0.0;
 	bool slice_ema_init = false;

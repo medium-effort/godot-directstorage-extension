@@ -249,6 +249,7 @@ void DSStreamDriver::step_cpu_loading_burst(int p_queued_cpu, int p_in_flight_it
 }
 
 void DSStreamDriver::record_slice_stat(const String &p_label) {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
 	if (p_label == "heavy") {
 		heavy_slices++;
 	} else if (p_label == "mild") {
@@ -260,26 +261,77 @@ void DSStreamDriver::record_slice_stat(const String &p_label) {
 }
 
 void DSStreamDriver::update_pressure_label(const String &p_label, double p_ema_ms) {
-	if (p_label == slice_label) {
-		return;
+	String previous_label;
+	{
+		std::lock_guard<std::mutex> lock(slice_state_mutex);
+		if (p_label == slice_label) {
+			return;
+		}
+		previous_label = slice_label;
 	}
 	if (pacing.slice_debug) {
-		UtilityFunctions::print(String("[dsgd Extension] DSRuntime slice: ") + slice_label + " -> " + p_label +
+		UtilityFunctions::print(String("[dsgd Extension] DSRuntime slice: ") + previous_label + " -> " + p_label +
 				" (ema " + String::num(p_ema_ms, 1) + " ms)");
 	}
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
 	slice_label = p_label;
 	pressure_label_changed = true;
 }
 
 Dictionary DSStreamDriver::get_slice_stats() const {
+	int warm = 0;
+	int mild = 0;
+	int heavy = 0;
+	String label;
+	double ema_ms = 0.0;
+	double baseline_ms = 0.0;
+	{
+		std::lock_guard<std::mutex> lock(slice_state_mutex);
+		warm = warm_slices;
+		mild = mild_slices;
+		heavy = heavy_slices;
+		label = slice_label;
+		ema_ms = slice_ema_ms;
+		baseline_ms = baseline_ema_ms;
+	}
 	Dictionary out;
-	out["warm"] = warm_slices;
-	out["mild"] = mild_slices;
-	out["heavy"] = heavy_slices;
-	out["label"] = slice_label;
-	out["ema_ms"] = slice_ema_ms;
-	out["baseline_ms"] = baseline_ema_ms;
+	out["warm"] = warm;
+	out["mild"] = mild;
+	out["heavy"] = heavy;
+	out["label"] = label;
+	out["ema_ms"] = ema_ms;
+	out["baseline_ms"] = baseline_ms;
 	return out;
+}
+
+int DSStreamDriver::get_warm_slices() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return warm_slices;
+}
+
+int DSStreamDriver::get_mild_slices() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return mild_slices;
+}
+
+int DSStreamDriver::get_heavy_slices() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return heavy_slices;
+}
+
+String DSStreamDriver::get_slice_label() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return slice_label;
+}
+
+double DSStreamDriver::get_slice_ema_ms() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return slice_ema_ms;
+}
+
+double DSStreamDriver::get_baseline_ema_ms() const {
+	std::lock_guard<std::mutex> lock(slice_state_mutex);
+	return baseline_ema_ms;
 }
 
 void DSStreamDriver::apply_pacing_config(const Dictionary &p_config) {
@@ -329,9 +381,12 @@ Dictionary DSStreamDriver::get_pacing_config() const {
 }
 
 void DSStreamDriver::reset_stats() {
-	warm_slices = 0;
-	mild_slices = 0;
-	heavy_slices = 0;
+	{
+		std::lock_guard<std::mutex> lock(slice_state_mutex);
+		warm_slices = 0;
+		mild_slices = 0;
+		heavy_slices = 0;
+	}
 	drain_reported = true;
 	smooth_streak = 2;
 	gpu_pump_frames_since = 0;
@@ -598,18 +653,22 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 
 	// 3. Frame-time EMA and adaptive slice label.
 	const double frame_ms = p_delta * 1000.0;
-	if (!slice_ema_init) {
-		slice_ema_ms = frame_ms;
-		slice_ema_init = true;
-	} else {
-		slice_ema_ms = 0.5 * frame_ms + 0.5 * slice_ema_ms;
-	}
-	if (!p_streaming_active && !ctx->has_stream_pending() && cache->get_unbuilt_prewarm_count(0) == 0) {
-		if (!baseline_init) {
-			baseline_ema_ms = frame_ms;
-			baseline_init = true;
+	const bool update_baseline = !p_streaming_active && !ctx->has_stream_pending() && cache->get_unbuilt_prewarm_count(0) == 0;
+	{
+		std::lock_guard<std::mutex> lock(slice_state_mutex);
+		if (!slice_ema_init) {
+			slice_ema_ms = frame_ms;
+			slice_ema_init = true;
 		} else {
-			baseline_ema_ms = 0.05 * frame_ms + 0.95 * baseline_ema_ms;
+			slice_ema_ms = 0.5 * frame_ms + 0.5 * slice_ema_ms;
+		}
+		if (update_baseline) {
+			if (!baseline_init) {
+				baseline_ema_ms = frame_ms;
+				baseline_init = true;
+			} else {
+				baseline_ema_ms = 0.05 * frame_ms + 0.95 * baseline_ema_ms;
+			}
 		}
 	}
 
@@ -807,9 +866,18 @@ bool DSStreamDriver::tick(double p_delta, bool p_streaming_active) {
 	if (!drain_reported && cpu_poll_task == nullptr && cache->get_unbuilt_prewarm_count(0) == 0) {
 		drain_reported = true;
 		if (pacing.slice_debug) {
+			int warm_snapshot = 0;
+			int mild_snapshot = 0;
+			int heavy_snapshot = 0;
+			{
+				std::lock_guard<std::mutex> lock(slice_state_mutex);
+				warm_snapshot = warm_slices;
+				mild_snapshot = mild_slices;
+				heavy_snapshot = heavy_slices;
+			}
 			UtilityFunctions::print(String("[dsgd Extension] DSRuntime prewarm drained: warm=") +
-					String::num(warm_slices) + " mild=" + String::num(mild_slices) +
-					" heavy=" + String::num(heavy_slices));
+					String::num(warm_snapshot) + " mild=" + String::num(mild_snapshot) +
+					" heavy=" + String::num(heavy_snapshot));
 		}
 	}
 

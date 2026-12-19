@@ -214,11 +214,11 @@
 		</method>
 		<method name="get_stream_pressure_label">
 			<return type="String" />
-			<description>Returns the current native pressure label ([code]warm[/code], [code]mild[/code], or [code]heavy[/code]). Call only when [method tick_stream] reports a transition.</description>
+			<description>Returns the current native pressure label ([code]warm[/code], [code]mild[/code], or [code]heavy[/code]). Call only when [method tick_stream] reports a transition. The read is synchronized against the tick thread.</description>
 		</method>
 		<method name="get_stream_slice_ema_ms">
 			<return type="float" />
-			<description>Returns the native frame-time EMA in milliseconds for the current pressure label. Call only when [method tick_stream] reports a transition.</description>
+			<description>Returns the native frame-time EMA in milliseconds for the current pressure label. Call only when [method tick_stream] reports a transition. The read is synchronized against the tick thread.</description>
 		</method>
 		<method name="set_stream_background_pacing">
 			<param index="0" name="enabled" type="bool" />
@@ -230,7 +230,7 @@
 		</method>
 		<method name="set_stream_slice_debug">
 			<param index="0" name="enabled" type="bool" />
-			<description>Enables native logging of pressure-label transitions and prewarm drain events.</description>
+			<description>Enables native logging of pressure-label transitions and prewarm drain events. The request is applied at the start of the next [method tick_stream] call on the tick thread.</description>
 		</method>
 		<method name="is_stream_slice_debug">
 			<return type="bool" />
@@ -238,18 +238,18 @@
 		</method>
 		<method name="get_stream_slice_stats">
 			<return type="Dictionary" />
-			<description>Returns the native coordinator's slice counters and state: [code]warm[/code], [code]mild[/code], [code]heavy[/code], [code]label[/code], [code]ema_ms[/code], and [code]baseline_ms[/code]. Empty before the first [method tick_stream] call.</description>
+			<description>Returns the native coordinator's slice counters and state: [code]warm[/code], [code]mild[/code], [code]heavy[/code], [code]label[/code], [code]ema_ms[/code], and [code]baseline_ms[/code]. Empty before the first [method tick_stream] call. The read is synchronized against the tick thread.</description>
 		</method>
 		<method name="set_stream_pacing_config">
 			<param index="0" name="config" type="Dictionary" />
-			<description>Mirrors the ten DSRuntime pacing keys into the native coordinator. Out-of-range values are clamped inside C++ to the same ranges DSRuntime enforces, so direct callers cannot disable pumping; unknown keys are ignored.</description>
+			<description>Mirrors the ten DSRuntime pacing keys into the native coordinator. Out-of-range values are clamped inside C++ to the same ranges DSRuntime enforces, so direct callers cannot disable pumping; unknown keys are ignored. The config is stored as a snapshot and applied at the start of the next [method tick_stream] call on the tick thread.</description>
 		</method>
 		<method name="get_stream_pacing_config">
 			<return type="Dictionary" />
-			<description>Returns the ten native pacing values as a fresh dictionary.</description>
+			<description>Returns the ten native pacing values as a fresh dictionary. Once a driver exists this returns the applied values; a queued [method set_stream_pacing_config] change becomes visible after the next [method tick_stream] call.</description>
 		</method>
 		<method name="reset_stream_slice_stats">
-			<description>Resets native slice counters and cooldown windows. Frame-time and idle-baseline EMAs survive, matching the autoload's reset contract.</description>
+			<description>Resets native slice counters and cooldown windows. Frame-time and idle-baseline EMAs survive, matching the autoload's reset contract. The reset is applied at the start of the next [method tick_stream] call on the tick thread.</description>
 		</method>
 		<method name="queue_scene_prep">
 			<param index="0" name="scene_tag" type="int" />
