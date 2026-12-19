@@ -3,8 +3,11 @@
 #include "compression/gdeflate_compressor.h"
 #include "compression/gdeflate_decompressor.h"
 #include "compression/gdeflate_parallel.h"
+#include "compression/zstd_codec.h"
 #include "core/ds_cpu_budget.h"
 #include "GDeflate.h"
+#include "gdextest/strings.h"
+#include "zstd.h" // thirdparty/zstd, on the SCons CPPPATH
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/core/memory.hpp>
@@ -57,6 +60,56 @@ bool check_round_trip(const godot::PackedByteArray &p_original, int p_level) {
     decompressor.instantiate();
     godot::PackedByteArray decompressed = decompressor->decompress(compressed, static_cast<int>(p_original.size()));
     return decompressed.size() == p_original.size() && decompressed == p_original;
+}
+
+godot::PackedByteArray make_zstd_payload(int64_t p_size) {
+    godot::PackedByteArray data;
+    data.resize(p_size);
+    for (int64_t i = 0; i < p_size; ++i) {
+        data[i] = static_cast<uint8_t>((i / 97) % 11);
+    }
+    return data;
+}
+
+godot::PackedByteArray make_zstd_frame(const godot::PackedByteArray &p_original, bool p_checksum) {
+    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+    if (cctx == nullptr) {
+        return godot::PackedByteArray();
+    }
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 1);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, p_checksum ? 1 : 0);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_dictIDFlag, 0);
+
+    godot::PackedByteArray frame;
+    frame.resize(static_cast<int>(ZSTD_compressBound(static_cast<size_t>(p_original.size()))));
+    const size_t written = ZSTD_compress2(cctx, frame.ptrw(), static_cast<size_t>(frame.size()),
+            p_original.ptr(), static_cast<size_t>(p_original.size()));
+    ZSTD_freeCCtx(cctx);
+    if (ZSTD_isError(written)) {
+        frame.clear();
+        return frame;
+    }
+    frame.resize(static_cast<int>(written));
+    return frame;
+}
+
+// Insert a Dictionary_ID field into a single-segment frame with a one-byte FCS.
+// Size code 1/2/3 writes 1/2/4 bytes (RFC 8878 / zstd_compress.c:4722-4730).
+godot::PackedByteArray add_dict_id(godot::PackedByteArray p_frame, int p_size_code) {
+    const int dict_bytes = p_size_code == 3 ? 4 : p_size_code;
+    godot::PackedByteArray out;
+    out.resize(p_frame.size() + dict_bytes);
+    for (int i = 0; i < 5; ++i) {
+        out[i] = p_frame[i];
+    }
+    out[4] = static_cast<uint8_t>(out[4] | p_size_code);
+    for (int i = 0; i < dict_bytes; ++i) {
+        out[5 + i] = static_cast<uint8_t>(0x7F - i);
+    }
+    for (int i = 5; i < p_frame.size(); ++i) {
+        out[i + dict_bytes] = p_frame[i];
+    }
+    return out;
 }
 
 } // namespace
@@ -554,4 +607,73 @@ GDEX_TEST(gdeflate, concurrent_worker_pool_multi_tile_does_not_deadlock) {
     for (int i = 0; i < task_count; ++i) {
         GDEX_EXPECT_EQ(static_cast<int>(state.ok[static_cast<size_t>(i)]), 1);
     }
+}
+
+// Frame_Header_Descriptor: bits 1..0 are Dictionary_ID_flag, bit 2 is the
+// content checksum. The validator must reject the former and accept the latter.
+GDEX_TEST(zstd_frame, descriptor_dict_flag_rejected_and_checksum_accepted) {
+    const int64_t kSize = 200;
+    const godot::PackedByteArray original = make_zstd_payload(kSize);
+    const godot::PackedByteArray plain = make_zstd_frame(original, false);
+    GDEX_ASSERT_TRUE(plain.size() > 5);
+    GDEX_ASSERT_EQ(static_cast<int>(plain[4]), 0x20);
+
+    godot::String error;
+
+    // A1: healthy control, accepted before and after the fix.
+    error = godot::String();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                           plain.ptr(), plain.size(), kSize, &error)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(error);
+
+    // A2: one-byte dictionary ID is currently missed by the wrong mask.
+    const godot::PackedByteArray dict_one = add_dict_id(plain, 1);
+    error = godot::String();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                           dict_one.ptr(), dict_one.size(), kSize, &error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(error, "dictionary");
+
+    // A3: a valid content checksum is currently refused as a dictionary frame.
+    const godot::PackedByteArray checksum = make_zstd_frame(original, true);
+    GDEX_ASSERT_TRUE(checksum.size() > 5);
+    GDEX_EXPECT_EQ(static_cast<int>(checksum[4] & 0x04), 4);
+    error = godot::String();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                           checksum.ptr(), checksum.size(), kSize, &error)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(error);
+
+    // A4: the adjacent reserved-bit check is unchanged.
+    godot::PackedByteArray reserved = plain;
+    reserved[4] = static_cast<uint8_t>(reserved[4] | 0x08);
+    error = godot::String();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                           reserved.ptr(), reserved.size(), kSize, &error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(error, "reserved frame-header bits");
+
+    // A5: the dictionary widths that already worked stay rejected.
+    for (int size_code : { 2, 3 }) {
+        const godot::PackedByteArray dict_wide = add_dict_id(plain, size_code);
+        error = godot::String();
+        GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                               dict_wide.ptr(), dict_wide.size(), kSize, &error)),
+                static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+        GDEX_EXPECT_STR_CONTAINS(error, "dictionary");
+    }
+
+    // A6: accepting the checksum bit must reach the decoder and produce bytes.
+    godot::zstd_codec::DecodeContext *context = godot::zstd_codec::create_decode_context();
+    GDEX_ASSERT_TRUE(context != nullptr);
+    godot::PackedByteArray decoded;
+    decoded.resize(kSize);
+    error = godot::String();
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::decompress(context,
+                           checksum.ptr(), checksum.size(), decoded.ptrw(), decoded.size(),
+                           kSize, &error)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_TRUE(decoded == original);
+    godot::zstd_codec::free_decode_context(context);
 }

@@ -67,13 +67,17 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 		return fail(r_error, "Zstd: bad frame magic (expected one RFC 8878 frame).");
 	}
 
-	// Frame_Header_Descriptor: bits 4 and 3 are unused/reserved and must be
-	// zero; bits 2..1 are the Dictionary_ID_flag, which we do not support.
+	// Frame_Header_Descriptor (RFC 8878 3.1.1.1.1): bits 7..6 carry the
+	// Frame_Content_Size flag, bit 5 the single-segment flag, bits 4..3 are
+	// reserved and must be zero, bit 2 is the content-checksum flag, and bits
+	// 1..0 are the Dictionary_ID_flag. Dictionary-bearing frames are outside
+	// this codec's contract; content checksums are accepted and validated by
+	// the decoder.
 	const uint8_t descriptor = p_data[4];
 	if ((descriptor & 0x18) != 0) {
 		return fail(r_error, "Zstd: reserved frame-header bits are set.");
 	}
-	if ((descriptor & 0x06) != 0) {
+	if ((descriptor & 0x03) != 0) {
 		return fail(r_error, "Zstd: dictionary frames are not supported.");
 	}
 
