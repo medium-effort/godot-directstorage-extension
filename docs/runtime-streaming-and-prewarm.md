@@ -133,7 +133,7 @@ DSPreloader.prewarm_gpu_async(deps)  # max_chunk_bytes = 0 auto-uses gpu_bg_defa
 | `cpu_bg_max_bytes` | 16 MiB | 32 MiB | 64 MiB |
 | `cpu_bg_max_bytes_per_call` | 16 MiB | 16 MiB | 16 MiB |
 
-Loading-screen throttles and the 16 MiB per-call CPU dispatch cap stay unchanged across presets because they protect the two-slot Win32 batch pipeline. Every value is clamped by `set_pacing_config()`; unknown keys are ignored with a warning. Changing profile clamps the active windows immediately but preserves frame-time EMA and tracked tags.
+Loading-screen throttles and the 16 MiB per-call CPU dispatch cap stay unchanged across presets because they protect the two-slot Win32 batch pipeline. Every value is clamped by `set_pacing_config()`; unknown keys are ignored with a warning. The native `DSContext.set_stream_pacing_config()` entry point applies the same range clamps at the C++ trust boundary, so a direct script call cannot bypass `DSRuntime` to push a degenerate value. Changing profile clamps the active windows immediately but preserves frame-time EMA and tracked tags.
 
 ### Streaming Pressure Signal & Health Snapshot
 

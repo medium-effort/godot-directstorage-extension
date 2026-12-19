@@ -16,6 +16,41 @@
 #include <chrono>
 #include <thread>
 
+namespace {
+
+const char *const kPacingKeys[10] = {
+	"gpu_loading_max_chunks_per_frame",
+	"gpu_loading_budget_usec",
+	"gpu_bg_max_window_chunks",
+	"gpu_bg_budget_usec",
+	"gpu_bg_default_chunk_bytes",
+	"gpu_pump_stride_mild",
+	"gpu_pump_stride_heavy",
+	"cpu_bg_max_items",
+	"cpu_bg_max_bytes",
+	"cpu_bg_max_bytes_per_call",
+};
+
+const int64_t kPacingMin[10] = {
+	1, 500, 1, 250, 262144, 1, 1, 1, 1048576, 1048576,
+};
+
+const int64_t kPacingMax[10] = {
+	32, 20000, 16, 10000, 16777216, 16, 32, 128, 134217728, 67108864,
+};
+
+int64_t pacing_value(const godot::Dictionary &p_config, const char *p_key) {
+	return static_cast<int64_t>(p_config[p_key]);
+}
+
+void fill_pacing(godot::Dictionary &r_config, int64_t p_value) {
+	for (int i = 0; i < 10; ++i) {
+		r_config[kPacingKeys[i]] = p_value;
+	}
+}
+
+} // namespace
+
 GDEX_TEST_T(stream_driver, effective_label_escalates_on_frame_overshoot, TAG_UNIT) {
 	using godot::DSStreamDriver;
 
@@ -364,4 +399,113 @@ GDEX_TEST_T(stream_driver, gpu_window_never_returns_zero_for_degenerate_config, 
 		window = DSStreamDriver::step_gpu_window(window, "warm", 8.0, 16.6, 8192, 1, streak);
 	}
 	GDEX_EXPECT_EQ(window, 1);
+}
+
+GDEX_TEST_T(stream_driver, apply_pacing_config_clamps_all_ten_keys, TAG_UNIT) {
+	(void)ctx;
+	godot::DSStreamDriver driver;
+
+	// Control leg: an in-range config is stored unchanged at HEAD and after.
+	godot::Dictionary valid;
+	const int64_t valid_values[10] = {
+		4, 2500, 2, 1500, 1048576, 4, 10, 16, 16777216, 16777216,
+	};
+	for (int i = 0; i < 10; ++i) {
+		valid[kPacingKeys[i]] = valid_values[i];
+	}
+	driver.apply_pacing_config(valid);
+	godot::Dictionary cfg = driver.get_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), valid_values[i]);
+	}
+
+	// Low leg: -1 for every key must clamp to kPacingMin[i].
+	godot::Dictionary low;
+	fill_pacing(low, static_cast<int64_t>(-1));
+	driver.apply_pacing_config(low);
+	cfg = driver.get_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), kPacingMin[i]);
+	}
+
+	// High leg: 2^33 exceeds every upper bound and also catches a
+	// static_cast<int> narrowing that would wrap to 0 and clamp to min.
+	godot::Dictionary high;
+	fill_pacing(high, static_cast<int64_t>(8589934592LL));
+	driver.apply_pacing_config(high);
+	cfg = driver.get_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), kPacingMax[i]);
+	}
+
+	// Partial config: present key clamps, absent keys keep prior values,
+	// unknown key is ignored.
+	const godot::Dictionary before_partial = driver.get_pacing_config();
+	godot::Dictionary partial;
+	partial["cpu_bg_max_items"] = -5;
+	partial["not_a_pacing_key"] = 7;
+	driver.apply_pacing_config(partial);
+	cfg = driver.get_pacing_config();
+	GDEX_EXPECT_EQ(pacing_value(cfg, "cpu_bg_max_items"), static_cast<int64_t>(1));
+	for (int i = 0; i < 10; ++i) {
+		if (i == 7) { // cpu_bg_max_items is index 7 in kPacingKeys.
+			continue;
+		}
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]),
+				pacing_value(before_partial, kPacingKeys[i]));
+	}
+	GDEX_EXPECT_FALSE(cfg.has("not_a_pacing_key"));
+}
+
+GDEX_TEST_T(stream_driver, set_stream_pacing_config_clamps_bound_dictionary, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	ds->tick_stream(0.016, false);
+	godot::DSStreamDriver *driver = ds->get_stream_driver();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+	const godot::Dictionary prev_cfg = ds->get_stream_pacing_config();
+	ctx.add_teardown([ds, driver, prev_cfg]() {
+		ds->set_stream_pacing_config(prev_cfg);
+		driver->reset_stats();
+		ds->tick_stream(0.016, false);
+	});
+
+	// Degenerate values through the ClassDB-bound setter, then tick, then read
+	// what the native coordinator reports.
+	godot::Dictionary low;
+	fill_pacing(low, static_cast<int64_t>(-1));
+	ds->set_stream_pacing_config(low);
+	ds->tick_stream(0.016, false);
+	godot::Dictionary cfg = ds->get_stream_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), kPacingMin[i]);
+	}
+
+	godot::Dictionary high;
+	fill_pacing(high, static_cast<int64_t>(8589934592LL));
+	ds->set_stream_pacing_config(high);
+	ds->tick_stream(0.016, false);
+	cfg = ds->get_stream_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), kPacingMax[i]);
+	}
+
+	godot::Dictionary valid;
+	const int64_t valid_values[10] = {
+		4, 2500, 2, 1500, 1048576, 4, 10, 16, 16777216, 16777216,
+	};
+	for (int i = 0; i < 10; ++i) {
+		valid[kPacingKeys[i]] = valid_values[i];
+	}
+	ds->set_stream_pacing_config(valid);
+	ds->tick_stream(0.016, false);
+	cfg = ds->get_stream_pacing_config();
+	for (int i = 0; i < 10; ++i) {
+		GDEX_EXPECT_EQ(pacing_value(cfg, kPacingKeys[i]), valid_values[i]);
+	}
 }

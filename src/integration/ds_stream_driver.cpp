@@ -28,6 +28,27 @@ namespace {
 constexpr double GPU_FRAME_BUDGET_MILD_MS = 16.6;
 constexpr double GPU_FRAME_BUDGET_HEAVY_MS = 33.3;
 constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
+
+// Bounds mirror _PACING_BOUNDS in ds_runtime.gd. Clamp in int64_t before
+// narrowing: a raw Dictionary Variant wider than int (for example 2^33) must
+// clamp to the upper bound, not truncate to 0 and clamp to the lower bound.
+int clamp_pacing_int(const Dictionary &p_config, const char *p_key, int p_min, int p_max, int p_current) {
+	if (!p_config.has(p_key)) {
+		return p_current;
+	}
+	const int64_t raw = static_cast<int64_t>(p_config[p_key]);
+	const int64_t clamped = std::clamp(raw, static_cast<int64_t>(p_min), static_cast<int64_t>(p_max));
+	return static_cast<int>(clamped);
+}
+
+int64_t clamp_pacing_i64(const Dictionary &p_config, const char *p_key, int64_t p_min, int64_t p_max, int64_t p_current) {
+	if (!p_config.has(p_key)) {
+		return p_current;
+	}
+	const int64_t raw = static_cast<int64_t>(p_config[p_key]);
+	return std::clamp(raw, p_min, p_max);
+}
+
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 std::atomic<int> s_probe_active_tasks{ 0 };
 std::atomic<int64_t> s_probe_gate_until_usec{ 0 };
@@ -262,37 +283,30 @@ Dictionary DSStreamDriver::get_slice_stats() const {
 }
 
 void DSStreamDriver::apply_pacing_config(const Dictionary &p_config) {
-	// Bounds are clamped by the GDScript preset layer; this is a straight copy.
-	if (p_config.has("gpu_loading_max_chunks_per_frame")) {
-		pacing.gpu_loading_max_chunks_per_frame = static_cast<int>(p_config["gpu_loading_max_chunks_per_frame"]);
-	}
-	if (p_config.has("gpu_loading_budget_usec")) {
-		pacing.gpu_loading_budget_usec = static_cast<int>(p_config["gpu_loading_budget_usec"]);
-	}
-	if (p_config.has("gpu_bg_max_window_chunks")) {
-		pacing.gpu_bg_max_window_chunks = static_cast<int>(p_config["gpu_bg_max_window_chunks"]);
-	}
-	if (p_config.has("gpu_bg_budget_usec")) {
-		pacing.gpu_bg_budget_usec = static_cast<int>(p_config["gpu_bg_budget_usec"]);
-	}
-	if (p_config.has("gpu_bg_default_chunk_bytes")) {
-		pacing.gpu_bg_default_chunk_bytes = static_cast<int64_t>(p_config["gpu_bg_default_chunk_bytes"]);
-	}
-	if (p_config.has("gpu_pump_stride_mild")) {
-		pacing.gpu_pump_stride_mild = static_cast<int>(p_config["gpu_pump_stride_mild"]);
-	}
-	if (p_config.has("gpu_pump_stride_heavy")) {
-		pacing.gpu_pump_stride_heavy = static_cast<int>(p_config["gpu_pump_stride_heavy"]);
-	}
-	if (p_config.has("cpu_bg_max_items")) {
-		pacing.cpu_bg_max_items = static_cast<int>(p_config["cpu_bg_max_items"]);
-	}
-	if (p_config.has("cpu_bg_max_bytes")) {
-		pacing.cpu_bg_max_bytes = static_cast<int64_t>(p_config["cpu_bg_max_bytes"]);
-	}
-	if (p_config.has("cpu_bg_max_bytes_per_call")) {
-		pacing.cpu_bg_max_bytes_per_call = static_cast<int64_t>(p_config["cpu_bg_max_bytes_per_call"]);
-	}
+	// Mirror _PACING_BOUNDS in ds_runtime.gd at the native trust boundary: a
+	// direct DSContext.set_stream_pacing_config() caller can otherwise push
+	// degenerate values (0, negative, or narrowing-overflow ints) into pacing
+	// and stop or unbound the GPU/CPU pumps.
+	pacing.gpu_loading_max_chunks_per_frame = clamp_pacing_int(p_config, "gpu_loading_max_chunks_per_frame",
+			1, 32, pacing.gpu_loading_max_chunks_per_frame);
+	pacing.gpu_loading_budget_usec = clamp_pacing_int(p_config, "gpu_loading_budget_usec",
+			500, 20000, pacing.gpu_loading_budget_usec);
+	pacing.gpu_bg_max_window_chunks = clamp_pacing_int(p_config, "gpu_bg_max_window_chunks",
+			1, 16, pacing.gpu_bg_max_window_chunks);
+	pacing.gpu_bg_budget_usec = clamp_pacing_int(p_config, "gpu_bg_budget_usec",
+			250, 10000, pacing.gpu_bg_budget_usec);
+	pacing.gpu_bg_default_chunk_bytes = clamp_pacing_i64(p_config, "gpu_bg_default_chunk_bytes",
+			262144, 16777216, pacing.gpu_bg_default_chunk_bytes);
+	pacing.gpu_pump_stride_mild = clamp_pacing_int(p_config, "gpu_pump_stride_mild",
+			1, 16, pacing.gpu_pump_stride_mild);
+	pacing.gpu_pump_stride_heavy = clamp_pacing_int(p_config, "gpu_pump_stride_heavy",
+			1, 32, pacing.gpu_pump_stride_heavy);
+	pacing.cpu_bg_max_items = clamp_pacing_int(p_config, "cpu_bg_max_items",
+			1, 128, pacing.cpu_bg_max_items);
+	pacing.cpu_bg_max_bytes = clamp_pacing_i64(p_config, "cpu_bg_max_bytes",
+			1048576, 134217728, pacing.cpu_bg_max_bytes);
+	pacing.cpu_bg_max_bytes_per_call = clamp_pacing_i64(p_config, "cpu_bg_max_bytes_per_call",
+			1048576, 67108864, pacing.cpu_bg_max_bytes_per_call);
 	cpu_window_items = std::min(cpu_window_items, pacing.cpu_bg_max_items);
 	cpu_window_bytes = std::min<int64_t>(cpu_window_bytes, pacing.cpu_bg_max_bytes);
 	gpu_window_chunks = std::min(gpu_window_chunks, pacing.gpu_bg_max_window_chunks);

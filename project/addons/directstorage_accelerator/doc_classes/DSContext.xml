@@ -242,7 +242,7 @@
 		</method>
 		<method name="set_stream_pacing_config">
 			<param index="0" name="config" type="Dictionary" />
-			<description>Mirrors the ten validated DSRuntime pacing keys into the native coordinator. Bounds are clamped by the caller; unknown keys are ignored.</description>
+			<description>Mirrors the ten DSRuntime pacing keys into the native coordinator. Out-of-range values are clamped inside C++ to the same ranges DSRuntime enforces, so direct callers cannot disable pumping; unknown keys are ignored.</description>
 		</method>
 		<method name="get_stream_pacing_config">
 			<return type="Dictionary" />

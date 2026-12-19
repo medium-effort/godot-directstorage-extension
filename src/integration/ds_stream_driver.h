@@ -57,6 +57,8 @@ public:
 	void set_background_pacing(bool p_enabled);
 	void set_slice_debug(bool p_enabled) { pacing.slice_debug = p_enabled; }
 	bool is_slice_debug() const { return pacing.slice_debug; }
+	// Applies the ten known pacing keys, clamping each to the ranges in ds_runtime.gd;
+	// unknown keys are ignored and absent keys keep their current values.
 	void apply_pacing_config(const Dictionary &p_config);
 	Dictionary get_pacing_config() const;
 
