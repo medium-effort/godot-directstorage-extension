@@ -123,19 +123,26 @@ private:
 	// initialize_ds(), so it takes effect on the next initialization.
 	std::atomic<bool> force_software_fallback{ false };
 	// Reduction-only UMA auto-tune (see initialize_ds_locked): when true and
-	// the active adapter is an integrated/UMA GPU, effective staging/queue
-	// are clamped down to the UMA caps. Explicit low values pass through
+	// the active adapter is an integrated/UMA GPU, the effective staging/queue
+	// members are clamped down to the UMA caps. The requested members stay
 	// untouched; set false to use configured values verbatim.
 	std::atomic<bool> auto_tune_for_integrated_gpu{ true };
 	// Reduction-only low-VRAM auto-tune (see initialize_ds_locked): when true
 	// and the active adapter is discrete, effective staging is capped by
-	// dedicated VRAM (32 MiB below 2 GiB, 64 MiB below 8 GiB). Independent of
-	// auto_tune_for_integrated_gpu, which keeps its integrated/UMA scope.
+	// dedicated VRAM (32 MiB below 2 GiB, 64 MiB below 8 GiB). The requested
+	// value is untouched. Independent of auto_tune_for_integrated_gpu, which
+	// keeps its integrated/UMA scope.
 	std::atomic<bool> auto_tune_for_low_vram_gpu{ true };
 	// Must match the ProjectSetting default registered in register_types.cpp
 	// ("dsgd_extension/queue_capacity" = 512); the setting wins at init,
 	// this is only the no-setting fallback.
 	std::atomic<uint16_t> queue_capacity{ 512 };
+	// Source-of-truth values for the two auto-tuned fields. An explicit runtime
+	// setter or a ProjectSettings load writes both of these and the effective
+	// member above. Auto-tune reads these and lowers only the effective member,
+	// so a later re-init can re-derive the full value on different hardware.
+	std::atomic<uint32_t> requested_staging_buffer_size_mb{ 32 };
+	std::atomic<uint16_t> requested_queue_capacity{ 512 };
 	// Bits from RuntimeOverride, set by the explicit setters. Guarded by the
 	// atomic itself; no init_mutex needed for setters or the init reader.
 	std::atomic<uint32_t> runtime_override_mask{ 0 };
@@ -575,6 +582,11 @@ public:
 	// Test-only: clear the process-lifetime stream worker leak latch after a
 	// test has observed active tasks return to zero. Never bound.
 	void _debug_reset_stream_worker_leak_for_testing();
+	// Test-only: override the adapter classification consumed by the auto-tune
+	// block in initialize_ds_locked(), so the integrated/low-VRAM clamp branches
+	// can be exercised without a physical adapter. Never bound.
+	void _debug_set_autotune_adapter_for_testing(bool p_available, bool p_integrated, int64_t p_dedicated_vram_mb);
+	void _debug_clear_autotune_adapter_for_testing();
 	// Test-only seam: sets stream_pending_submit_requests directly to reproduce
 	// an ERR_BUSY retry with an empty stream_queue. Never bound in _bind_methods().
 	void _debug_set_stream_pending_submit_requests_for_testing(int p_count) {

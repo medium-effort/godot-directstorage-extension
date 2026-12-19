@@ -9,6 +9,9 @@
 #include "gdextest/engine.h"
 #include "gdextest/registry.h"
 
+// C++-only adapter seam for the auto-tune closure case. The seam is never bound.
+#include "core/ds_context.h"
+
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/object.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -202,4 +205,87 @@ GDEX_TEST_T(runtime_override, reset_restores_project_settings_on_reinitialize, T
     ds->call(godot::StringName("shutdown_ds"));
     GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
     expect_values(ctx, ds, ps_values);
+}
+
+GDEX_TEST_T(runtime_override, auto_tune_clamp_does_not_consume_runtime_override, TAG_INTEGRATION) {
+#if !defined(_WIN32)
+    (void)ctx;
+    GDEX_SKIP("auto-tune clamp block is #ifdef _WIN32");
+#else
+    godot::DSContext *ds = static_cast<godot::DSContext *>(require_singleton(ctx, "DSContext"));
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    GDEX_ASSERT_TRUE(ps != nullptr);
+    const std::vector<SavedSetting> saved = save_settings(ps);
+    ctx.add_teardown([ds, ps, saved]() {
+        ds->_debug_clear_autotune_adapter_for_testing();
+        restore_settings(ps, saved);
+        ds->call(godot::StringName("reset_runtime_overrides"));
+        ds->call(godot::StringName("shutdown_ds"));
+        ds->call(godot::StringName("initialize_ds"));
+    });
+
+    ds->call(godot::StringName("reset_runtime_overrides"));
+    ds->call(godot::StringName("set_force_software_fallback"), godot::Variant(true));
+    ds->call(godot::StringName("set_staging_buffer_size_mb"), godot::Variant(int64_t(128)));
+    ds->call(godot::StringName("set_queue_capacity"), godot::Variant(int64_t(512)));
+    ds->call(godot::StringName("set_auto_tune_for_integrated_gpu"), godot::Variant(true));
+    ds->call(godot::StringName("set_auto_tune_for_low_vram_gpu"), godot::Variant(false));
+
+    // leg 1: control, no adapter override, so no clamp
+    ds->_debug_clear_autotune_adapter_for_testing();
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_staging_buffer_size_mb()), static_cast<int64_t>(128));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(512));
+
+    // leg 2: fake integrated adapter, so the real clamp branch runs
+    ds->_debug_set_autotune_adapter_for_testing(true, true, 0);
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_staging_buffer_size_mb()), static_cast<int64_t>(64));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(256));
+
+    // leg 3: re-init without the clamp justification; the explicit value returns
+    ds->_debug_clear_autotune_adapter_for_testing();
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_staging_buffer_size_mb()), static_cast<int64_t>(128));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(512));
+#endif
+}
+
+GDEX_TEST_T(runtime_override, setter_immediate_effect_under_fake_adapter, TAG_INTEGRATION) {
+#if !defined(_WIN32)
+    (void)ctx;
+    GDEX_SKIP("auto-tune clamp block is #ifdef _WIN32");
+#else
+    godot::DSContext *ds = static_cast<godot::DSContext *>(require_singleton(ctx, "DSContext"));
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    GDEX_ASSERT_TRUE(ps != nullptr);
+    const std::vector<SavedSetting> saved = save_settings(ps);
+    ctx.add_teardown([ds, ps, saved]() {
+        ds->_debug_clear_autotune_adapter_for_testing();
+        restore_settings(ps, saved);
+        ds->call(godot::StringName("reset_runtime_overrides"));
+        ds->call(godot::StringName("shutdown_ds"));
+        ds->call(godot::StringName("initialize_ds"));
+    });
+
+    ds->call(godot::StringName("reset_runtime_overrides"));
+    ds->call(godot::StringName("set_force_software_fallback"), godot::Variant(true));
+    ds->call(godot::StringName("set_auto_tune_for_integrated_gpu"), godot::Variant(true));
+    ds->call(godot::StringName("set_auto_tune_for_low_vram_gpu"), godot::Variant(false));
+
+    ds->_debug_set_autotune_adapter_for_testing(true, true, 0);
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_staging_buffer_size_mb()), static_cast<int64_t>(32));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(256));
+
+    // A bound setter must take effect immediately, with no re-init in between.
+    ds->call(godot::StringName("set_staging_buffer_size_mb"), godot::Variant(int64_t(128)));
+    ds->call(godot::StringName("set_queue_capacity"), godot::Variant(int64_t(512)));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_staging_buffer_size_mb()), static_cast<int64_t>(128));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(512));
+#endif
 }

@@ -41,6 +41,15 @@ namespace godot {
 Microsoft::WRL::ComPtr<ID3D12Device> ds_win32_get_d3d12_device();
 #endif
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+// Test-only adapter classification override for the auto-tune block. Plain
+// atomics, never a Godot object at file scope; cleared by the owning test.
+std::atomic<bool> g_autotune_adapter_override{ false };
+std::atomic<bool> g_autotune_adapter_available{ false };
+std::atomic<bool> g_autotune_adapter_integrated{ false };
+std::atomic<int64_t> g_autotune_dedicated_vram_mb{ 0 };
+#endif
+
 // Upper bound on how long one backend fence wait may hold the backend lifecycle
 // reader lock. Shutdown takes that lock exclusively, so this is the worst-case
 // delay a quit can suffer because of a single stalled transfer - and the same
@@ -1288,7 +1297,9 @@ bool DSContext::initialize_ds_locked() {
 		if (!(overrides & OVERRIDE_STAGING_BUFFER_SIZE_MB) && dsgd_settings::has_setting("staging_buffer_size_mb", "staging_buffer_size_mb")) {
 			Variant v = dsgd_settings::get_setting("staging_buffer_size_mb", "staging_buffer_size_mb");
 			uint32_t configured_size = static_cast<uint32_t>(v);
-			staging_buffer_size_mb.store(clamp_staging_buffer_size_mb(configured_size > 0 ? configured_size : DEFAULT_STAGING_BUFFER_SIZE_MB));
+			const uint32_t resolved_staging = clamp_staging_buffer_size_mb(configured_size > 0 ? configured_size : DEFAULT_STAGING_BUFFER_SIZE_MB);
+			requested_staging_buffer_size_mb.store(resolved_staging, std::memory_order_release);
+			staging_buffer_size_mb.store(resolved_staging, std::memory_order_release);
 		}
 		if (!(overrides & OVERRIDE_DISABLE_GPU_DECOMPRESSION) && dsgd_settings::has_setting("disable_gpu_decompression", "disable_gpu_decompression")) {
 			disable_gpu_decompression.store(static_cast<bool>(dsgd_settings::get_setting("disable_gpu_decompression", "disable_gpu_decompression")));
@@ -1305,7 +1316,9 @@ bool DSContext::initialize_ds_locked() {
 		if (!(overrides & OVERRIDE_QUEUE_CAPACITY) && dsgd_settings::has_setting("queue_capacity", "queue_capacity")) {
 			Variant v = dsgd_settings::get_setting("queue_capacity", "queue_capacity");
 			uint32_t configured_cap = static_cast<uint32_t>(v);
-			queue_capacity.store(clamp_queue_capacity(configured_cap > 0 ? configured_cap : DEFAULT_QUEUE_CAPACITY));
+			const uint16_t resolved_cap = clamp_queue_capacity(configured_cap > 0 ? configured_cap : DEFAULT_QUEUE_CAPACITY);
+			requested_queue_capacity.store(resolved_cap, std::memory_order_release);
+			queue_capacity.store(resolved_cap, std::memory_order_release);
 		}
 		if (!(overrides & OVERRIDE_AUTO_TUNE_INTEGRATED_GPU) && dsgd_settings::has_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu")) {
 			auto_tune_for_integrated_gpu.store(static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu")));
@@ -1322,9 +1335,10 @@ bool DSContext::initialize_ds_locked() {
 	//  - auto_tune_for_integrated_gpu: integrated/UMA adapter -> staging + queue;
 	//  - auto_tune_for_low_vram_gpu: DISCRETE adapter -> staging by dedicated VRAM.
 	// Both run before backend creation so every consumer (queue setup, staging
-	// checks, stream flush budget) observes the clamped values. Members are
-	// reloaded from ProjectSettings on every init, so an explicit user
-	// configuration is never lost - only the in-effect copy shrinks.
+	// checks, stream flush budget) observes the clamped values. Auto-tune reads
+	// the requested members and lowers only the effective members; an explicit
+	// runtime override stays latched in the requested members, so a later init
+	// on different hardware re-derives the full value.
 	//
 	// The DirectStorage factory owns up to four staging buffers at the sized
 	// value (system, upload heap, and two VRAM staging buffers on the
@@ -1334,13 +1348,23 @@ bool DSContext::initialize_ds_locked() {
 	// guardrails: they clamp a *project-configured* larger buffer on low-VRAM
 	// or integrated hardware and never raise the default.
 	if (auto_tune_for_integrated_gpu.load() || auto_tune_for_low_vram_gpu.load()) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		Dictionary adapter = get_gpu_adapter_info();
+		if (g_autotune_adapter_override.load()) {
+			adapter["available"] = g_autotune_adapter_available.load();
+			adapter["is_uma"] = g_autotune_adapter_integrated.load();
+			adapter["integrated_gpu_guess"] = g_autotune_adapter_integrated.load();
+			adapter["dedicated_vram_mb"] = g_autotune_dedicated_vram_mb.load();
+		}
+#else
 		const Dictionary adapter = get_gpu_adapter_info();
+#endif
 		const bool adapter_available = static_cast<bool>(adapter.get("available", false));
 		const bool integrated = static_cast<bool>(adapter.get("is_uma", false)) ||
 				static_cast<bool>(adapter.get("integrated_gpu_guess", false));
 		const int64_t dedicated_mb = static_cast<int64_t>(adapter.get("dedicated_vram_mb", static_cast<int64_t>(0)));
-		const uint32_t requested_staging = staging_buffer_size_mb.load();
-		const uint16_t requested_queue = queue_capacity.load();
+		const uint32_t requested_staging = requested_staging_buffer_size_mb.load(std::memory_order_acquire);
+		const uint16_t requested_queue = requested_queue_capacity.load(std::memory_order_acquire);
 		uint32_t clamped_staging = requested_staging;
 		uint16_t clamped_queue = requested_queue;
 
@@ -1366,8 +1390,10 @@ bool DSContext::initialize_ds_locked() {
 						" MiB (dsgd_extension/auto_tune_for_low_vram_gpu=true; set false to use the configured value).");
 			}
 		}
-		staging_buffer_size_mb.store(clamped_staging);
-		queue_capacity.store(clamped_queue);
+		// Only the in-effect values shrink. The requested members keep the
+		// explicit value so the next init recomputes from the full request.
+		staging_buffer_size_mb.store(clamped_staging, std::memory_order_release);
+		queue_capacity.store(clamped_queue, std::memory_order_release);
 	}
 #endif
 	mark_phase(init_timings.adapter_autotune_usec);
@@ -2505,7 +2531,9 @@ void DSContext::cancel_requests_with_tag(uint64_t p_tag) {
 }
 
 void DSContext::set_staging_buffer_size_mb(uint32_t p_size_mb) {
-	staging_buffer_size_mb.store(clamp_staging_buffer_size_mb(p_size_mb > 0 ? p_size_mb : DEFAULT_STAGING_BUFFER_SIZE_MB));
+	const uint32_t resolved = clamp_staging_buffer_size_mb(p_size_mb > 0 ? p_size_mb : DEFAULT_STAGING_BUFFER_SIZE_MB);
+	requested_staging_buffer_size_mb.store(resolved, std::memory_order_release);
+	staging_buffer_size_mb.store(resolved, std::memory_order_release);
 	runtime_override_mask.fetch_or(OVERRIDE_STAGING_BUFFER_SIZE_MB, std::memory_order_release);
 }
 
@@ -2588,7 +2616,9 @@ bool DSContext::get_auto_tune_for_low_vram_gpu() const {
 }
 
 void DSContext::set_queue_capacity(uint16_t p_capacity) {
-	queue_capacity.store(clamp_queue_capacity(p_capacity > 0 ? p_capacity : DEFAULT_QUEUE_CAPACITY));
+	const uint16_t resolved = clamp_queue_capacity(p_capacity > 0 ? p_capacity : DEFAULT_QUEUE_CAPACITY);
+	requested_queue_capacity.store(resolved, std::memory_order_release);
+	queue_capacity.store(resolved, std::memory_order_release);
 	runtime_override_mask.fetch_or(OVERRIDE_QUEUE_CAPACITY, std::memory_order_release);
 }
 
@@ -2705,6 +2735,17 @@ int DSContext::_debug_abandoned_backend_count_for_testing() const {
 void DSContext::_debug_reset_stream_worker_leak_for_testing() {
 	std::lock_guard<std::mutex> lock(init_mutex);
 	stream_worker_leaked = false;
+}
+
+void DSContext::_debug_set_autotune_adapter_for_testing(bool p_available, bool p_integrated, int64_t p_dedicated_vram_mb) {
+	g_autotune_adapter_available.store(p_available, std::memory_order_release);
+	g_autotune_adapter_integrated.store(p_integrated, std::memory_order_release);
+	g_autotune_dedicated_vram_mb.store(p_dedicated_vram_mb, std::memory_order_release);
+	g_autotune_adapter_override.store(true, std::memory_order_release);
+}
+
+void DSContext::_debug_clear_autotune_adapter_for_testing() {
+	g_autotune_adapter_override.store(false, std::memory_order_release);
 }
 #endif
 
