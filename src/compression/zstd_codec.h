@@ -15,6 +15,8 @@
 #ifndef ZSTD_CODEC_H
 #define ZSTD_CODEC_H
 
+#include <godot_cpp/classes/file_access.hpp>
+#include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/core/error_macros.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -36,6 +38,15 @@ void free_decode_context(DecodeContext *p_context);
 // Checks the single-frame contract without decoding. Returns ERR_FILE_CORRUPT
 // on any violation; the caller maps that to a corrupt payload / failed request.
 Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_size, String *r_error = nullptr);
+
+// File-backed equivalent of validate_frame() for the Win32 enqueue path and
+// off-thread prewarm validation. Reads only the frame header and each block
+// header, skipping block payloads with seeks instead of reading the whole
+// compressed range into memory. It enforces the same single-frame contract:
+// bad magic, reserved/dictionary descriptor bits, missing/mismatched content
+// size, truncated blocks, a second frame, or trailing bytes are rejected.
+Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
+		uint64_t p_compressed_size, uint64_t p_expected_size, String *r_error = nullptr);
 
 // Decodes one validated frame into p_dst. p_dst must have at least
 // p_expected_size writable bytes. The declared size bounds the write.

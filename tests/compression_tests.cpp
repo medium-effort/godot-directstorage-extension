@@ -8,6 +8,8 @@
 #include "GDeflate.h"
 #include "gdextest/strings.h"
 #include "zstd.h" // thirdparty/zstd, on the SCons CPPPATH
+#include <godot_cpp/classes/dir_access.hpp>
+#include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/ref.hpp>
 #include <godot_cpp/classes/worker_thread_pool.hpp>
 #include <godot_cpp/core/memory.hpp>
@@ -676,4 +678,77 @@ GDEX_TEST(zstd_frame, descriptor_dict_flag_rejected_and_checksum_accepted) {
             static_cast<int64_t>(godot::OK));
     GDEX_EXPECT_TRUE(decoded == original);
     godot::zstd_codec::free_decode_context(context);
+}
+
+GDEX_TEST_T(zstd_frame, file_frame_validation_matches_contract, TAG_INTEGRATION) {
+    const int64_t kSize = 512;
+    const godot::PackedByteArray original = make_zstd_payload(kSize);
+    const godot::PackedByteArray frame = make_zstd_frame(original, true);
+    GDEX_ASSERT_TRUE(frame.size() > 5);
+    const godot::String path("user://gdextest_zstd_file_validate.bin");
+    ctx.add_teardown([path]() { godot::DirAccess::remove_absolute(path); });
+
+    auto write_blob = [&](const godot::PackedByteArray &p_blob) -> bool {
+        godot::Ref<godot::FileAccess> out = godot::FileAccess::open(path, godot::FileAccess::WRITE);
+        if (out.is_null() || !out->is_open()) {
+            return false;
+        }
+        out->store_buffer(p_blob);
+        const bool ok = out->get_error() == godot::OK;
+        out->close();
+        return ok;
+    };
+    auto validate_blob = [&](const godot::PackedByteArray &p_blob, uint64_t p_offset,
+                                 uint64_t p_compressed_size, uint64_t p_expected_size,
+                                 godot::String &r_error) -> godot::Error {
+        if (!write_blob(p_blob)) {
+            return godot::ERR_FILE_CANT_WRITE;
+        }
+        godot::Ref<godot::FileAccess> in = godot::FileAccess::open(path, godot::FileAccess::READ);
+        if (in.is_null() || !in->is_open()) {
+            return godot::ERR_FILE_CANT_OPEN;
+        }
+        r_error = godot::String();
+        return godot::zstd_codec::validate_file_frame(
+                in, p_offset, p_compressed_size, p_expected_size, &r_error);
+    };
+    const int64_t kPrefix = 16;
+    godot::PackedByteArray blob;
+    blob.resize(kPrefix + frame.size());
+    memset(blob.ptrw(), 0, static_cast<size_t>(kPrefix));
+    memcpy(blob.ptrw() + kPrefix, frame.ptr(), static_cast<size_t>(frame.size()));
+
+    godot::String error;
+    GDEX_EXPECT_EQ(static_cast<int64_t>(validate_blob(blob, kPrefix, frame.size(), kSize, error)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(error);
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(validate_blob(
+                           blob, kPrefix, frame.size(), kSize + 1, error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(error, "content size");
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(validate_blob(
+                           blob, kPrefix, frame.size() - 1, kSize, error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+
+    // A trailing byte inside the declared range violates the single-frame contract.
+    godot::PackedByteArray trailing = blob;
+    trailing.push_back(0);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(validate_blob(
+                           trailing, kPrefix, frame.size() + 1, kSize, error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(error, "trailing bytes");
+
+    // A dictionary-descriptor frame is rejected before the block walk.
+    const godot::PackedByteArray plain = make_zstd_frame(original, false);
+    const godot::PackedByteArray dict_frame = add_dict_id(plain, 1);
+    godot::PackedByteArray dict_blob;
+    dict_blob.resize(kPrefix + dict_frame.size());
+    memset(dict_blob.ptrw(), 0, static_cast<size_t>(kPrefix));
+    memcpy(dict_blob.ptrw() + kPrefix, dict_frame.ptr(), static_cast<size_t>(dict_frame.size()));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(validate_blob(
+                           dict_blob, kPrefix, dict_frame.size(), kSize, error)),
+            static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(error, "dictionary");
 }

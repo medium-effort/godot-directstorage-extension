@@ -100,12 +100,11 @@ LoaderArchiveResolution &loader_archive_resolution() {
 
 // Which codecs the loader may hand to the DirectStorage GPU path.
 //
-// GDeflate and uncompressed payloads have always been eligible. Zstd additionally
-// requires a GPU-capable DirectStorage 1.4 queue family (support tier 2 GPU
-// fallback or 3 GPU optimized). dsgd_extension/use_gpu_zstd_decompression
-// defaults to true for tiers 2-3; setting it false forces libzstd CPU decode
-// (useful when the compute-shader fallback contends with rendering). CPU
-// fallback tier 1 and absent tier 0 always decode with libzstd on the CPU.
+// GDeflate and uncompressed payloads have always been eligible. Zstd requires
+// the shared Win32 Zstd gate (D3D12, GPU decompression enabled, tier 2 GPU
+// fallback or 3 GPU optimized, and dsgd_extension/use_gpu_zstd_decompression
+// enabled). Setting that key false forces libzstd CPU decode; CPU fallback
+// tier 1 and absent tier 0 always decode with libzstd on the CPU.
 bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) {
 	const bool built_in = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
 			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
@@ -115,10 +114,8 @@ bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) 
 	if (p_compression_format != static_cast<int>(DSCompressionFormat::ZSTD)) {
 		return false;
 	}
-	if (p_ctx == nullptr || p_ctx->get_zstd_support_tier() < 2) {
-		return false;
-	}
-	return static_cast<bool>(dsgd_settings::get_setting("use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true));
+	return p_ctx != nullptr && p_ctx->get_active_backend_name() == "Win32DirectStorage" &&
+			p_ctx->is_zstd_request_path_allowed();
 }
 
 } // namespace
@@ -902,7 +899,11 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 			// Decompress each mip independently and unpad from 256-byte pitch footprint to natural image data
 			// A chunked payload is assembled from independent per-chunk streams, which
 			// the per-mip memory-request path cannot express: take the file path below.
-			bool ds_usable = is_physical_source && ds_ctx && ds_ctx->is_initialized() && !p_chunked;
+			// Zstd memory requests must also pass the shared Win32 Zstd gate: when
+			// use_gpu_zstd_decompression is false or tier < 2, submit no Zstd request
+			// and decode locally with libzstd instead.
+			bool ds_usable = is_physical_source && ds_ctx && ds_ctx->is_initialized() && !p_chunked &&
+					(!is_zstd || ds_ctx->is_zstd_request_path_allowed());
 			if (p_use_sub_threads && ds_usable) {
 				if (!ds_ctx->is_batch_complete() || ds_ctx->has_stream_pending()) {
 					ds_usable = false;

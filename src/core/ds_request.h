@@ -76,6 +76,23 @@ private:
 	uint64_t gdeflate_streams_validated_offset = 0;
 	uint32_t gdeflate_streams_validated_first_subresource = 0;
 	uint32_t gdeflate_streams_validated_subresource_count = 0;
+	// C++-only record of a Zstd frame that was already validated off-thread by
+	// DSPreloader. The backend skips its synchronous frame walk only when the
+	// request's path, offset, compressed size and declared uncompressed size all
+	// still match; a mismatch or unstamped request stays fail-closed. Written
+	// under payload_mutex like every other payload field.
+	bool zstd_stream_prevalidated = false;
+	String zstd_validated_path;
+	uint64_t zstd_validated_offset = 0;
+	uint32_t zstd_validated_compressed_size = 0;
+	uint32_t zstd_validated_uncompressed_size = 0;
+	// Whole-texture GPU prewarm requests validate every target mip off-thread;
+	// this range record covers the exact (path, offset, first, count) triple.
+	bool zstd_streams_prevalidated = false;
+	String zstd_streams_validated_path;
+	uint64_t zstd_streams_validated_offset = 0;
+	uint32_t zstd_streams_validated_first_subresource = 0;
+	uint32_t zstd_streams_validated_subresource_count = 0;
 	// C++-only pre-parsed mip table passthrough for GPU texture destinations.
 	// Keyed on (path, offset) so any late mutation falls back to disk parsing.
 	bool has_mip_entries_passthrough = false;
@@ -202,6 +219,10 @@ public:
 	bool is_gdeflate_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_declared_size) const;
 	void set_gdeflate_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count);
 	bool is_gdeflate_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count) const;
+	void set_zstd_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_compressed_size, uint32_t p_uncompressed_size);
+	bool is_zstd_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_compressed_size, uint32_t p_uncompressed_size) const;
+	void set_zstd_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count);
+	bool is_zstd_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count) const;
 	void set_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, DSCompressionFormat p_format, const Vector<DSTexMipEntryV2> &p_entries);
 	bool try_get_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, Vector<DSTexMipEntryV2> &r_entries, DSCompressionFormat *r_format) const;
 

@@ -3,10 +3,12 @@
 
 #include "core/ds_context.h"
 #include "core/ds_request.h"
+#include "compression/zstd_codec.h"
 #include "formats/dspkg_format.h"
 #include "formats/dstex_format.h"
 #include "integration/ds_preloader.h"
 #include "integration/ds_texture_cache.h"
+#include "integration/ds_texture_pipeline_common.h"
 
 #include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/image_texture.hpp>
@@ -82,6 +84,14 @@ struct PreloaderUnpackTest {
 		r_skipped_unresolvable = 0;
 		DSPreloader::collect_prewarm_payloads(p_paths, payloads, r_skipped_cached, r_skipped_unresolvable);
 		return static_cast<int>(payloads.size());
+	}
+
+	static bool prevalidate_zstd(const DSPreloader::Payload &p_payload, Ref<FileAccess> &p_file) {
+		return DSPreloader::prevalidate_zstd_payload(p_payload, p_file);
+	}
+
+	static bool should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx) {
+		return DSPreloader::prewarm_should_skip_unsupported_codec(p_payload, p_ctx);
 	}
 
 	// Injects one already-terminal CPU prewarm entry straight into the pending
@@ -1727,4 +1737,252 @@ GDEX_TEST_T(preloader_archive, runtime_name_change_is_observed, TAG_INTEGRATION)
 	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::resolve(a_virtual, second));
 	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::resolve(b_virtual, second));
 	GDEX_EXPECT_EQ(static_cast<int64_t>(second.width), static_cast<int64_t>(32));
+}
+
+namespace {
+
+const char *const kZstdGateSource = "user://gdex_zstd_prewarm_gate_src.dstex";
+const char *const kZstdGateArchive = "res://gdex_zstd_prewarm_gate.dspkg";
+const char *const kZstdGateArchiveName = "gdex_zstd_prewarm_gate.dspkg";
+const char *const kZstdGateEntry = "res://gdex_zstd_prewarm_gate.png";
+
+bool build_zstd_prewarm_gate_archive() {
+	(void)godot::DirAccess::remove_absolute(godot::String(kZstdGateArchive));
+	(void)godot::DirAccess::remove_absolute(godot::String(kZstdGateSource));
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	if (writer.is_null()) {
+		return false;
+	}
+	if (writer->write_to_file(godot::String(kZstdGateSource), make_chain_data(1),
+				kBaseWidth, kBaseHeight, godot::Image::FORMAT_RGBA8, 1, 3) != godot::OK) {
+		return false;
+	}
+	const godot::Dictionary src_header = writer->read_header(godot::String(kZstdGateSource));
+	if (src_header.is_empty() ||
+			static_cast<int>(src_header.get("compression_format", 0)) !=
+					static_cast<int>(godot::DSCompressionFormat::GDEFLATE)) {
+		return false;
+	}
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	if (builder.is_null() ||
+			builder->create(godot::String(kZstdGateArchive)) != godot::OK ||
+			builder->set_repack_compression_format(
+					static_cast<int>(godot::DSCompressionFormat::ZSTD), 3) != godot::OK ||
+			builder->add_texture(godot::String(kZstdGateEntry),
+					godot::String(kZstdGateSource), src_header) != godot::OK ||
+			builder->finalize() != godot::OK) {
+		return false;
+	}
+	godot::Ref<godot::DSPkg> verify;
+	verify.instantiate();
+	if (verify.is_null() || verify->open(godot::String(kZstdGateArchive)) != godot::OK) {
+		return false;
+	}
+	const godot::Dictionary info = verify->get_entry_info(godot::String(kZstdGateEntry));
+	return !info.is_empty() &&
+			static_cast<int>(info.get("compression_format", -1)) ==
+					static_cast<int>(godot::DSCompressionFormat::ZSTD);
+}
+
+} // namespace
+
+GDEX_TEST_T(preloader_gpu, zstd_prewarm_gate_uses_shared_gate, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The Zstd request-path gate seam is DEBUG/DEV only.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		(void)ctx;
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	ctx.add_teardown([ds]() { ds->_debug_set_zstd_request_path_disallowed_for_testing(false); });
+	godot::DSPreloader::Payload zstd;
+	zstd.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	godot::DSPreloader::Payload gdeflate;
+	gdeflate.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::GDEFLATE);
+
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(true);
+	GDEX_EXPECT_TRUE(godot::PreloaderUnpackTest::should_skip_unsupported_codec(zstd, ds));
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::should_skip_unsupported_codec(gdeflate, ds));
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::should_skip_unsupported_codec(zstd, ds),
+			!ds->is_zstd_request_path_allowed());
+#endif
+}
+
+GDEX_TEST_T(preloader_validation, zstd_prevalidate_and_expand_stamp, TAG_UNIT) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+	godot::PackedByteArray original;
+	original.resize(400);
+	for (int64_t i = 0; i < original.size(); ++i) {
+		original[i] = static_cast<uint8_t>((i * 41 + 9) & 0xFF);
+	}
+	godot::PackedByteArray compressed;
+	GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+						   reinterpret_cast<const uint8_t *>(original.ptr()),
+						   static_cast<size_t>(original.size()), 3, compressed)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_TRUE(compressed.size() > 0);
+
+	const char *path = "user://gdex_zstd_prevalidate_probe.bin";
+	track_cleanup(ctx, { path });
+	const int64_t prefix = 16;
+	godot::PackedByteArray blob;
+	blob.resize(prefix + compressed.size());
+	memset(blob.ptrw(), 0, static_cast<size_t>(prefix));
+	memcpy(blob.ptrw() + prefix, compressed.ptr(), static_cast<size_t>(compressed.size()));
+	GDEX_ASSERT_TRUE(write_bytes(path, blob));
+
+	godot::DSPreloader::Payload payload;
+	payload.engine_path = "res://zstd_prevalidate.png";
+	payload.payload_key = payload.engine_path;
+	payload.file_path = godot::String(path);
+	payload.width = 64;
+	payload.height = 4;
+	payload.mip_count = 1;
+	payload.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_RGBA8);
+	payload.is_v2 = true;
+	payload.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	payload.mip_offsets.push_back(prefix);
+	payload.mip_sizes.push_back(static_cast<int32_t>(compressed.size()));
+	payload.mip_uncompressed_sizes.push_back(static_cast<int32_t>(original.size()));
+	payload.mip_row_pitches.push_back(256);
+
+	godot::Ref<godot::FileAccess> file = godot::FileAccess::open(godot::String(path), godot::FileAccess::READ);
+	GDEX_ASSERT_TRUE(file.is_valid() && file->is_open());
+	GDEX_EXPECT_TRUE(godot::PreloaderUnpackTest::prevalidate_zstd(payload, file));
+
+	godot::DSPreloader::Payload bad = payload;
+	bad.mip_uncompressed_sizes[0] = static_cast<int32_t>(original.size() + 1);
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::prevalidate_zstd(bad, file));
+
+	payload.zstd_prevalidated = true;
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::expand(payload, 9, requests));
+	GDEX_ASSERT_EQ(requests.size(), 1);
+	GDEX_EXPECT_TRUE(requests[0]->is_zstd_stream_prevalidated(
+			payload.file_path, prefix, compressed.size(), original.size()));
+	GDEX_EXPECT_FALSE(requests[0]->is_zstd_stream_prevalidated(
+			payload.file_path, prefix + 1, compressed.size(), original.size()));
+
+	payload.zstd_prevalidated = false;
+	requests.clear();
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::expand(payload, 9, requests));
+	GDEX_ASSERT_EQ(requests.size(), 1);
+	GDEX_EXPECT_FALSE(requests[0]->is_zstd_stream_prevalidated(
+			payload.file_path, prefix, compressed.size(), original.size()));
+
+	godot::dsgd_texture_pipeline::GpuUploadPlanInput plan;
+	plan.file_path = &payload.file_path;
+	plan.debug_label = &payload.engine_path;
+	plan.width = payload.width;
+	plan.height = payload.height;
+	plan.pixel_format = payload.pixel_format;
+	plan.mip_count = payload.mip_count;
+	plan.array_layers = payload.array_layers;
+	plan.compression_format = payload.compression_format;
+	plan.chunked = false;
+	plan.zstd_prevalidated = true;
+	plan.mip_offsets = &payload.mip_offsets;
+	plan.mip_sizes = &payload.mip_sizes;
+	plan.mip_uncompressed_sizes = &payload.mip_uncompressed_sizes;
+	plan.mip_row_pitches = &payload.mip_row_pitches;
+	godot::Vector<godot::Ref<godot::DSRequest>> uploads;
+	GDEX_ASSERT_TRUE(godot::dsgd_texture_pipeline::build_gpu_upload_requests(
+			plan, godot::RID(), 0, uploads));
+	GDEX_ASSERT_EQ(uploads.size(), 1);
+	GDEX_EXPECT_TRUE(uploads[0]->is_zstd_stream_prevalidated(
+			payload.file_path, prefix, compressed.size(), original.size()));
+#endif
+}
+
+GDEX_TEST_T(preloader_gpu, zstd_prewarm_gate_closed_skips_payload, TAG_INTEGRATION) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The Zstd request-path gate seam is DEBUG/DEV only.");
+#elif !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+		return;
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+		return;
+	}
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String force_key("dsgd_extension/force_archive_resolution");
+	const godot::String name_key("dsgd_extension/archive_name");
+	const bool had_force = ps->has_setting(force_key);
+	const godot::Variant prev_force = had_force ? ps->get_setting(force_key) : godot::Variant();
+	const bool had_name = ps->has_setting(name_key);
+	const godot::Variant prev_name = had_name ? ps->get_setting(name_key) : godot::Variant();
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name]() {
+		reinit_ds_for_archive_rename();
+		godot::DSPreloader::shutdown();
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateArchive));
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateSource));
+		if (ps != nullptr) {
+			if (had_force) {
+				ps->set_setting("dsgd_extension/force_archive_resolution", prev_force);
+			} else {
+				ps->clear("dsgd_extension/force_archive_resolution");
+			}
+			if (had_name) {
+				ps->set_setting("dsgd_extension/archive_name", prev_name);
+			} else {
+				ps->clear("dsgd_extension/archive_name");
+			}
+		}
+	});
+	GDEX_ASSERT_TRUE(build_zstd_prewarm_gate_archive());
+	ps->set_setting(force_key, true);
+	ps->set_setting(name_key, godot::String(kZstdGateArchiveName));
+	godot::DSPreloader::shutdown();
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+	ctx.add_teardown([ds]() { ds->_debug_set_zstd_request_path_disallowed_for_testing(false); });
+
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(true);
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(kZstdGateEntry));
+
+	godot::DSPreloader::_debug_reset_skipped_unsupported_codec_count_for_testing();
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	const uint64_t tag = godot::DSPreloader::prewarm_async(paths);
+	GDEX_EXPECT_GT(tag, static_cast<uint64_t>(0));
+	GDEX_EXPECT_EQ(godot::DSPreloader::get_skipped_unsupported_codec_count(), static_cast<int64_t>(1));
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	if (tag != 0) {
+		ds->cancel_prewarm(tag);
+	}
+
+	godot::DSPreloader::_debug_reset_skipped_unsupported_codec_count_for_testing();
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	const uint64_t gpu_tag = godot::DSPreloader::prewarm_gpu_async(paths, 16, true, 0);
+	GDEX_EXPECT_GT(gpu_tag, static_cast<uint64_t>(0));
+	GDEX_EXPECT_EQ(godot::DSPreloader::get_skipped_unsupported_codec_count(), static_cast<int64_t>(1));
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	if (gpu_tag != 0) {
+		ds->cancel_prewarm(gpu_tag);
+	}
+#endif
 }

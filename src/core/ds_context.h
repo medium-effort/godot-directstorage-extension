@@ -324,6 +324,10 @@ private:
 	// p_skip_maintenance=true selects the stream behavior (no per-request
 	// collect/finalize); report bookkeeping is identical either way.
 	bool enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maintenance, PlatformBackend::EnqueueOutcome *r_outcome = nullptr);
+	// Caller must hold backend_lifecycle_mutex (shared or exclusive). Never
+	// acquires the lifecycle lock, so enqueue_request_impl can query the tier
+	// while already holding its shared reader lock.
+	int get_zstd_support_tier_locked() const;
 
 	bool initialize_ds_locked();
 	void shutdown_ds_locked();
@@ -420,6 +424,12 @@ public:
 	// C++-only: Zstd queue-family support tier. 0 = absent/unsupported,
 	// 1 = CPU fallback, 2 = GPU fallback, 3 = GPU optimized.
 	int get_zstd_support_tier() const;
+	// C++-only: true when ZSTD requests may be submitted to the active backend.
+	// SoftwareFallback decodes Zstd through its own CPU request path, so it is
+	// allowed. Win32DirectStorage requires an initialized D3D12 backend with
+	// GPU decompression enabled, Zstd tier >= 2, and
+	// dsgd_extension/use_gpu_zstd_decompression enabled.
+	bool is_zstd_request_path_allowed() const;
 	String get_gpu_decompression_queue_type() const;
 	bool is_gpu_decompression_optimized() const;
 	// DXGI identity of the exact D3D12 adapter Godot runs on (matched by
@@ -646,6 +656,20 @@ public:
 	// (0 absent, 1 CPU fallback, 2 GPU fallback, 3 GPU optimized). Pass -1 to
 	// restore the live backend query. Never bound in _bind_methods().
 	void _debug_set_zstd_support_tier_override_for_testing(int p_tier);
+	// Test-only observation: count public get_zstd_support_tier() calls so a
+	// regression that re-enters the public locking getter from the enqueue
+	// path (while already holding the lifecycle reader lock) is caught without
+	// constructing a real deadlock. Never bound in _bind_methods().
+	void _debug_reset_zstd_tier_public_lock_calls_for_testing();
+	int64_t _debug_zstd_tier_public_lock_calls_for_testing() const;
+	// Test-only seam: forces the shared Zstd request path gate closed without
+	// needing a misconfigured Win32 backend, so prewarm/loader skip behavior is
+	// testable on a headless FallbackBackend host. Never bound in _bind_methods().
+	void _debug_set_zstd_request_path_disallowed_for_testing(bool p_disallowed);
+	// Test-only observation: count ZSTD requests that reached the backend
+	// enqueue call. Never bound in _bind_methods().
+	void _debug_reset_zstd_enqueue_request_count_for_testing();
+	int64_t _debug_zstd_enqueue_request_count_for_testing() const;
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;

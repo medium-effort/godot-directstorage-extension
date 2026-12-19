@@ -421,53 +421,64 @@ static bool validate_gdeflate_stream_size(const String &p_path, uint64_t p_sourc
 // Zstd sibling of the GDeflate size contract. DirectStorage decompresses only
 // the first frame in the request and ignores the rest, so a request that points
 // at a concatenated stream or a frame with a different content size silently
-// under-fills the destination. Validate the whole source range before enqueue.
+// under-fills the destination. validate_file_frame() checks the frame/block
+// headers without reading the compressed payload; off-thread prewarm payloads
+// carry a matching prevalidation stamp so they skip even that bounded walk.
+// This helper owns its FileAccess handle per enqueue call: it never touches the
+// GDeflate cache mutex, so a stalled Zstd validation cannot block GDeflate
+// validators (and vice versa).
 static bool validate_zstd_stream_size(const String &p_path, uint64_t p_source_offset,
-		uint64_t p_compressed_size, uint64_t p_declared_size, String &r_error) {
+		uint64_t p_compressed_size, uint64_t p_declared_size, String &r_error,
+		Ref<FileAccess> *r_cached_file = nullptr, String *r_cached_path = nullptr) {
 	if (p_compressed_size == 0 || p_compressed_size > DSTEX_MAX_TOTAL_BYTES) {
 		r_error = "Win32Backend: invalid Zstd compressed size " + String::num_uint64(p_compressed_size) + " for '" + p_path + "'.";
 		return false;
 	}
-	const std::string key = p_path.utf8().get_data();
-	PackedByteArray raw_frame;
-	{
-		std::lock_guard<std::mutex> lock(g_gdeflate_validation_mutex);
-		const uint64_t mtime = FileAccess::get_modified_time(p_path);
-		std::unordered_map<std::string, CachedValidationFile>::iterator it = g_gdeflate_validation_files.find(key);
-		Ref<FileAccess> file;
-		if (it != g_gdeflate_validation_files.end() && it->second.file.is_valid() &&
-				it->second.file->is_open() && it->second.mtime == mtime) {
-			file = it->second.file;
-		} else {
-			file = FileAccess::open(p_path, FileAccess::READ);
-			if (file.is_null() || !file->is_open()) {
-				r_error = "Win32Backend: Failed to open '" + p_path + "' to validate its Zstd frame.";
-				return false;
-			}
-			if (g_gdeflate_validation_files.size() >= kMaxCachedValidationFiles) {
-				g_gdeflate_validation_files.clear();
-			}
-			CachedValidationFile entry;
-			entry.file = file;
-			entry.mtime = mtime;
-			g_gdeflate_validation_files[key] = entry;
-		}
-		file->seek(static_cast<int64_t>(p_source_offset));
-		if (file->get_position() != p_source_offset) {
-			r_error = "Win32Backend: Cannot seek to Zstd payload offset " + String::num_uint64(p_source_offset) + " in '" + p_path + "'.";
+	Ref<FileAccess> file;
+	if (r_cached_file != nullptr && r_cached_path != nullptr &&
+			r_cached_file->is_valid() && (*r_cached_file)->is_open() && *r_cached_path == p_path) {
+		file = *r_cached_file;
+	} else {
+		file = FileAccess::open(p_path, FileAccess::READ);
+		if (file.is_null() || !file->is_open()) {
+			r_error = "Win32Backend: Failed to open '" + p_path + "' to validate its Zstd frame.";
 			return false;
 		}
-		raw_frame = file->get_buffer(static_cast<int64_t>(p_compressed_size));
+		if (r_cached_file != nullptr && r_cached_path != nullptr) {
+			*r_cached_file = file;
+			*r_cached_path = p_path;
+		}
 	}
-	if (raw_frame.size() != static_cast<int64_t>(p_compressed_size)) {
-		r_error = "Win32Backend: Short read while validating the Zstd frame in '" + p_path + "'.";
-		return false;
-	}
-	if (zstd_codec::validate_frame(reinterpret_cast<const uint8_t *>(raw_frame.ptr()),
-				static_cast<size_t>(raw_frame.size()), p_declared_size, &r_error) != OK) {
+	String frame_error;
+	if (zstd_codec::validate_file_frame(file, p_source_offset, p_compressed_size, p_declared_size, &frame_error) != OK) {
+		r_error = frame_error;
 		return false;
 	}
 	return true;
+}
+
+// Enqueue-time Zstd source gate shared by the production enqueue path and the
+// debug seam. A matching off-thread prevalidation stamp returns true without
+// opening the file; any other Zstd row-range/memory/GPU-buffer request falls
+// back to the bounded file walk.
+static bool validate_zstd_request_source_if_needed(const Ref<DSRequest> &p_request,
+		uint32_t p_src_size, uint32_t p_uncompressed_size, Ref<FileAccess> *r_cached_file,
+		String *r_cached_path, String &r_error) {
+	if (p_request.is_null() || p_request->get_compression_format() != DSRequest::COMPRESSION_ZSTD) {
+		return true;
+	}
+	const bool has_row_region = p_request->has_texture_row_region();
+	if (!has_row_region &&
+			p_request->get_destination_type() != DSRequest::DESTINATION_MEMORY &&
+			p_request->get_destination_type() != DSRequest::DESTINATION_GPU_BUFFER) {
+		return true;
+	}
+	if (p_request->is_zstd_stream_prevalidated(p_request->get_file_path(), p_request->get_offset(),
+				p_src_size, p_uncompressed_size)) {
+		return true;
+	}
+	return validate_zstd_stream_size(p_request->get_file_path(), p_request->get_offset(),
+			p_src_size, p_uncompressed_size, r_error, r_cached_file, r_cached_path);
 }
 #endif // _WIN32
 
@@ -3435,6 +3446,20 @@ void Win32Backend::_debug_set_gpu_decompression_config_locked_off_for_testing(bo
 void Win32Backend::_debug_set_zstd_family_forced_disabled_for_testing(bool p_disabled) {
 	s_zstd_family_forced_disabled.store(p_disabled, std::memory_order_release);
 }
+
+bool Win32Backend::_debug_zstd_request_source_gate_for_testing(const Ref<DSRequest> &p_request,
+		uint32_t p_src_size, uint32_t p_uncompressed_size, String &r_error) {
+#ifdef _WIN32
+	return validate_zstd_request_source_if_needed(
+			p_request, p_src_size, p_uncompressed_size, nullptr, nullptr, r_error);
+#else
+	(void)p_request;
+	(void)p_src_size;
+	(void)p_uncompressed_size;
+	r_error = "Win32Backend sources are excluded from the test build on non-Windows.";
+	return false;
+#endif
+}
 #endif
 
 #ifdef _WIN32
@@ -5126,12 +5151,12 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		}
 	}
 
-	if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD &&
-			(has_row_region || p_request->get_destination_type() == DSRequest::DESTINATION_MEMORY ||
-					p_request->get_destination_type() == DSRequest::DESTINATION_GPU_BUFFER)) {
+	Ref<FileAccess> zstd_validation_file;
+	String zstd_validation_path;
+	{
 		String zstd_error;
-		if (!validate_zstd_stream_size(p_request->get_file_path(), p_request->get_offset(),
-					src_size, uncompressed_size, zstd_error)) {
+		if (!validate_zstd_request_source_if_needed(p_request, src_size, uncompressed_size,
+					&zstd_validation_file, &zstd_validation_path, zstd_error)) {
 			DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
 			if (err_handler) {
 				err_handler->report_error(zstd_error);
@@ -5232,11 +5257,23 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 			}
 		}
 		if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+			// A whole-texture prewarm request validated every target mip
+			// off-thread and carries a range stamp matching its exact identity.
+			const bool whole_range_prevalidated = p_request->is_zstd_streams_prevalidated(
+					p_request->get_file_path(), p_request->get_offset(), texture_first_subresource, texture_subresource_count);
 			for (uint32_t mip_index = 0; mip_index < texture_subresource_count; mip_index++) {
+				if (whole_range_prevalidated) {
+					continue;
+				}
 				const DSTexMipEntryV2 &mip_entry = texture_mip_entries[texture_first_subresource + mip_index];
+				if (p_request->is_zstd_stream_prevalidated(p_request->get_file_path(), mip_entry.offset,
+							mip_entry.compressed_size, mip_entry.uncompressed_size)) {
+					continue;
+				}
 				String zstd_error;
 				if (!validate_zstd_stream_size(p_request->get_file_path(), mip_entry.offset,
-							mip_entry.compressed_size, mip_entry.uncompressed_size, zstd_error)) {
+							mip_entry.compressed_size, mip_entry.uncompressed_size, zstd_error,
+							&zstd_validation_file, &zstd_validation_path)) {
 					DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
 					if (err_handler) {
 						err_handler->report_error(zstd_error);

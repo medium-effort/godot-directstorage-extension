@@ -566,6 +566,12 @@ public:
 	// optional DirectStorage 1.4 Zstd queue family, reproducing the DirectStorage
 	// 1.3 downgrade path on a 1.4 runtime/machine. Never bound in _bind_methods().
 	static void _debug_set_zstd_family_forced_disabled_for_testing(bool p_disabled);
+	// Test-only seam: runs the enqueue-time Zstd source validation gate on a
+	// request without staging it. A matching prevalidation stamp must return
+	// true without opening the path; an unstamped or mismatched request runs
+	// the bounded file walk and reports its error. Never bound in _bind_methods().
+	static bool _debug_zstd_request_source_gate_for_testing(const Ref<DSRequest> &p_request,
+			uint32_t p_src_size, uint32_t p_uncompressed_size, String &r_error);
 	// Test-only seam: number of cached DMA source handles currently held by the
 	// backend. Pins the "a handle exists only while a batch owns it" invariant;
 	// never bound in _bind_methods().

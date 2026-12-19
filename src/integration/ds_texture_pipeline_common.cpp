@@ -295,6 +295,7 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 	}
 
 	const bool is_gdeflate = p_input.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE);
+	const bool is_zstd = p_input.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD);
 	auto make_upload = [&](uint64_t p_upload_offset, uint32_t p_size, uint32_t p_uncompressed,
 			uint32_t p_first_subresource, uint32_t p_subresource_count, bool p_attach_mip_table) -> Ref<DSRequest> {
 		Ref<DSRequest> req;
@@ -319,6 +320,12 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 			req->set_gdeflate_stream_prevalidated(*p_input.file_path, p_upload_offset, p_uncompressed);
 			if (p_subresource_count > 1) {
 				req->set_gdeflate_streams_prevalidated(*p_input.file_path, p_upload_offset, p_first_subresource, p_subresource_count);
+			}
+		}
+		if (p_input.zstd_prevalidated && is_zstd) {
+			req->set_zstd_stream_prevalidated(*p_input.file_path, p_upload_offset, p_size, p_uncompressed);
+			if (p_subresource_count > 1) {
+				req->set_zstd_streams_prevalidated(*p_input.file_path, p_upload_offset, p_first_subresource, p_subresource_count);
 			}
 		}
 		if (p_attach_mip_table && !mip_entries_passthrough.is_empty()) {

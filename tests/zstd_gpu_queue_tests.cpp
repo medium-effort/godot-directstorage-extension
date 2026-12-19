@@ -177,3 +177,64 @@ GDEX_TEST_T(zstd_gpu_queue, forced_downgrade_disables_family_and_rejects_raw_zst
 	GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
 #endif
 }
+
+GDEX_TEST_T(zstd_gpu_queue, stamped_row_range_skips_source_validation_read, TAG_UNIT) {
+#ifdef _WIN32
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The Zstd source-gate seam is compiled out of release builds.");
+#else
+	const godot::String missing("user://gdextest_zstd_stamp_missing.bin");
+	godot::DirAccess::remove_absolute(missing);
+
+	godot::Ref<godot::DSRequest> req;
+	req.instantiate();
+	GDEX_ASSERT_TRUE(req.is_valid());
+	req->set_file_path(missing);
+	req->set_offset(0x100);
+	req->set_size(0x200);
+	req->set_uncompressed_size(0x1000);
+	req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+	req->set_destination_type(godot::DSRequest::DESTINATION_GPU_TEXTURE);
+	req->set_first_subresource(0);
+	req->set_subresource_count(1);
+	req->set_texture_region(0, 64);
+	GDEX_EXPECT_TRUE(req->has_texture_row_region());
+
+	// Unstamped: the gate falls back to opening the file, which fails because
+	// the path is missing.
+	godot::String error;
+	GDEX_EXPECT_FALSE(godot::Win32Backend::_debug_zstd_request_source_gate_for_testing(
+			req, 0x200, 0x1000, error));
+	GDEX_EXPECT_STR_CONTAINS(error, "Failed to open");
+
+	// Exact stamp: the gate accepts without any read of the missing path.
+	req->set_zstd_stream_prevalidated(missing, 0x100, 0x200, 0x1000);
+	GDEX_EXPECT_TRUE(req->is_zstd_stream_prevalidated(missing, 0x100, 0x200, 0x1000));
+	error = godot::String();
+	GDEX_EXPECT_TRUE(godot::Win32Backend::_debug_zstd_request_source_gate_for_testing(
+			req, 0x200, 0x1000, error));
+	GDEX_EXPECT_STR_EMPTY(error);
+
+	// Any identity mismatch must not trust the stale stamp: it must fail on the
+	// missing path just like an unstamped request.
+	GDEX_EXPECT_FALSE(req->is_zstd_stream_prevalidated(missing, 0x101, 0x200, 0x1000));
+	GDEX_EXPECT_FALSE(req->is_zstd_stream_prevalidated(missing, 0x100, 0x201, 0x1000));
+	GDEX_EXPECT_FALSE(req->is_zstd_stream_prevalidated(missing, 0x100, 0x200, 0x1001));
+	error = godot::String();
+	GDEX_EXPECT_FALSE(godot::Win32Backend::_debug_zstd_request_source_gate_for_testing(
+			req, 0x200, 0x1001, error));
+	GDEX_EXPECT_STR_CONTAINS(error, "Failed to open");
+
+	// Whole-texture range stamps also honour the exact (path, offset, first, count).
+	req->set_zstd_streams_prevalidated(missing, 0x100, 2, 5);
+	GDEX_EXPECT_TRUE(req->is_zstd_streams_prevalidated(missing, 0x100, 2, 5));
+	GDEX_EXPECT_FALSE(req->is_zstd_streams_prevalidated(missing, 0x100, 3, 5));
+	GDEX_EXPECT_FALSE(req->is_zstd_streams_prevalidated(missing, 0x100, 2, 4));
+	GDEX_EXPECT_FALSE(req->is_zstd_streams_prevalidated(missing, 0x101, 2, 5));
+#endif
+#else
+	(void)ctx;
+	GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}

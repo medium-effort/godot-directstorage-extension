@@ -94,6 +94,7 @@ struct GpuUploadPlanInput {
 	uint64_t original_size = 0;
 	bool chunked = false;
 	bool gdeflate_prevalidated = false;
+	bool zstd_prevalidated = false;
 	uint64_t cancellation_tag = 0;
 	const PackedInt64Array *mip_offsets = nullptr;
 	const PackedInt32Array *mip_sizes = nullptr;

@@ -9,6 +9,7 @@
 #include "ds_texture_cache.h"
 #include "ds_texture_pipeline_common.h"
 #include "core/ds_settings.h"
+#include "../compression/zstd_codec.h"
 #include "../core/ds_context.h"
 #include "../core/ds_log.h"
 #include "../core/ds_cpu_budget.h"
@@ -251,6 +252,7 @@ static dsgd_texture_pipeline::GpuUploadPlanInput make_gpu_upload_plan_input(cons
 	input.original_size = p_meta.original_size;
 	input.chunked = p_meta.chunked;
 	input.gdeflate_prevalidated = p_meta.gdeflate_prevalidated;
+	input.zstd_prevalidated = p_meta.zstd_prevalidated;
 	input.cancellation_tag = p_tag;
 	input.mip_offsets = &p_meta.mip_offsets;
 	input.mip_sizes = &p_meta.mip_sizes;
@@ -341,7 +343,7 @@ void DSPreloader::note_skipped_unsupported_codec(int p_count) {
 		state().skipped_unsupported_codec_count += p_count;
 	}
 	UtilityFunctions::push_warning("DSPreloader: skipped ", p_count,
-			" Zstd texture(s): the active backend has no GPU-capable Zstd tier; they will load on demand through the loader.");
+			" Zstd texture(s): the active backend has no usable Zstd decode path (GPU-capable Zstd tier unavailable, GPU decompression disabled, or use_gpu_zstd_decompression is off); they will load on demand through the loader.");
 }
 
 int64_t DSPreloader::get_skipped_unsupported_codec_count() {
@@ -1317,6 +1319,75 @@ bool DSPreloader::prevalidate_gdeflate_payload(const Payload &p_payload, Ref<Fil
 	return true;
 }
 
+bool DSPreloader::prevalidate_zstd_payload(const Payload &p_payload, Ref<FileAccess> &p_file) {
+	if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+		return true;
+	}
+	if (p_file.is_null() || !p_file->is_open()) {
+		return false;
+	}
+	struct Stream {
+		uint64_t offset;
+		uint64_t compressed_size;
+		uint64_t declared_size;
+	};
+	const uint32_t subresource_total = p_payload.mip_count * p_payload.array_layers;
+	std::vector<Stream> streams;
+	streams.reserve(static_cast<size_t>(subresource_total) + 4);
+	if (!p_payload.is_v2) {
+		streams.push_back({ p_payload.data_offset, p_payload.compressed_size, p_payload.original_size });
+	} else if (p_payload.chunked) {
+		if (p_payload.mip_offsets.size() < static_cast<int64_t>(subresource_total) ||
+				p_payload.mip_sizes.size() < static_cast<int64_t>(subresource_total) ||
+				p_payload.mip_uncompressed_sizes.size() < static_cast<int64_t>(subresource_total) ||
+				p_payload.mip_chunk_counts.size() < static_cast<int64_t>(subresource_total)) {
+			UtilityFunctions::push_warning("DSPreloader: Chunk table for '", p_payload.engine_path, "' is truncated; skipping prewarm.");
+			return false;
+		}
+		int64_t chunk_cursor = 0;
+		for (uint32_t i = 0; i < subresource_total; ++i) {
+			const int32_t count = p_payload.mip_chunk_counts[i];
+			if (count <= 1) {
+				streams.push_back({ static_cast<uint64_t>(p_payload.mip_offsets[i]),
+						static_cast<uint64_t>(p_payload.mip_sizes[i]),
+						static_cast<uint64_t>(p_payload.mip_uncompressed_sizes[i]) });
+				continue;
+			}
+			for (int32_t c = 0; c < count; ++c, ++chunk_cursor) {
+				if (chunk_cursor >= p_payload.chunk_offsets.size() ||
+						chunk_cursor >= p_payload.chunk_compressed_sizes.size() ||
+						chunk_cursor >= p_payload.chunk_uncompressed_sizes.size()) {
+					UtilityFunctions::push_warning("DSPreloader: Chunk table for '", p_payload.engine_path, "' is truncated; skipping prewarm.");
+					return false;
+				}
+				streams.push_back({ static_cast<uint64_t>(p_payload.chunk_offsets[chunk_cursor]),
+						static_cast<uint64_t>(p_payload.chunk_compressed_sizes[chunk_cursor]),
+						static_cast<uint64_t>(p_payload.chunk_uncompressed_sizes[chunk_cursor]) });
+			}
+		}
+	} else {
+		if (p_payload.mip_offsets.size() < static_cast<int64_t>(subresource_total) ||
+				p_payload.mip_sizes.size() < static_cast<int64_t>(subresource_total) ||
+				p_payload.mip_uncompressed_sizes.size() < static_cast<int64_t>(subresource_total)) {
+			UtilityFunctions::push_warning("DSPreloader: Mip table for '", p_payload.engine_path, "' is truncated; skipping prewarm.");
+			return false;
+		}
+		for (uint32_t i = 0; i < subresource_total; ++i) {
+			streams.push_back({ static_cast<uint64_t>(p_payload.mip_offsets[i]),
+					static_cast<uint64_t>(p_payload.mip_sizes[i]),
+					static_cast<uint64_t>(p_payload.mip_uncompressed_sizes[i]) });
+		}
+	}
+	for (const Stream &s : streams) {
+		String error;
+		if (zstd_codec::validate_file_frame(p_file, s.offset, s.compressed_size, s.declared_size, &error) != OK) {
+			UtilityFunctions::push_warning("DSPreloader: ", error, "; skipping prewarm for '", p_payload.engine_path, "'.");
+			return false;
+		}
+	}
+	return true;
+}
+
 bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vector<Ref<DSRequest>> &r_out) {
 	r_out.clear();
 	// Carry the off-thread validation record onto every emitted request. The
@@ -1325,6 +1396,10 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 	auto stamp_validation = [&p_payload](const Ref<DSRequest> &p_req) {
 		if (p_payload.gdeflate_prevalidated) {
 			p_req->set_gdeflate_stream_prevalidated(p_payload.file_path, p_req->get_offset(), p_req->get_uncompressed_size());
+		}
+		if (p_payload.zstd_prevalidated) {
+			p_req->set_zstd_stream_prevalidated(p_payload.file_path, p_req->get_offset(),
+					p_req->get_size(), p_req->get_uncompressed_size());
 		}
 	};
 	// Pre-size once: the per-mip push_back loop below must not pay one
@@ -1517,6 +1592,17 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 				}
 				payload.gdeflate_prevalidated = true;
 			}
+		} else if (payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+			if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
+				validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
+				validation_path = payload.file_path;
+			}
+			if (validation_file.is_null() || !validation_file->is_open() ||
+					!prevalidate_zstd_payload(payload, validation_file)) {
+				r_skipped_unresolvable++;
+				continue;
+			}
+			payload.zstd_prevalidated = true;
 		}
 		// Payload bytes already cached under the remapped key (e.g. a sync
 		// _load stored the .dstex key but the engine path alias is missing):
@@ -2081,8 +2167,6 @@ void DSPreloader::cancel_scene_prep(int64_t p_scene_tag) {
 	}
 }
 
-static bool prewarm_should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx);
-
 uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 	DSContext *ctx = DSContext::get_singleton();
 	if (ctx == nullptr) {
@@ -2477,17 +2561,17 @@ static bool ds_prewarm_format_eligible(int p_rd_format) {
 
 // True when the active backend cannot service this codec through prewarm.
 // FallbackBackend and other CPU backends decode Zstd in software, so only a
-// Win32 backend whose Zstd tier is not GPU-capable (or GPU decompression is
-// disabled) must skip the payload; the on-demand loader still decodes it.
-static bool prewarm_should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx) {
+// Win32 backend whose shared Zstd gate is closed (D3D12/GPU decompression
+// unavailable, tier < 2, or use_gpu_zstd_decompression off) skips the payload;
+// the on-demand loader still decodes it.
+bool DSPreloader::prewarm_should_skip_unsupported_codec(const Payload &p_payload, const DSContext *p_ctx) {
 	if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
 		return false;
 	}
-	if (p_ctx == nullptr || p_ctx->get_active_backend_name() != "Win32DirectStorage") {
+	if (p_ctx == nullptr) {
 		return false;
 	}
-	return !(p_ctx->is_d3d12_backend() && p_ctx->is_gpu_decompression_enabled() &&
-			p_ctx->get_zstd_support_tier() >= 2);
+	return !p_ctx->is_zstd_request_path_allowed();
 }
 
 bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {

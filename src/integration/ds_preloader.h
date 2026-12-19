@@ -126,6 +126,10 @@ public:
 		// expanded from this payload get a C++-only validation record so the
 		// Win32 backend can skip its own synchronous per-mip file probe.
 		bool gdeflate_prevalidated = false;
+		// Set when every Zstd frame this payload will enqueue was validated
+		// off-thread by the bounded header/block walk. Win32Backend skips its
+		// own synchronous frame walk when the request identity matches.
+		bool zstd_prevalidated = false;
 		// Set when resolved from a DSPkg archive whose header carries
 		// DSPKG_FLAG_GDEFLATE_VALIDATED (pack-time stream header validation).
 		bool archive_gdeflate_validated = false;
@@ -587,6 +591,15 @@ private:
 	// and stamps p_payload.gdeflate_prevalidated only when every stream that
 	// expand_requests() will emit was checked at its exact offset/size.
 	static bool prevalidate_gdeflate_payload(const Payload &p_payload, Ref<FileAccess> &p_file);
+	// Off-thread Zstd single-frame validation for one resolved payload. Uses
+	// the bounded frame/block-header walk on the caller's FileAccess handle and
+	// covers every stream expand_requests() / build_gpu_upload_requests() will
+	// emit, so stamped requests skip the Win32 backend's synchronous walk.
+	static bool prevalidate_zstd_payload(const Payload &p_payload, Ref<FileAccess> &p_file);
+	// Shared Zstd prewarm gate (backend, D3D12, GPU decompression, tier >= 2,
+	// use_gpu_zstd_decompression). Private static so PreloaderUnpackTest can
+	// assert the same predicate loader fallback uses without a live Win32 queue.
+	static bool prewarm_should_skip_unsupported_codec(const Payload &p_payload, const DSContext *p_ctx);
 
 
 

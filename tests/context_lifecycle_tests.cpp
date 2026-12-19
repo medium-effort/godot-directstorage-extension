@@ -21,9 +21,12 @@
 #include "gdextest/registry.h"
 
 #include "core/ds_context.h"
+#include "core/ds_zstd_gate.h"
+#include "compression/zstd_codec.h"
 #include "integration/ds_stream_driver.h"
 #include "register_types.h"
 
+#include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
@@ -305,6 +308,82 @@ GDEX_TEST_T(context_lifecycle, d3d12_gpu_tier_matches_backend,
         godot::StringName("is_gpu_decompression_available")));
     // is_gpu_decompression_available() is tier > 0 by implementation.
     GDEX_EXPECT_EQ(available, tier > 0);
+}
+
+GDEX_TEST(context_lifecycle, zstd_request_path_gate_truth_table) {
+    GDEX_EXPECT_TRUE(godot::ds_zstd_request_path_allowed(false, false, false, 0, false));
+    GDEX_EXPECT_TRUE(godot::ds_zstd_request_path_allowed(false, true, true, 2, false));
+    GDEX_EXPECT_FALSE(godot::ds_zstd_request_path_allowed(true, true, true, 2, false));
+    GDEX_EXPECT_FALSE(godot::ds_zstd_request_path_allowed(true, true, true, 1, true));
+    GDEX_EXPECT_TRUE(godot::ds_zstd_request_path_allowed(true, true, true, 2, true));
+    GDEX_EXPECT_TRUE(godot::ds_zstd_request_path_allowed(true, true, true, 3, true));
+    GDEX_EXPECT_FALSE(godot::ds_zstd_request_path_allowed(true, false, true, 3, true));
+    GDEX_EXPECT_FALSE(godot::ds_zstd_request_path_allowed(true, true, false, 3, true));
+}
+
+GDEX_TEST_T(context_lifecycle, zstd_enqueue_does_not_reenter_public_tier_lock, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("The Zstd tier override and lock-call seams are DEBUG/DEV only.");
+#elif !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+    (void)ctx;
+    GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        (void)ctx;
+        GDEX_SKIP("DSContext singleton unavailable.");
+    }
+    if (!ds->is_initialized()) {
+        GDEX_ASSERT_TRUE(ds->initialize_ds());
+    }
+    if (ds->get_active_backend_name() == "Win32DirectStorage" && ds->get_zstd_support_tier() < 2) {
+        (void)ctx;
+        GDEX_SKIP("Win32 Zstd queue tier unavailable on this host.");
+    }
+    ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
+    ds->_debug_set_zstd_support_tier_override_for_testing(2);
+
+    godot::PackedByteArray original;
+    original.resize(256);
+    for (int64_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+    }
+    godot::PackedByteArray compressed;
+    GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+                           reinterpret_cast<const uint8_t *>(original.ptr()),
+                           static_cast<size_t>(original.size()), 3, compressed)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_ASSERT_TRUE(compressed.size() > 0);
+
+    const godot::String path("user://__gdextest_zstd_lock_probe.bin");
+    godot::Ref<godot::FileAccess> file = godot::FileAccess::open(path, godot::FileAccess::WRITE);
+    GDEX_ASSERT_TRUE(file.is_valid() && file->is_open());
+    file->store_buffer(compressed);
+    file->close();
+    ctx.add_teardown([path]() { godot::DirAccess::remove_absolute(path); });
+
+    godot::Ref<godot::DSRequest> req;
+    req.instantiate();
+    GDEX_ASSERT_TRUE(req.is_valid());
+    req->set_file_path(path);
+    req->set_offset(0);
+    req->set_size(compressed.size());
+    req->set_uncompressed_size(original.size());
+    req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+    req->set_destination_type(godot::DSRequest::DESTINATION_MEMORY);
+    GDEX_ASSERT_TRUE(req->resize_destination_buffer(original.size()));
+
+    ds->_debug_reset_zstd_tier_public_lock_calls_for_testing();
+    const bool enqueued = ds->enqueue_request(req, false);
+    GDEX_EXPECT_TRUE(enqueued);
+    // The enqueue path must use get_zstd_support_tier_locked() while holding
+    // backend_lifecycle_mutex shared. A regression that calls the public getter
+    // would re-lock the same shared_mutex and can deadlock on a queued writer.
+    GDEX_EXPECT_EQ(ds->_debug_zstd_tier_public_lock_calls_for_testing(), static_cast<int64_t>(0));
+    ds->flush_batch();
+    ds->wait_for_completion(2000);
+#endif
 }
 
 GDEX_TEST_T(context_lifecycle, zstd_tier_override_and_capability_report, TAG_UNIT) {

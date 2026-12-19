@@ -150,6 +150,50 @@ bool DSRequest::is_gdeflate_streams_prevalidated(const String &p_path, uint64_t 
 			gdeflate_streams_validated_subresource_count == p_subresource_count;
 }
 
+void DSRequest::set_zstd_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_compressed_size, uint32_t p_uncompressed_size) {
+	std::lock_guard<std::mutex> lock(payload_mutex);
+	if (!is_mutable()) {
+		UtilityFunctions::push_error("DSRequest: Cannot stamp a Zstd validation record while request is in-flight or completed.");
+		return;
+	}
+	notify_mutation_window();
+	zstd_stream_prevalidated = true;
+	zstd_validated_path = p_path;
+	zstd_validated_offset = p_offset;
+	zstd_validated_compressed_size = p_compressed_size;
+	zstd_validated_uncompressed_size = p_uncompressed_size;
+}
+
+bool DSRequest::is_zstd_stream_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_compressed_size, uint32_t p_uncompressed_size) const {
+	return zstd_stream_prevalidated &&
+			zstd_validated_path == p_path &&
+			zstd_validated_offset == p_offset &&
+			zstd_validated_compressed_size == p_compressed_size &&
+			zstd_validated_uncompressed_size == p_uncompressed_size;
+}
+
+void DSRequest::set_zstd_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count) {
+	std::lock_guard<std::mutex> lock(payload_mutex);
+	if (!is_mutable()) {
+		UtilityFunctions::push_error("DSRequest: Cannot stamp a Zstd validation record while request is in-flight or completed.");
+		return;
+	}
+	notify_mutation_window();
+	zstd_streams_prevalidated = true;
+	zstd_streams_validated_path = p_path;
+	zstd_streams_validated_offset = p_offset;
+	zstd_streams_validated_first_subresource = p_first_subresource;
+	zstd_streams_validated_subresource_count = p_subresource_count;
+}
+
+bool DSRequest::is_zstd_streams_prevalidated(const String &p_path, uint64_t p_offset, uint32_t p_first_subresource, uint32_t p_subresource_count) const {
+	return zstd_streams_prevalidated &&
+			zstd_streams_validated_path == p_path &&
+			zstd_streams_validated_offset == p_offset &&
+			zstd_streams_validated_first_subresource == p_first_subresource &&
+			zstd_streams_validated_subresource_count == p_subresource_count;
+}
+
 void DSRequest::set_texture_mip_entries_passthrough(const String &p_path, uint64_t p_offset, DSCompressionFormat p_format, const Vector<DSTexMipEntryV2> &p_entries) {
 	std::lock_guard<std::mutex> lock(payload_mutex);
 	if (!is_mutable()) {

@@ -107,6 +107,39 @@ bool write_loose_dstex(const char *p_path) {
 	return err == godot::OK;
 }
 
+void remove_user_file(const char *p_path);
+
+bool write_unchunked_zstd_dstex(const char *p_path) {
+	const char *source_path = "user://gdextest_loader_zstd_gate_src.dstex";
+	remove_user_file(source_path);
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	if (dstex.is_null()) {
+		return false;
+	}
+	if (dstex->write_to_file(godot::String(source_path), make_pattern_payload(LOADER_PAYLOAD_SIZE),
+				LOADER_TEX_WIDTH, LOADER_TEX_HEIGHT, godot::Image::FORMAT_RGBA8, 1, 0,
+				false, false, 0, 0, 0, 0) != godot::OK) {
+		return false;
+	}
+	godot::PackedByteArray repacked = dstex->repack_with_compression_to_buffer(
+			godot::String(source_path), static_cast<int>(godot::DSCompressionFormat::ZSTD), 3, -1);
+	remove_user_file(source_path);
+	if (repacked.is_empty()) {
+		return false;
+	}
+	godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(p_path), godot::FileAccess::WRITE);
+	if (out.is_null() || !out->is_open()) {
+		return false;
+	}
+	out->store_buffer(repacked);
+	out->flush();
+	out->seek_end(0);
+	const bool ok = out->get_error() == godot::OK && out->get_position() == static_cast<uint64_t>(repacked.size());
+	out->close();
+	return ok;
+}
+
 // NPOT v3 fixture: 100x52 RGBA8 storage, 100x50 logical (Phase 3 item 2).
 // Natural layout payload: 100*4 bytes/row x 52 rows = 20800 bytes.
 constexpr int NPOT_STORAGE_WIDTH = 100;
@@ -1423,6 +1456,58 @@ GDEX_TEST_T(loader, recent_gpu_load_trace_records_entry_context, TAG_INTEGRATION
 	GDEX_EXPECT_EQ(static_cast<bool>(record["layered"]), true);
 	GDEX_EXPECT_EQ(static_cast<bool>(record["main_thread"]), true);
 	GDEX_EXPECT_TRUE(record.has("render_thread"));
+}
+
+GDEX_TEST_T(loader, zstd_gate_blocks_memory_requests_when_disallowed, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	GDEX_SKIP("The Zstd request-path gate seam is DEBUG/DEV only.");
+#elif !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+	const char *path = "user://gdextest_loader_zstd_gate.dstex";
+	if (!write_unchunked_zstd_dstex(path)) {
+		GDEX_ABORT_TEST("Zstd DSTex fixture write failed");
+	}
+	ctx.add_teardown([path]() { remove_user_file(path); });
+
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	const godot::Dictionary header = dstex->read_header(godot::String(path));
+	GDEX_ASSERT_FALSE(header.is_empty());
+	GDEX_ASSERT_EQ(static_cast<int64_t>(static_cast<int>(header["compression_format"])),
+			static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+	GDEX_ASSERT_FALSE(static_cast<bool>(header.get("chunked", true)));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	ctx.add_teardown([ds]() { ds->_debug_set_zstd_request_path_disallowed_for_testing(false); });
+
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(true);
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	godot::Ref<godot::Texture2D> fallen_back = loader->_load(godot::String(path),
+			godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	GDEX_ASSERT_TRUE(fallen_back.is_valid());
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+
+	if (ds->get_active_backend_name() == "SoftwareFallback") {
+		// Control: with the gate open the loader's memory path submits one
+		// COMPRESSION_ZSTD request to the FallbackBackend CPU decoder.
+		ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+		ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+		godot::Ref<godot::Texture2D> control = loader->_load(godot::String(path),
+				godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+		GDEX_ASSERT_TRUE(control.is_valid());
+		GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(1));
+	}
+#endif
 }
 
 GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {

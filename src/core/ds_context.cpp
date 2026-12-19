@@ -12,6 +12,7 @@
 #include "ds_profiler.h"
 #include "ds_request_budget.h"
 #include "ds_settings.h"
+#include "ds_zstd_gate.h"
 #include "../integration/ds_preloader.h"
 #include "../integration/ds_stream_driver.h"
 #include "../integration/ds_texture_cache.h"
@@ -316,9 +317,6 @@ static DSTORAGE_COMPRESSION_SUPPORT s_cached_support = DSTORAGE_COMPRESSION_SUPP
 static bool s_support_cached = false;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int64_t> s_support_cache_reset_count{ 0 };
-// Test-only Zstd tier override; -1 restores the live backend query. Cross-platform
-// so the tier gating can be unit-tested on a headless/FallbackBackend host.
-static std::atomic<int> s_zstd_support_tier_override{ -1 };
 #endif
 
 static DSTORAGE_COMPRESSION_SUPPORT query_gpu_decompression_support(uint16_t p_queue_capacity) {
@@ -617,6 +615,15 @@ static DSDXGIVramBudget query_dxgi_vram_budget() {
 }
 #endif
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+// Test-only Zstd tier override; -1 restores the live backend query. Cross-platform
+// so the tier gating can be unit-tested on a headless/FallbackBackend host.
+static std::atomic<int> s_zstd_support_tier_override{ -1 };
+static std::atomic<int64_t> s_zstd_tier_public_lock_calls{ 0 };
+static std::atomic<int64_t> s_zstd_enqueue_requests{ 0 };
+static std::atomic<bool> s_zstd_request_path_forced_disallowed{ false };
+#endif
+
 } // namespace
 
 void DSContext::clear_gpu_decompression_support_cache() {
@@ -668,19 +675,45 @@ int DSContext::get_gpu_decompression_support_tier() const {
 	return 0;
 }
 
-int DSContext::get_zstd_support_tier() const {
+int DSContext::get_zstd_support_tier_locked() const {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	const int forced_tier = s_zstd_support_tier_override.load(std::memory_order_acquire);
 	if (forced_tier >= 0) {
 		return forced_tier;
 	}
 #endif
-	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
 	if (!initialized.load(std::memory_order_acquire) ||
 			shut_down.load(std::memory_order_acquire) || !active_backend) {
 		return 0;
 	}
 	return active_backend->get_zstd_support_tier();
+}
+
+int DSContext::get_zstd_support_tier() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_tier_public_lock_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	return get_zstd_support_tier_locked();
+}
+
+bool DSContext::is_zstd_request_path_allowed() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (s_zstd_request_path_forced_disallowed.load(std::memory_order_acquire)) {
+		return false;
+	}
+#endif
+	const bool is_win32 = get_active_backend_name() == "Win32DirectStorage";
+	if (!is_win32) {
+		// FallbackBackend decodes Zstd on its CPU request path; only the Win32
+		// Zstd queue family needs the GPU/setting gate. "None" preserves the
+		// historic prewarm behavior (do not skip before the context initializes).
+		return ds_zstd_request_path_allowed(false, false, false, 0, true);
+	}
+	const bool use_gpu_zstd = static_cast<bool>(dsgd_settings::get_setting(
+			"use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true));
+	return ds_zstd_request_path_allowed(true, is_d3d12_backend(), is_gpu_decompression_enabled(),
+			get_zstd_support_tier(), use_gpu_zstd);
 }
 
 String DSContext::get_gpu_decompression_queue_type() const {
@@ -1816,6 +1849,13 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 		p_request->set_error_message("DirectStorage Context not initialized.");
 		return false;
 	}
+	// Query the tier while the existing shared lifecycle lock is held. Calling
+	// the public get_zstd_support_tier() here would re-acquire the same
+	// shared_mutex and deadlock against a queued exclusive lifecycle writer.
+	const int zstd_support_tier =
+			p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD
+					? get_zstd_support_tier_locked()
+					: 0;
 
 	bool gpu_destination = p_request->get_destination_type() == DSRequest::DESTINATION_GPU_BUFFER ||
 			p_request->get_destination_type() == DSRequest::DESTINATION_GPU_TEXTURE;
@@ -1852,7 +1892,12 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 		collect_completed_results();
 	}
 
-		bool enqueued = active_backend->enqueue_request(p_request, r_outcome);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD) {
+		s_zstd_enqueue_requests.fetch_add(1, std::memory_order_relaxed);
+	}
+#endif
+	bool enqueued = active_backend->enqueue_request(p_request, r_outcome);
 	if (enqueued) {
 		std::lock_guard<std::mutex> lock(context_mutex);
 		if (gpu_destination) {
@@ -1865,7 +1910,7 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 		const bool gpu_decompression_pending =
 				(p_request->get_compression_format() == DSRequest::COMPRESSION_GDEFLATE ||
 						(p_request->get_compression_format() == DSRequest::COMPRESSION_ZSTD &&
-								get_zstd_support_tier() >= 2)) &&
+								zstd_support_tier >= 2)) &&
 				active_backend->get_name() == "Win32DirectStorage";
 		// Keep the legacy pending key shape, but remember whether routing was
 		// actually enabled now, while the request is being submitted.
@@ -2804,6 +2849,42 @@ void DSContext::_debug_set_zstd_support_tier_override_for_testing(int p_tier) {
 	s_zstd_support_tier_override.store(p_tier, std::memory_order_release);
 #else
 	(void)p_tier;
+#endif
+}
+
+void DSContext::_debug_reset_zstd_tier_public_lock_calls_for_testing() {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_tier_public_lock_calls.store(0, std::memory_order_release);
+#endif
+}
+
+int64_t DSContext::_debug_zstd_tier_public_lock_calls_for_testing() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	return s_zstd_tier_public_lock_calls.load(std::memory_order_acquire);
+#else
+	return 0;
+#endif
+}
+
+void DSContext::_debug_set_zstd_request_path_disallowed_for_testing(bool p_disallowed) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_request_path_forced_disallowed.store(p_disallowed, std::memory_order_release);
+#else
+	(void)p_disallowed;
+#endif
+}
+
+void DSContext::_debug_reset_zstd_enqueue_request_count_for_testing() {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_enqueue_requests.store(0, std::memory_order_release);
+#endif
+}
+
+int64_t DSContext::_debug_zstd_enqueue_request_count_for_testing() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	return s_zstd_enqueue_requests.load(std::memory_order_acquire);
+#else
+	return 0;
 #endif
 }
 
