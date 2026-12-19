@@ -289,3 +289,63 @@ GDEX_TEST_T(runtime_override, setter_immediate_effect_under_fake_adapter, TAG_IN
     GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_queue_capacity()), static_cast<int64_t>(512));
 #endif
 }
+
+// Pre-fix diagnostic / closure case for negative settings. Test-only while the
+// probe runs: production code is unchanged, so a RED result attributes the
+// defect to the cast-before-check sites rather than to the clamp helpers.
+GDEX_TEST_T(runtime_override, negative_settings_and_setters_fall_back_to_defaults, TAG_INTEGRATION) {
+    godot::Object *ds = require_singleton(ctx, "DSContext");
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    GDEX_ASSERT_TRUE(ps != nullptr);
+
+    const std::vector<SavedSetting> saved = save_settings(ps);
+    ctx.add_teardown([ds, ps, saved]() {
+        restore_settings(ps, saved);
+        ds->call(godot::StringName("reset_runtime_overrides"));
+        ds->call(godot::StringName("shutdown_ds"));
+        ds->call(godot::StringName("initialize_ds"));
+    });
+
+    // Direct conversion proof: the godot-cpp Variant -> unsigned path wraps -1.
+    GDEX_EXPECT_EQ(static_cast<uint32_t>(godot::Variant(int64_t(-1))), uint32_t(4294967295u));
+    GDEX_EXPECT_EQ(static_cast<uint16_t>(godot::Variant(int64_t(-1))), uint16_t(65535));
+
+    // Part A: negative ProjectSettings values must resolve to the documented defaults.
+    ds->call(godot::StringName("reset_runtime_overrides"));
+    const std::vector<godot::Variant> negative_values = {
+        godot::Variant(int64_t(-1)), // staging
+        godot::Variant(false),
+        godot::Variant(false),
+        godot::Variant(false),
+        godot::Variant(true),  // force software fallback
+        godot::Variant(false), // no auto-tune
+        godot::Variant(false), // no auto-tune
+        godot::Variant(int64_t(-1)), // queue
+    };
+    apply_settings(ps, negative_values);
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_staging_buffer_size_mb"))), static_cast<int64_t>(32));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_queue_capacity"))), static_cast<int64_t>(512));
+
+    // Part B: negative script values through the bound setters.
+    ds->call(godot::StringName("set_staging_buffer_size_mb"), godot::Variant(int64_t(-1)));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_staging_buffer_size_mb"))), static_cast<int64_t>(32));
+    ds->call(godot::StringName("set_queue_capacity"), godot::Variant(int64_t(-1)));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_queue_capacity"))), static_cast<int64_t>(512));
+
+    // Part B2 diagnostic: an explicitly wrapped unsigned value must reach MAX.
+    ds->call(godot::StringName("set_staging_buffer_size_mb"), godot::Variant(uint32_t(4294967295u)));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_staging_buffer_size_mb"))), static_cast<int64_t>(2048));
+
+    // Part C: same-shape valid inputs are honored exactly (harness controls).
+    ds->call(godot::StringName("reset_runtime_overrides"));
+    apply_settings(ps, settings_values());
+    ds->call(godot::StringName("shutdown_ds"));
+    GDEX_ASSERT_TRUE(static_cast<bool>(ds->call(godot::StringName("initialize_ds"))));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_staging_buffer_size_mb"))), static_cast<int64_t>(16));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_queue_capacity"))), static_cast<int64_t>(384));
+    apply_runtime(ds, runtime_values());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_staging_buffer_size_mb"))), static_cast<int64_t>(24));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(ds->call(godot::StringName("get_queue_capacity"))), static_cast<int64_t>(256));
+}

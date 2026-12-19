@@ -403,7 +403,7 @@
 		<method name="set_queue_capacity">
 			<return type="void" />
 			<param index="0" name="capacity" type="int" />
-			<description>Sets the per-priority-queue operation budget. Values are clamped to [code]128[/code]..[code]8192[/code] and take effect on the next [method initialize_ds]. Calling this method latches a runtime override that wins over ProjectSettings on that initialization; use [method reset_runtime_overrides] to clear it.</description>
+			<description>Sets the per-priority-queue operation budget. Values are clamped to [code]128[/code]..[code]8192[/code]; a value less than or equal to zero restores the default of [code]512[/code]. Takes effect on the next [method initialize_ds]. Calling this method latches a runtime override that wins over ProjectSettings on that initialization; use [method reset_runtime_overrides] to clear it.</description>
 		</method>
 		<method name="set_staging_buffer_size_mb">
 			<return type="void" />

@@ -1296,8 +1296,8 @@ bool DSContext::initialize_ds_locked() {
 	if (ps) {
 		if (!(overrides & OVERRIDE_STAGING_BUFFER_SIZE_MB) && dsgd_settings::has_setting("staging_buffer_size_mb", "staging_buffer_size_mb")) {
 			Variant v = dsgd_settings::get_setting("staging_buffer_size_mb", "staging_buffer_size_mb");
-			uint32_t configured_size = static_cast<uint32_t>(v);
-			const uint32_t resolved_staging = clamp_staging_buffer_size_mb(configured_size > 0 ? configured_size : DEFAULT_STAGING_BUFFER_SIZE_MB);
+			const int64_t configured_size = static_cast<int64_t>(v);
+			const uint32_t resolved_staging = clamp_staging_buffer_size_mb_signed(configured_size);
 			requested_staging_buffer_size_mb.store(resolved_staging, std::memory_order_release);
 			staging_buffer_size_mb.store(resolved_staging, std::memory_order_release);
 		}
@@ -1315,8 +1315,8 @@ bool DSContext::initialize_ds_locked() {
 		}
 		if (!(overrides & OVERRIDE_QUEUE_CAPACITY) && dsgd_settings::has_setting("queue_capacity", "queue_capacity")) {
 			Variant v = dsgd_settings::get_setting("queue_capacity", "queue_capacity");
-			uint32_t configured_cap = static_cast<uint32_t>(v);
-			const uint16_t resolved_cap = clamp_queue_capacity(configured_cap > 0 ? configured_cap : DEFAULT_QUEUE_CAPACITY);
+			const int64_t configured_cap = static_cast<int64_t>(v);
+			const uint16_t resolved_cap = clamp_queue_capacity_signed(configured_cap);
 			requested_queue_capacity.store(resolved_cap, std::memory_order_release);
 			queue_capacity.store(resolved_cap, std::memory_order_release);
 		}
@@ -2530,8 +2530,8 @@ void DSContext::cancel_requests_with_tag(uint64_t p_tag) {
 	evict_old_reports_if_needed_locked();
 }
 
-void DSContext::set_staging_buffer_size_mb(uint32_t p_size_mb) {
-	const uint32_t resolved = clamp_staging_buffer_size_mb(p_size_mb > 0 ? p_size_mb : DEFAULT_STAGING_BUFFER_SIZE_MB);
+void DSContext::set_staging_buffer_size_mb(int64_t p_size_mb) {
+	const uint32_t resolved = clamp_staging_buffer_size_mb_signed(p_size_mb);
 	requested_staging_buffer_size_mb.store(resolved, std::memory_order_release);
 	staging_buffer_size_mb.store(resolved, std::memory_order_release);
 	runtime_override_mask.fetch_or(OVERRIDE_STAGING_BUFFER_SIZE_MB, std::memory_order_release);
@@ -2615,8 +2615,8 @@ bool DSContext::get_auto_tune_for_low_vram_gpu() const {
 	return auto_tune_for_low_vram_gpu.load();
 }
 
-void DSContext::set_queue_capacity(uint16_t p_capacity) {
-	const uint16_t resolved = clamp_queue_capacity(p_capacity > 0 ? p_capacity : DEFAULT_QUEUE_CAPACITY);
+void DSContext::set_queue_capacity(int64_t p_capacity) {
+	const uint16_t resolved = clamp_queue_capacity_signed(p_capacity);
 	requested_queue_capacity.store(resolved, std::memory_order_release);
 	queue_capacity.store(resolved, std::memory_order_release);
 	runtime_override_mask.fetch_or(OVERRIDE_QUEUE_CAPACITY, std::memory_order_release);

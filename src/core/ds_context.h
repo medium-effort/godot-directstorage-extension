@@ -332,6 +332,28 @@ public:
 	static uint16_t clamp_queue_capacity(uint32_t p_capacity) {
 		return static_cast<uint16_t>(std::clamp<uint32_t>(p_capacity, MIN_QUEUE_CAPACITY, MAX_QUEUE_CAPACITY));
 	}
+	// Signed boundary variants: read a project setting or a bound script argument
+	// as int64_t, treat <= 0 as the documented default, then clamp in signed
+	// arithmetic before narrowing. A negative value must never wrap into an
+	// unsigned max and select the upper bound.
+	static uint32_t clamp_staging_buffer_size_mb_signed(int64_t p_size_mb) {
+		if (p_size_mb <= 0) {
+			return DEFAULT_STAGING_BUFFER_SIZE_MB;
+		}
+		return static_cast<uint32_t>(std::clamp<int64_t>(
+				p_size_mb,
+				static_cast<int64_t>(MIN_STAGING_BUFFER_SIZE_MB),
+				static_cast<int64_t>(MAX_STAGING_BUFFER_SIZE_MB)));
+	}
+	static uint16_t clamp_queue_capacity_signed(int64_t p_capacity) {
+		if (p_capacity <= 0) {
+			return DEFAULT_QUEUE_CAPACITY;
+		}
+		return static_cast<uint16_t>(std::clamp<int64_t>(
+				p_capacity,
+				static_cast<int64_t>(MIN_QUEUE_CAPACITY),
+				static_cast<int64_t>(MAX_QUEUE_CAPACITY)));
+	}
 
 	// Reduction-only staging cap (MiB) for DISCRETE adapters by dedicated VRAM;
 	// 0 means "no cap". The caller applies it only when the adapter is available
@@ -493,7 +515,7 @@ public:
 	uint64_t get_in_flight_async_batch_count() const;
 
 	// Settings getters/setters
-	void set_staging_buffer_size_mb(uint32_t p_size_mb);
+	void set_staging_buffer_size_mb(int64_t p_size_mb);
 	uint32_t get_staging_buffer_size_mb() const;
 
 	void set_disable_gpu_decompression(bool p_disable);
@@ -514,7 +536,7 @@ public:
 	void set_auto_tune_for_low_vram_gpu(bool p_enable);
 	bool get_auto_tune_for_low_vram_gpu() const;
 
-	void set_queue_capacity(uint16_t p_capacity);
+	void set_queue_capacity(int64_t p_capacity);
 	uint16_t get_queue_capacity() const;
 
 	// Live process-wide CPU budget. 0 restores auto; 1..32 is clamped by the
