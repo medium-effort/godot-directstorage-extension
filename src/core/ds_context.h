@@ -147,6 +147,12 @@ private:
 	// Owned stream coordinator. Raw pointer keeps this header free of the
 	// complete DSStreamDriver type; shutdown_ds_locked() is the sole deleter.
 	DSStreamDriver *stream_driver = nullptr;
+	// Set when a stream task survived DSStreamDriver::shutdown()'s bounded join.
+	// Process-lifetime latch: a leaked worker can still reach DSContext and the
+	// preloader singletons after any re-init, so teardown must never free the
+	// backend or the DSContext object once this is true. Cleared only by the
+	// debug-only test seam below after the worker is observed to have exited.
+	bool stream_worker_leaked = false;
 	// Last pacing config pushed from DSRuntime; applied if a driver is created later.
 	Dictionary stream_pacing_config;
 	bool stream_slice_debug = false;
@@ -558,6 +564,9 @@ public:
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;
+	// Test-only: clear the process-lifetime stream worker leak latch after a
+	// test has observed active tasks return to zero. Never bound.
+	void _debug_reset_stream_worker_leak_for_testing();
 	// Test-only seam: sets stream_pending_submit_requests directly to reproduce
 	// an ERR_BUSY retry with an empty stream_queue. Never bound in _bind_methods().
 	void _debug_set_stream_pending_submit_requests_for_testing(int p_count) {

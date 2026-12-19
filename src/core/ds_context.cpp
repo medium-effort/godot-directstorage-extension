@@ -1495,15 +1495,21 @@ bool DSContext::join_stream_tasks() {
 }
 
 bool DSContext::join_stream_tasks_locked() {
-	if (stream_driver == nullptr) {
-		return true;
+	bool all_reaped = true;
+	if (stream_driver != nullptr) {
+		// Each payload carries a done flag; shutdown() waits only on completed tasks
+		// and deliberately leaks a payload whose worker is still inside it.
+		all_reaped = stream_driver->shutdown();
+		delete stream_driver;
+		stream_driver = nullptr;
 	}
-	// Each payload carries a done flag; shutdown() waits only on completed tasks
-	// and deliberately leaks a payload whose worker is still inside it.
-	const bool all_reaped = stream_driver->shutdown();
-	delete stream_driver;
-	stream_driver = nullptr;
-	return all_reaped;
+	if (!all_reaped) {
+		stream_worker_leaked = true;
+	}
+	// A failed join stays failed across calls: module teardown joins before
+	// shutdown_ds_locked() and must not lose the false result once the driver
+	// pointer has been cleared.
+	return all_reaped && !stream_worker_leaked;
 }
 
 void DSContext::shutdown_ds_locked() {
@@ -1514,8 +1520,9 @@ void DSContext::shutdown_ds_locked() {
 	}
 
 	// Reap the stream coordinator's native tasks before the backend goes away.
-	// Idempotent: module teardown may already have joined them.
-	join_stream_tasks_locked();
+	// Idempotent: module teardown may already have joined them, and a failed
+	// join stays visible through the latch on later calls.
+	const bool stream_tasks_reaped = join_stream_tasks_locked();
 
 	PlatformBackend *backend_to_delete = nullptr;
 	{
@@ -1526,21 +1533,29 @@ void DSContext::shutdown_ds_locked() {
 
 	if (backend_to_delete) {
 		backend_to_delete->shutdown();
-		// Record whether every in-flight request actually drained. A false
-		// result means hardware DMA may still be running (drain timeout), so
-		// teardown must leave device RIDs alone.
+		// Record whether every in-flight request drained and every stream worker
+		// was reaped. A false drain means hardware DMA may still be running; a
+		// failed stream join means a native worker may still touch context state.
+		// Either way teardown must leave device RIDs alone and must not free an
+		// object that worker can reach.
 		const bool drained = backend_to_delete->was_drain_clean();
-		last_shutdown_clean.store(drained, std::memory_order_release);
-		if (drained) {
+		const bool clean = drained && stream_tasks_reaped;
+		last_shutdown_clean.store(clean, std::memory_order_release);
+		if (clean) {
 			memdelete(backend_to_delete);
 		} else {
-			// The drain timed out: shutdown() detached the completion thread, which
-			// still refers to this object, and the resource guards it owns must not be
-			// released while DMA may be in flight. Freeing it here would be the
-			// use-after-free Win32Backend's own contract forbids, so the object is
-			// parked instead - deliberately leaked for the life of the process.
+			// Freeing the backend while a detached completion thread or a leaked
+			// stream worker can still reach it would be a use-after-free, so the
+			// object is parked instead - deliberately leaked for the life of the
+			// process.
 			abandoned_backends.push_back(backend_to_delete);
-			UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Backend left unreleased: the shutdown drain timed out, its completion thread is detached, and DMA may still be active. This is a deliberate leak; restart the application to reclaim it.");
+			if (!stream_tasks_reaped && !drained) {
+				UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Backend left unreleased: a stream worker survived the join timeout and the shutdown drain also timed out. This is a deliberate leak; restart the application to reclaim it.");
+			} else if (!stream_tasks_reaped) {
+				UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Backend left unreleased: a stream worker survived the shutdown join timeout and may still touch context state. This is a deliberate leak; restart the application to reclaim it.");
+			} else {
+				UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Backend left unreleased: the shutdown drain timed out, its completion thread is detached, and DMA may still be active. This is a deliberate leak; restart the application to reclaim it.");
+			}
 		}
 	}
 
@@ -2672,6 +2687,11 @@ int DSContext::_debug_abandoned_backend_count_for_testing() const {
 	// The vector is written only from shutdown_ds_locked(), under this same lock.
 	std::lock_guard<std::mutex> lock(init_mutex);
 	return static_cast<int>(abandoned_backends.size());
+}
+
+void DSContext::_debug_reset_stream_worker_leak_for_testing() {
+	std::lock_guard<std::mutex> lock(init_mutex);
+	stream_worker_leaked = false;
 }
 #endif
 

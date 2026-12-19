@@ -274,8 +274,11 @@ void uninitialize_directstorage_accelerator_module(ModuleInitializationLevel p_l
 	// Join the stream coordinator's workers before freeing the cache they may
 	// be polling. The full shutdown_ds() still runs below, after the cache
 	// destructor, so the preloader RID-deferral contract is unchanged.
+	bool stream_tasks_reaped = true;
 	bool cache_released_probe = false;
-	ds_teardown_stream_and_cache(true, cache_released_probe);
+	if (ds_context_singleton) {
+		stream_tasks_reaped = ds_teardown_stream_and_cache(true, cache_released_probe);
+	}
 	(void)cache_released_probe;
 	if (ds_profiler_singleton) {
 		memdelete(ds_profiler_singleton);
@@ -301,7 +304,15 @@ void uninitialize_directstorage_accelerator_module(ModuleInitializationLevel p_l
 				DSStreamDriver::_debug_last_shutdown_leaked_for_testing() ? 1 : 0,
 				" active_tasks=", DSStreamDriver::_debug_active_execute_tasks_for_testing());
 #endif
-		memdelete(ds_context_singleton);
+		if (stream_tasks_reaped) {
+			memdelete(ds_context_singleton);
+		} else {
+			// A leaked stream worker can still call DSContext::get_singleton().
+			// Keep the singleton object alive for the life of the process,
+			// matching the abandoned backend and leaked cache contract, and
+			// only drop ownership.
+			UtilityFunctions::push_warning("[DirectStorage] DSContext left unreleased at teardown: a stream worker survived the join timeout. This is a deliberate leak.");
+		}
 		ds_context_singleton = nullptr;
 	}
 	// Every process-wide D3D12 reference must be dropped here, while the engine is

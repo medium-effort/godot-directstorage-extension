@@ -855,5 +855,128 @@ GDEX_TEST_T(context_lifecycle, teardown_joins_stream_tasks_before_cache_delete,
     GDEX_EXPECT_TRUE(join_before_cache);
 
     godot::DSStreamDriver::_debug_release_task_gate_for_testing();
+    godot::Time *exit_time = godot::Time::get_singleton();
+    const uint64_t exit_deadline = exit_time != nullptr ? exit_time->get_ticks_usec() + 4000000ULL : 0;
+    bool worker_exited = false;
+    while (exit_deadline != 0 && exit_time->get_ticks_usec() < exit_deadline) {
+        if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() == 0) {
+            worker_exited = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    GDEX_EXPECT_TRUE(worker_exited);
+    if (worker_exited) {
+        ds->_debug_reset_stream_worker_leak_for_testing();
+    }
+}
+
+// A stream worker that survives the bounded join must not leave the backend
+// or DSContext freed under it. The leak latch keeps the decision sticky once
+// shutdown_ds() reports a failed join; the clean leg first proves the same
+// shutdown path still frees cleanly when no worker leaked.
+GDEX_TEST_T(context_lifecycle, shutdown_parks_backend_when_stream_join_times_out,
+        TAG_INTEGRATION) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        GDEX_SKIP("DSContext singleton absent.");
+    }
+    const bool was_initialized = ds->is_initialized();
+    if (!was_initialized) {
+        GDEX_ASSERT_TRUE(ds->initialize_ds());
+    }
+    ctx.add_teardown([ds, was_initialized]() {
+        godot::Time *t = godot::Time::get_singleton();
+        godot::DSStreamDriver::_debug_release_task_gate_for_testing();
+        const uint64_t deadline = t != nullptr ? t->get_ticks_usec() + 4000000ULL : 0;
+        while (deadline != 0 && t->get_ticks_usec() < deadline &&
+                godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (ds != nullptr) {
+            if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() == 0) {
+                ds->_debug_reset_stream_worker_leak_for_testing();
+            }
+            if (was_initialized) {
+                if (!ds->is_initialized()) {
+                    ds->initialize_ds();
+                }
+            } else if (ds->is_initialized()) {
+                ds->shutdown_ds();
+            }
+        }
+    });
+
+    // Control leg: a clean shutdown with no leaked stream task keeps the
+    // abandoned-backend count unchanged and reports a clean drain.
+    const int abandoned_before_control = ds->_debug_abandoned_backend_count_for_testing();
+    ds->shutdown_ds();
+    GDEX_EXPECT_TRUE(ds->was_last_shutdown_clean());
+    GDEX_EXPECT_EQ(ds->_debug_abandoned_backend_count_for_testing(), abandoned_before_control);
+    GDEX_ASSERT_TRUE(ds->initialize_ds());
+
+    ds->tick_stream(0.016, false);
+    godot::DSStreamDriver *driver = ds->get_stream_driver();
+    GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
+
+    godot::DSStreamDriver::_debug_reset_shutdown_probe_for_testing();
+    driver->_debug_arm_task_gate_for_testing(3000);
+    driver->_debug_dispatch_cpu_poll_for_testing(2, 8000);
+
+    godot::Time *time = godot::Time::get_singleton();
+    const uint64_t deadline = time != nullptr ? time->get_ticks_usec() + 2000000ULL : 0;
+    bool seen = false;
+    while (deadline != 0 && time->get_ticks_usec() < deadline) {
+        if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() > 0) {
+            seen = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    GDEX_ASSERT_TRUE(seen);
+
+    const int abandoned_before = ds->_debug_abandoned_backend_count_for_testing();
+    const int64_t t0 = time != nullptr ? time->get_ticks_msec() : 0;
+    ds->shutdown_ds();
+    const int64_t elapsed_ms = (time != nullptr ? time->get_ticks_msec() : 0) - t0;
+
+    // Precondition: the worker held the join past its 2 s deadline and the
+    // driver reported the payload leak.
+    GDEX_EXPECT_TRUE(elapsed_ms >= 1990);
+    GDEX_EXPECT_TRUE(godot::DSStreamDriver::_debug_last_shutdown_leaked_for_testing());
+    // Invariant: a backend whose stream join failed is parked, never freed,
+    // and the failure is published through was_last_shutdown_clean().
+    GDEX_EXPECT_EQ(ds->_debug_abandoned_backend_count_for_testing(), abandoned_before + 1);
+    GDEX_EXPECT_FALSE(ds->was_last_shutdown_clean());
+    GDEX_EXPECT_FALSE(ds->is_initialized());
+    GDEX_EXPECT_TRUE(godot::String(ds->get_active_backend_name()) == "None");
+
+    godot::DSStreamDriver::_debug_release_task_gate_for_testing();
+    const uint64_t exit_deadline = time != nullptr ? time->get_ticks_usec() + 3000000ULL : 0;
+    bool worker_exited = false;
+    while (exit_deadline != 0 && time->get_ticks_usec() < exit_deadline) {
+        if (godot::DSStreamDriver::_debug_active_execute_tasks_for_testing() == 0) {
+            worker_exited = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    GDEX_EXPECT_TRUE(worker_exited);
+
+    // The failed join stays latched across calls and across a later init, so
+    // the module-teardown order (join_stream_tasks first, then shutdown_ds
+    // with a null driver) cannot lose the failure and free the new backend.
+    GDEX_EXPECT_FALSE(ds->join_stream_tasks());
+    GDEX_ASSERT_TRUE(ds->initialize_ds());
+    const int abandoned_before_latched_shutdown = ds->_debug_abandoned_backend_count_for_testing();
+    ds->shutdown_ds();
+    GDEX_EXPECT_EQ(ds->_debug_abandoned_backend_count_for_testing(), abandoned_before_latched_shutdown + 1);
+    GDEX_EXPECT_FALSE(ds->was_last_shutdown_clean());
+    GDEX_EXPECT_FALSE(ds->is_initialized());
+#else
+    (void)ctx;
+    GDEX_SKIP("The stream task gate seam is compiled out of release builds.");
+#endif
 }
 
