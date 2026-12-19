@@ -643,12 +643,20 @@ if (-not (Test-Path -LiteralPath (Join-Path $FixtureAssets "test.png"))) {
 Write-VerboseHost "Fixture assets staged: $stagedCount file(s) -> $FixtureRoot/project/test_assets/" -ForegroundColor Green
 
 # [2/5] DirectStorage runtime DLLs: stage dstorage*.dll beside the fixture's
-# addon copy so Win32Backend::probe_system_support() discovers them via
-# res://addons/directstorage_accelerator/bin.
+# addon copy so Win32Backend::get_runtime_search_dirs() discovers them via
+# res://addons/directstorage_accelerator/bin/<arch> on 64-bit hosts.
 Write-VerboseHost "Staging DirectStorage runtime DLLs into fixture..." -ForegroundColor Cyan
-$RuntimeSrcDir = Join-Path $RepoRoot "project/addons/directstorage_accelerator/bin"
-$FixtureAddonBin = Join-Path (Join-Path $RepoRoot $FixtureRoot) "addons/directstorage_accelerator/bin"
-$RuntimeDlls = @(Get-ChildItem -Path $RuntimeSrcDir -Filter "dstorage*.dll" -File -ErrorAction SilentlyContinue)
+$HostArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+$TargetArch = if ($HostArch -eq [System.Runtime.InteropServices.Architecture]::Arm64) { "arm64" } else { "x64" }
+$RuntimeAddonBin = Join-Path $RepoRoot "project/addons/directstorage_accelerator/bin"
+$RuntimeSrcDir = Join-Path $RuntimeAddonBin $TargetArch
+if (-not (Test-Path -LiteralPath $RuntimeSrcDir) -and $TargetArch -eq "x64") {
+    # Legacy flat layout in older checkouts; still stage into bin/x64 because
+    # the backend probes the architecture subdirectory on x64.
+    $RuntimeSrcDir = $RuntimeAddonBin
+}
+$FixtureAddonBin = Join-Path (Join-Path $RepoRoot $FixtureRoot) "addons/directstorage_accelerator/bin/$TargetArch"
+$RuntimeDlls = @(Get-ChildItem -LiteralPath $RuntimeSrcDir -Filter "dstorage*.dll" -File -ErrorAction SilentlyContinue)
 if ($RuntimeDlls.Count -gt 0) {
     if (-not (Test-Path -LiteralPath $FixtureAddonBin)) {
         New-Item -ItemType Directory -Force -Path $FixtureAddonBin | Out-Null
@@ -656,7 +664,7 @@ if ($RuntimeDlls.Count -gt 0) {
     foreach ($runtimeDll in $RuntimeDlls) {
         Copy-Item -LiteralPath $runtimeDll.FullName -Destination (Join-Path $FixtureAddonBin $runtimeDll.Name) -Force
     }
-    Write-VerboseHost "DirectStorage runtime staged: $($RuntimeDlls.Count) DLL(s) -> $FixtureRoot/addons/directstorage_accelerator/bin/" -ForegroundColor Green
+    Write-VerboseHost "DirectStorage runtime staged: $($RuntimeDlls.Count) DLL(s) -> $FixtureRoot/addons/directstorage_accelerator/bin/$TargetArch/" -ForegroundColor Green
 } else {
     Write-VerboseHost "No dstorage*.dll found in $RuntimeSrcDir; D3D12 GPU suites will skip." -ForegroundColor Yellow
 }
