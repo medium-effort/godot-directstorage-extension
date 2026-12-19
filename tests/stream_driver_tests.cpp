@@ -9,8 +9,10 @@
 
 #include "core/ds_context.h"
 #include "integration/ds_stream_driver.h"
+#include "integration/ds_texture_cache.h"
 
 #include <godot_cpp/classes/time.hpp>
+#include <godot_cpp/core/memory.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -375,6 +377,16 @@ GDEX_TEST_T(stream_driver, slice_debug_and_reset_requests_apply_on_next_tick, TA
 	if (!ds->is_initialized()) {
 		GDEX_ASSERT_TRUE(ds->initialize_ds());
 	}
+	// Other suites' cache fixtures leave the module singleton null (their
+	// teardown memdeletes their per-test cache), and DSStreamDriver::tick()
+	// early-returns without a cache. This test asserts tick-path AIMD state, so
+	// stage a live cache for the duration; restore teardown runs first (LIFO).
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
 	ds->tick_stream(0.016, false);
 	godot::DSStreamDriver *driver = ds->get_stream_driver();
 	GDEX_ASSERT_NOT_NULL(static_cast<void *>(driver));
