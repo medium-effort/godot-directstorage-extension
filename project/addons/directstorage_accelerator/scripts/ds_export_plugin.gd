@@ -1680,8 +1680,14 @@ static func _resolve_prewarm_boot(scene_path: String, deps: PackedStringArray, b
 			var entry_dict: Dictionary = entry
 			var stored_hash: String = String(entry_dict.get("scene_hash", ""))
 			var expected_hash: String = FileAccess.get_sha256(scene_path) if FileAccess.file_exists(scene_path) else ""
-			if not stored_hash.is_empty() and not expected_hash.is_empty() and stored_hash != expected_hash:
-				push_warning(LOG_PREFIX + "Prewarm boot capture for '" + scene_path + "' is stale (scene changed since capture); ignoring it.")
+			var capture_current: bool = not stored_hash.is_empty() and not expected_hash.is_empty() and stored_hash == expected_hash
+			if not capture_current:
+				if not stored_hash.is_empty() and not expected_hash.is_empty():
+					push_warning(LOG_PREFIX + "Prewarm boot capture for '" + scene_path + "' is stale (scene changed since capture); ignoring it.")
+				elif stored_hash.is_empty():
+					push_warning(LOG_PREFIX + "Prewarm boot capture for '" + scene_path + "' has no scene_hash; ignoring it and falling back.")
+				else:
+					push_warning(LOG_PREFIX + "Prewarm boot capture for '" + scene_path + "' cannot be verified because its scene hash is unavailable; ignoring it and falling back.")
 			else:
 				var boot := PackedStringArray()
 				if entry_dict.get("entries", null) is Array:
