@@ -104,6 +104,7 @@ static func _build_ds_defaults() -> Dictionary:
 		"compress/channel_pack": "0",
 		"compression/disk_compression": str(IMPORTER.default_disk_compression()),
 		"compression/gdeflate_level": str(IMPORTER.DEFAULT_GDEFLATE_LEVEL),
+		"compression/zstd_level": str(IMPORTER.DEFAULT_ZSTD_LEVEL),
 		"compatibility/as_image_texture": "false",
 	}
 

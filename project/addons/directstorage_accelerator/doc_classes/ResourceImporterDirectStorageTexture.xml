@@ -6,7 +6,7 @@
 	</brief_description>
 	<description>
 		This importer imports [DSTex] ([code].dstex[/code]) compressed texture resources for DirectStorage-accelerated streaming.
-		Image files ([code].png[/code], [code].jpg[/code], [code].jpeg[/code], [code].webp[/code]) are processed with optional VRAM block compression (S3TC or BPTC) and compressed using Microsoft GDeflate.
+		Image files ([code].png[/code], [code].jpg[/code], [code].jpeg[/code], [code].webp[/code], [code].tga[/code], [code].dds[/code]) are processed with optional VRAM block compression (S3TC or BPTC) and stored on disk with no compression, Microsoft GDeflate, or Zstd.
 		During export, [EditorExportPlugin] bundles [code].dstex[/code] resources into [code]res://textures.dspkg[/code] via [DSPkg], allowing [DSResourceFormatLoader] and [DSContext] to stream textures directly to GPU or CPU memory at runtime.
 		Presets: [b]Project Default[/b] follows [code]directstorage/import/default_profile[/code]; [b]3D (Streaming)[/b] is the product default; [b]CPU / ImageTexture (2D, UI, Decals)[/b] keeps 2D and UI assets on the CPU path. A pure 2D project should normally use Godot's [ResourceImporterTexture] instead.
 		See also [ResourceImporterTexture], [DSTex], and [DSContext].
@@ -19,14 +19,18 @@
 			Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready texture payload in the generated [code].dstex[/code] file. The default for new imports follows [code]dsgd_extension/default_import_disk_compression[/code] (default [code]1[/code]); existing [code].import[/code] files keep their stored value.
 			[b]None (0):[/b] Stores the raw 256-byte-pitch-aligned footprint verbatim ([code]DSCompressionFormat::NONE[/code], v3 header) with zero runtime decompression cost.
 			[b]GDeflate (1):[/b] Compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems.
+			[b]Zstd (2):[/b] Compresses row-aligned frames of about 256 KiB with Zstd 1.5.7 ([code]DSCompressionFormat::ZSTD[/code], v3 header). Zstd import requires an editor/debug build; template_release game runtimes have no encoder. When a frame cannot shrink its slice, the file falls back to [b]None[/b].
 		</member>
 		<member name="compression/gdeflate_level" type="int" setter="" getter="" default="3">
-			The Microsoft GDeflate compression level applied to the texture data payload in the generated [code].dstex[/code] file, ranging from [code]1[/code] through [code]12[/code].
+			The Microsoft GDeflate compression level applied to the texture data payload in the generated [code].dstex[/code] file, ranging from [code]1[/code] through [code]12[/code]. Shown only when [code]compression/disk_compression[/code] is [b]GDeflate[/b].
 			Defaults to [code]3[/code], which is close to free in encode time and already captures a meaningful share of the reduction on both paths: roughly [code]1[/code] to [code]2[/code] percent on block-compressed payloads (VRAM Compressed) and [code]6[/code] to [code]27[/code] percent on uncompressed payloads (VRAM Uncompressed).
 			Higher values achieve smaller file sizes on disk at the cost of slower import times, steeply so from [code]9[/code] upward. The level does not change runtime decompression cost, which is per-byte identical at every level.
 		</member>
+		<member name="compression/zstd_level" type="int" setter="" getter="" default="3">
+			The Zstd compression level applied when [code]compression/disk_compression[/code] is [b]Zstd[/b], ranging from [code]1[/code] through [code]19[/code]. Defaults to [code]3[/code]. Zstd import-time encoding requires an editor/debug build; exported game runtimes only carry the decoder.
+		</member>
 		<member name="compression/chunk_size_kb" type="int" setter="" getter="" default="8192">
-			Splits each mip into independent GDeflate chunks of at most this many uncompressed kibibytes; [code]0[/code] keeps one stream per mip.
+			Splits each mip into independent GDeflate chunks of at most this many uncompressed kibibytes; [code]0[/code] keeps one stream per mip. Hidden for [b]Zstd[/b], which always uses row-aligned frames of about [code]256[/code] KiB.
 			Chunks bound the largest DirectStorage request, so a large texture no longer forces the staging buffer to hold a whole mip. Block-compressed formats keep every chunk boundary on a 4-row block boundary.
 		</member>
 		<member name="compression/color_space" type="int" setter="" getter="" default="1">
@@ -52,8 +56,8 @@
 		</member>
 		<member name="compression/mode" type="int" setter="" getter="" default="0">
 			The compression mode to use for the imported texture.
-			[b]VRAM Compressed:[/b] Compresses texture mipmaps using S3TC (BC1/BC3/BC4/BC5) or, with [code]compression/high_quality[/code], BPTC (BC7) prior to GDeflate compression. This significantly reduces GPU VRAM consumption and optimizes streaming bandwidth. Recommended for standard 3D textures.
-			[b]VRAM Uncompressed:[/b] Retains uncompressed raw pixel data (such as RGBA8) with mipmaps, compressed only on disk using lossless GDeflate. Preserves perfect pixel fidelity with zero block compression artifacts (ideal for pixel art, crisp UI elements, or lookup tables), but requires significantly more memory at runtime.
+			[b]VRAM Compressed:[/b] Compresses texture mipmaps using S3TC (BC1/BC3/BC4/BC5) or, with [code]compression/high_quality[/code], BPTC (BC7) prior to on-disk codec compression. This significantly reduces GPU VRAM consumption and optimizes streaming bandwidth. Recommended for standard 3D textures.
+			[b]VRAM Uncompressed:[/b] Retains uncompressed raw pixel data (such as RGBA8) with mipmaps, compressed only on disk when a lossless disk codec is selected. Preserves perfect pixel fidelity with zero block compression artifacts (ideal for pixel art, crisp UI elements, or lookup tables), but requires significantly more memory at runtime.
 		</member>
 		<member name="mipmaps/generate" type="bool" setter="" getter="" default="true">
 			If [code]true[/code], generate a full mip chain. Disable for 2D/UI textures that are always sampled at 1:1; a disabled chain writes a single-mip [code].dstex[/code] and saves roughly one third of the payload and memory.

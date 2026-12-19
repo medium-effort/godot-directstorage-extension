@@ -645,15 +645,17 @@ func _read_v2_footprint_metadata(dstex_path: String, source_path: String = "") -
 	if mip_count <= 0 or mip_sizes.size() != mip_count or mip_uncompressed_sizes.size() != mip_count or mip_row_pitches.size() != mip_count:
 		push_warning(LOG_PREFIX + "Invalid v2 footprint metadata in: " + dstex_path)
 		return {}
-	# The importer records its GDeflate level in the source .import sidecar, not
+	# The importer records its codec level in the source .import sidecar, not
 	# in the .dstex container. Carry it through staging so repack can skip
 	# entries that already use the requested codec and level.
-	if source_path != "" and int(metadata.get("compression_format", 1)) == 1:
+	var source_codec := int(metadata.get("compression_format", 1))
+	if source_path != "" and (source_codec == 1 or source_codec == 2):
 		var import_path := source_path + ".import"
 		if FileAccess.file_exists(import_path):
 			var cfg := ConfigFile.new()
 			if cfg.load(import_path) == OK:
-				metadata["source_codec_level"] = int(cfg.get_value("params", "compression/gdeflate_level", -1))
+				var level_key := "compression/gdeflate_level" if source_codec == 1 else "compression/zstd_level"
+				metadata["source_codec_level"] = int(cfg.get_value("params", level_key, -1))
 	return metadata
 
 ## Single writer for the four values the shipped game reads from

@@ -791,3 +791,100 @@ GDEX_TEST_T(dstex, zstd_repack_emits_256k_chunks, TAG_INTEGRATION) {
     godot::DirAccess::remove_absolute(godot::String(out_path));
 #endif
 }
+
+GDEX_TEST_T(dstex, write_to_file_zstd_emits_256k_chunks, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+    (void)ctx;
+    GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+    const char *path = "user://gdextest_dstex_write_zstd.dstex";
+    godot::DirAccess::remove_absolute(godot::String(path));
+
+    const int w = 512;
+    const int h = 512;
+    godot::PackedByteArray payload;
+    payload.resize(w * h * 4);
+    for (int i = 0; i < payload.size(); ++i) {
+        payload.ptrw()[i] = static_cast<uint8_t>((i / 4096) & 0xFF);
+    }
+
+    godot::Ref<godot::DSTex> dstex;
+    dstex.instantiate();
+    GDEX_ASSERT_TRUE(dstex.is_valid());
+    GDEX_ASSERT_EQ(static_cast<int64_t>(dstex->write_to_file(
+                           godot::String(path), payload, w, h, godot::Image::FORMAT_RGBA8, 1, 3,
+                           false, false, 0, 0, 0, 8192,
+                           static_cast<int>(godot::DSCompressionFormat::ZSTD))),
+            static_cast<int64_t>(godot::OK));
+
+    godot::Dictionary hdr = dstex->read_header(godot::String(path));
+    GDEX_ASSERT_TRUE(!hdr.is_empty());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(hdr["version"]), static_cast<int64_t>(3));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(hdr["compression_format"]),
+            static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+    GDEX_EXPECT_TRUE(static_cast<bool>(hdr["chunked"]));
+
+    godot::PackedInt32Array chunk_counts = hdr["mip_chunk_counts"];
+    godot::PackedInt64Array chunk_offsets = hdr["chunk_offsets"];
+    godot::PackedInt32Array chunk_compressed = hdr["chunk_compressed_sizes"];
+    godot::PackedInt32Array chunk_uncompressed = hdr["chunk_uncompressed_sizes"];
+    GDEX_ASSERT_EQ(chunk_counts.size(), static_cast<int64_t>(1));
+    GDEX_ASSERT_TRUE(chunk_counts[0] > 1);
+    GDEX_ASSERT_EQ(chunk_offsets.size(), chunk_counts[0]);
+    GDEX_ASSERT_EQ(chunk_compressed.size(), chunk_counts[0]);
+    GDEX_ASSERT_EQ(chunk_uncompressed.size(), chunk_counts[0]);
+
+    godot::zstd_codec::DecodeContext *decode_ctx = godot::zstd_codec::create_decode_context();
+    GDEX_ASSERT_TRUE(decode_ctx != nullptr);
+    godot::Ref<godot::FileAccess> in = godot::FileAccess::open(godot::String(path), godot::FileAccess::READ);
+    GDEX_ASSERT_TRUE(in.is_valid() && in->is_open());
+    godot::PackedByteArray decoded;
+    decoded.resize(payload.size());
+    int64_t decoded_offset = 0;
+    for (int i = 0; i < chunk_counts[0]; ++i) {
+        in->seek(chunk_offsets[i]);
+        godot::PackedByteArray frame = in->get_buffer(chunk_compressed[i]);
+        GDEX_ASSERT_EQ(frame.size(), static_cast<int64_t>(chunk_compressed[i]));
+        GDEX_EXPECT_TRUE(static_cast<uint64_t>(chunk_uncompressed[i]) <= 256ULL * 1024ULL);
+        GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::validate_frame(
+                               reinterpret_cast<const uint8_t *>(frame.ptr()),
+                               static_cast<size_t>(frame.size()),
+                               static_cast<uint64_t>(chunk_uncompressed[i]))),
+                static_cast<int64_t>(godot::OK));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(godot::zstd_codec::decompress(
+                               decode_ctx, reinterpret_cast<const uint8_t *>(frame.ptr()),
+                               static_cast<size_t>(frame.size()),
+                               reinterpret_cast<uint8_t *>(decoded.ptrw()) + decoded_offset,
+                               static_cast<size_t>(decoded.size() - decoded_offset),
+                               static_cast<uint64_t>(chunk_uncompressed[i]))),
+                static_cast<int64_t>(godot::OK));
+        decoded_offset += chunk_uncompressed[i];
+    }
+    in->close();
+    godot::zstd_codec::free_decode_context(decode_ctx);
+    GDEX_EXPECT_EQ(decoded_offset, payload.size());
+    GDEX_EXPECT_TRUE(decoded == payload);
+
+    // Chunked Zstd sources must also repack cleanly (for example on export).
+    godot::PackedByteArray repacked = dstex->repack_uncompressed_to_buffer(godot::String(path));
+    GDEX_ASSERT_TRUE(repacked.size() > 0);
+    const char *out_path = "user://gdextest_dstex_write_zstd_repacked.dstex";
+    godot::DirAccess::remove_absolute(godot::String(out_path));
+    godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(out_path), godot::FileAccess::WRITE);
+    GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+    out->store_buffer(repacked);
+    out->close();
+    godot::Dictionary out_hdr = dstex->read_header(godot::String(out_path));
+    GDEX_ASSERT_TRUE(!out_hdr.is_empty());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(out_hdr["compression_format"]),
+            static_cast<int64_t>(godot::DSCompressionFormat::NONE));
+    godot::Dictionary out_decoded = dstex->read_from_file(godot::String(out_path));
+    godot::Array out_mips = out_decoded["mip_data"];
+    GDEX_ASSERT_EQ(out_mips.size(), static_cast<int64_t>(1));
+    godot::PackedByteArray out_mip0 = out_mips[0];
+    GDEX_EXPECT_TRUE(out_mip0 == payload);
+
+    godot::DirAccess::remove_absolute(godot::String(path));
+    godot::DirAccess::remove_absolute(godot::String(out_path));
+#endif
+}

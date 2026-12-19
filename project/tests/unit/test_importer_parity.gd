@@ -109,12 +109,27 @@ func test_default_import_disk_compression_setting_controls_new_imports() -> void
 	assert_eq(int(_defaults(importer._get_import_options("", 1))["compression/disk_compression"]), 0)
 	assert_eq(int(_defaults(importer._get_import_options("", 2))["compression/disk_compression"]), 0)
 	assert_false(importer._get_option_visibility("", &"compression/gdeflate_level", {}))
+	assert_false(importer._get_option_visibility("", &"compression/zstd_level", {}))
+	assert_true(importer._get_option_visibility("", &"compression/chunk_size_kb", {}))
 
 	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 1)
 	assert_eq(int(_defaults(importer._get_import_options("", 0))["compression/disk_compression"]), 1)
 	assert_eq(int(_defaults(importer._get_import_options("", 1))["compression/disk_compression"]), 1)
 	assert_eq(int(_defaults(importer._get_import_options("", 2))["compression/disk_compression"]), 1)
 	assert_true(importer._get_option_visibility("", &"compression/gdeflate_level", {}))
+	assert_false(importer._get_option_visibility("", &"compression/zstd_level", {}))
+	assert_true(importer._get_option_visibility("", &"compression/chunk_size_kb", {}))
+
+	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 2)
+	assert_eq(int(_defaults(importer._get_import_options("", 0))["compression/disk_compression"]), 2)
+	assert_eq(int(_defaults(importer._get_import_options("", 1))["compression/disk_compression"]), 2)
+	assert_eq(int(_defaults(importer._get_import_options("", 2))["compression/disk_compression"]), 2)
+	assert_false(importer._get_option_visibility("", &"compression/gdeflate_level", {}))
+	assert_true(importer._get_option_visibility("", &"compression/zstd_level", {}))
+	assert_false(importer._get_option_visibility("", &"compression/chunk_size_kb", {}))
+	var zstd_defaults := _defaults(importer._get_import_options("", 1))
+	assert_eq(int(zstd_defaults["compression/zstd_level"]), 3)
+	assert_eq(int(zstd_defaults["compression/disk_compression"]), 2)
 
 	# An import whose options omit the key uses the project-wide default too.
 	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 0)
@@ -127,6 +142,41 @@ func test_default_import_disk_compression_setting_controls_new_imports() -> void
 	opts.erase("compression/disk_compression")
 	var imported := _import_fixture(importer, fixture, "disk_setting_none", opts)
 	assert_eq(int(imported["header"]["compression_format"]), 0)
+
+	# Zstd selected by the project default writes v3 ZSTD payloads.
+	ProjectSettings.set_setting(DISK_COMPRESSION_SETTING, 2)
+	var zstd_fixture := TMP_DIR.path_join("disk_setting_zstd.png")
+	_make_png(zstd_fixture, 128, 128, Image.FORMAT_RGBA8, false)
+	var zstd_opts := _with(_defaults(importer._get_import_options("", 1)), {
+		"compression/mode": 1,
+		"mipmaps/generate": false,
+	})
+	var zstd_imported := _import_fixture(importer, zstd_fixture, "disk_setting_zstd", zstd_opts)
+	assert_eq(int(zstd_imported["header"]["version"]), 3)
+	assert_eq(int(zstd_imported["header"]["compression_format"]), 2)
+	assert_not_null(load(zstd_imported["path"]))
+
+
+func test_dstex_writers_accept_zstd_codec() -> void:
+	if not ClassDB.class_exists("DSTex"):
+		pending("DSTex class requires the built GDExtension")
+		return
+	var dstex: Variant = ClassDB.instantiate("DSTex")
+	var layer := PackedByteArray()
+	layer.resize(64 * 64 * 4)
+	var layers: Array[PackedByteArray] = [layer, layer]
+	var layered_path := TMP_DIR.path_join("layered_zstd.dstex")
+	assert_eq(dstex.write_layered_to_file(layered_path, layers, 64, 64, Image.FORMAT_RGBA8, 1, 3, false, false, 8192, 2), OK)
+	var layered_header: Dictionary = dstex.read_header(layered_path)
+	assert_eq(int(layered_header.get("version", 0)), 3)
+	assert_eq(int(layered_header.get("compression_format", -1)), 2)
+	assert_eq(int(layered_header.get("depth_or_layers", 0)), 2)
+
+	var flat_path := TMP_DIR.path_join("flat_zstd.dstex")
+	assert_eq(dstex.write_to_file(flat_path, layer, 64, 64, Image.FORMAT_RGBA8, 1, 3, false, false, 0, 0, 0, 8192, 2), OK)
+	var flat_header: Dictionary = dstex.read_header(flat_path)
+	assert_eq(int(flat_header.get("version", 0)), 3)
+	assert_eq(int(flat_header.get("compression_format", -1)), 2)
 
 
 func _defaults(options: Array) -> Dictionary:

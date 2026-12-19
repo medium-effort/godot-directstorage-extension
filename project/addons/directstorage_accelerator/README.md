@@ -43,15 +43,19 @@ Three presets are provided in the Import dock:
 
 - **`compression/disk_compression`** (`int`, default: follows `dsgd_extension/default_import_disk_compression`, currently `1` = GDeflate)
 
-  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints than uncompressed payloads / uncompressed S3TC `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller) and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems. New imports and migration-tool sidecars use the project-wide default unless an `.import` sidecar already stores an explicit value; the `compression/gdeflate_level` option is hidden when the disk codec is `None`.
+  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints than uncompressed payloads / uncompressed S3TC `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller) and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems; **Zstd (`2`)** compresses row-aligned frames of about 256 KiB with Zstd 1.5.7 (`DSCompressionFormat::ZSTD`, v3 header). Zstd import requires an editor/debug build; template_release game runtimes have no encoder, and a build without one stores an uncompressed payload instead. If any encoded frame does not shrink its slice, the file falls back to **None**. New imports and migration-tool sidecars use the project-wide default unless an `.import` sidecar already stores an explicit value; `compression/gdeflate_level` and `compression/chunk_size_kb` are hidden when the disk codec is `Zstd`, and `compression/gdeflate_level` is hidden when it is `None`.
 
 - **`compression/gdeflate_level`** (`int`, default: `3`)
 
   Microsoft GDeflate compression level (`1`–`12`). Defaults to `3`, which is close to free in encode time and captures a meaningful share of the reduction (~1–2% on block-compressed payloads, ~6–27% on uncompressed payloads). Higher values shrink files at the cost of slower import times, steeply so from `9` upward. Runtime decompression cost is per-byte identical at every level. Newly adopted migration sidecars also default to level `3`, while upgraded/repaired sidecars preserve their stored level.
 
+- **`compression/zstd_level`** (`int`, default: `3`)
+
+  Zstd compression level (`1`-`19`) used when `compression/disk_compression` is `Zstd`. Zstd import-time encoding requires an editor/debug build; template_release game runtimes only carry the decoder.
+
 - **`compression/chunk_size_kb`** (`int`, default: `8192`)
 
-  Splits each mip into independent GDeflate chunks of at most this many uncompressed KiB (`0` keeps one stream per mip). Chunks bound the largest DirectStorage request so large textures do not force the staging buffer to hold a whole mip. Block-compressed formats keep every chunk boundary on a 4-row block boundary.
+  Splits each GDeflate or uncompressed mip into independent chunks of at most this many uncompressed KiB (`0` keeps one stream per mip). Chunks bound the largest DirectStorage request so large textures do not force the staging buffer to hold a whole mip. Block-compressed formats keep every chunk boundary on a 4-row block boundary. Zstd always uses row-aligned frames of about 256 KiB regardless of this option.
 
 - **`compression/color_space`** (`int`, default: `1`)
 
@@ -135,7 +139,7 @@ The addon exposes configurable project settings under the `dsgd_extension/` name
 
 - **`dsgd_extension/default_import_disk_compression`** (`int`, default: `1`)
 
-  Project-wide default for the importer's `compression/disk_compression` option (`0` = None, `1` = GDeflate). It applies to new imports and to migration-tool adopt/upgrade sidecars that do not already store an explicit `compression/disk_compression` value; existing `.import` files keep their stored value. For the layered `Texture2DArray` importer, `None` maps to `compression/gdeflate_level = 0` and `GDeflate` to level `3` for new imports.
+  Project-wide default for the importer's `compression/disk_compression` option (`0` = None, `1` = GDeflate, `2` = Zstd). It applies to new imports and to migration-tool adopt/upgrade sidecars that do not already store an explicit `compression/disk_compression` value; existing `.import` files keep their stored value. For the layered `Texture2DArray` importer, `None` maps to `compression/gdeflate_level = 0` and `GDeflate`/`Zstd` to level `3` for new imports; legacy layered sidecars without a stored `compression/disk_compression` keep their implicit GDeflate (or `gdeflate_level = 0` raw) behavior.
 
 - **`dsgd_extension/track_imports`** (`bool`, default: `true`)
 

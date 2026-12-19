@@ -121,10 +121,23 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 			"default_value": false,
 		},
 		{
+			"name": "compression/disk_compression",
+			"default_value": IMPORTER.default_disk_compression(),
+			"property_hint": PROPERTY_HINT_ENUM,
+			"hint_string": IMPORTER.DISK_COMPRESSION_HINT_STRING,
+			"usage": PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED,
+		},
+		{
 			"name": "compression/gdeflate_level",
 			"default_value": _default_gdeflate_level(),
 			"property_hint": PROPERTY_HINT_RANGE,
 			"hint_string": "0,12,1",
+		},
+		{
+			"name": "compression/zstd_level",
+			"default_value": IMPORTER.DEFAULT_ZSTD_LEVEL,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "1,19,1,prefer_slider",
 		},
 		{
 			"name": "compression/chunk_size_kb",
@@ -142,7 +155,30 @@ func _get_import_options(_path: String, _preset_index: int) -> Array[Dictionary]
 func _get_option_visibility(_path: String, option_name: StringName, options: Dictionary) -> bool:
 	if option_name == &"compress/high_quality" or option_name == &"compress/channel_pack":
 		return _is_vram_compressed(int(options.get("compress/mode", 0)))
+	var disk_compression := int(options.get("compression/disk_compression", IMPORTER.default_disk_compression()))
+	if option_name == &"compression/gdeflate_level":
+		return disk_compression == IMPORTER.DISK_COMPRESSION_GDEFLATE
+	if option_name == &"compression/zstd_level":
+		return disk_compression == IMPORTER.DISK_COMPRESSION_ZSTD
+	if option_name == &"compression/chunk_size_kb":
+		return disk_compression != IMPORTER.DISK_COMPRESSION_ZSTD
 	return true
+
+
+## Resolves the codec for a layered import. Sidecars written before the
+## compression/disk_compression option existed encoded "store raw" as
+## compression/gdeflate_level == 0 and otherwise implied GDeflate; keep that
+## stored behavior instead of retroactively applying the current project default.
+static func _resolve_disk_compression(source_file: String, options: Dictionary, gdeflate_level: int) -> int:
+	var config := ConfigFile.new()
+	if config.load(source_file + ".import") == OK and config.has_section("params") \
+			and not config.has_section_key("params", "compression/disk_compression"):
+		return IMPORTER.DISK_COMPRESSION_NONE if gdeflate_level <= 0 else IMPORTER.DISK_COMPRESSION_GDEFLATE
+	var configured := int(options.get("compression/disk_compression", IMPORTER.default_disk_compression()))
+	if configured != IMPORTER.DISK_COMPRESSION_NONE and configured != IMPORTER.DISK_COMPRESSION_GDEFLATE \
+			and configured != IMPORTER.DISK_COMPRESSION_ZSTD:
+		return IMPORTER.DISK_COMPRESSION_GDEFLATE
+	return configured
 
 
 func _import(source_file: String, save_path: String, options: Dictionary, _platform_variants: Array[String], gen_files: Array[String]) -> Error:
@@ -249,16 +285,28 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	for data in layer_data:
 		layers.append(data)
 
-	# compression/gdeflate_level == 0 already means "store raw footprints"; the
-	# old undeclared compression/disk_compression flag was redundant.
+	# compression/gdeflate_level == 0 already means "store raw footprints" for
+	# legacy sidecars; new imports choose the codec explicitly below.
 	var gdeflate_level: int = int(options.get("compression/gdeflate_level", _default_gdeflate_level()))
+	var zstd_level: int = int(options.get("compression/zstd_level", IMPORTER.DEFAULT_ZSTD_LEVEL))
+	var disk_compression: int = _resolve_disk_compression(source_file, options, gdeflate_level)
+	if disk_compression == IMPORTER.DISK_COMPRESSION_GDEFLATE and gdeflate_level <= 0:
+		disk_compression = IMPORTER.DISK_COMPRESSION_NONE
+	# Persist the resolved codec if Godot rewrites a legacy sidecar that predates
+	# the compression/disk_compression option.
+	options["compression/disk_compression"] = disk_compression
 	# Single-layer atlases cannot use GPU decompression in Godot, so they fall
 	# back to the CPU path where disk decompression is the dominant cost. The
 	# opt-in setting skips disk compression for them, which measured about 3.4x
 	# faster to load at the cost of a much larger .dstex. This is codec-neutral:
 	# any future disk codec should treat the setting the same way.
 	if layer_count == 1 and bool(ProjectSettings.get_setting("dsgd_extension/skip_compression_on_single_layer_lightmap", false)):
-		gdeflate_level = 0
+		disk_compression = IMPORTER.DISK_COMPRESSION_NONE
+	var effective_compression_level: int = 0
+	if disk_compression == IMPORTER.DISK_COMPRESSION_GDEFLATE:
+		effective_compression_level = gdeflate_level
+	elif disk_compression == IMPORTER.DISK_COMPRESSION_ZSTD:
+		effective_compression_level = zstd_level
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
 	var as_image_texture: bool = bool(options.get("compatibility/as_image_texture", false))
 
@@ -269,8 +317,8 @@ func _import(source_file: String, save_path: String, options: Dictionary, _platf
 	var write_err: Error = dstex.call(
 		"write_layered_to_file", out_path, layers, output_width, output_height,
 		output_format, final_mip_count,
-		gdeflate_level, is_srgb, as_image_texture,
-		chunk_size_kb)
+		effective_compression_level, is_srgb, as_image_texture,
+		chunk_size_kb, disk_compression)
 	if write_err != OK:
 		push_error(LOG_PREFIX + "Failed to write layered .dstex: " + out_path)
 		return write_err

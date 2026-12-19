@@ -163,11 +163,15 @@ public:
 	DSTex();
 	~DSTex();
 
-	Error write_to_file(const String &p_path, const PackedByteArray &p_raw_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_logical_width = 0, int p_logical_height = 0, int p_depth_or_layers = 0, int p_chunk_size_kb = 0);
+	/// p_compression_format: -1 selects the legacy level-derived codec
+	/// (GDeflate when p_compression_level > 0, NONE otherwise); 0/1/2 select
+	/// NONE/GDeflate/Zstd explicitly. Zstd encoding requires an editor/debug
+	/// build and falls back to NONE when no encoder is compiled in.
+	Error write_to_file(const String &p_path, const PackedByteArray &p_raw_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_logical_width = 0, int p_logical_height = 0, int p_depth_or_layers = 0, int p_chunk_size_kb = 0, int p_compression_format = -1);
 	/// Writes a v3 2D_ARRAY container. p_layer_data holds one byte array per
 	/// layer, each a packed mip chain in D3D12 footprint or natural order. All
 	/// layers must have the same dimensions, format and mip count.
-	Error write_layered_to_file(const String &p_path, const TypedArray<PackedByteArray> &p_layer_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_chunk_size_kb = 0);
+	Error write_layered_to_file(const String &p_path, const TypedArray<PackedByteArray> &p_layer_data, int p_width, int p_height, int p_format, int p_mip_count = 1, int p_compression_level = 1, bool p_is_srgb = false, bool p_as_image_texture = false, int p_chunk_size_kb = 0, int p_compression_format = -1);
 	Dictionary read_header(const String &p_path);
 	Dictionary read_from_file(const String &p_path);
 	/// Convenience alias for read_header; returns the same header metadata dictionary.

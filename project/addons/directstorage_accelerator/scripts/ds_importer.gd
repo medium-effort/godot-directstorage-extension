@@ -19,6 +19,8 @@ const PROFILE_3D := 0
 const PROFILE_2D := 1
 const DISK_COMPRESSION_NONE := 0
 const DISK_COMPRESSION_GDEFLATE := 1
+const DISK_COMPRESSION_ZSTD := 2
+const DISK_COMPRESSION_HINT_STRING := "None,GDeflate,Zstd"
 const PRESET_PROJECT_DEFAULT := 0
 const PRESET_3D := 1
 const PRESET_2D := 2
@@ -29,6 +31,7 @@ const PRESET_NAMES := ["Project Default", "3D (Streaming)", "CPU / ImageTexture 
 const FORMAT_VERSION := 5
 ## Shared default for new imports and migration adopt sidecars.
 const DEFAULT_GDEFLATE_LEVEL := 3
+const DEFAULT_ZSTD_LEVEL := 3
 
 # Replaces the single v5 compression/source enum. The sRGB flag is the only
 # part .dstex stores explicitly; channel interpretation is a compression-time
@@ -79,21 +82,25 @@ const COLOR_OPTION_KEYS := ["compression/color_space", "compress/normal_map", "c
 ## - [b]compression/color_space[/b]: Linear or sRGB storage flag.
 ## - [b]compress/normal_map[/b]: Normalize and renormalize as a normal map.
 ## - [b]compress/channel_pack[/b]: sRGB-friendly or optimized channel packing.
+## - [b]compression/disk_compression[/b]: None, GDeflate, or Zstd for the .dstex
+##   payload. Its default follows dsgd_extension/default_import_disk_compression
+##   for new imports; existing .import files keep their stored value.
 ## - [b]compression/gdeflate_level[/b]: GDeflate compression level (1-12), import-time
 ##   only. Defaults to 3 for every preset: on block-compressed payloads that buys
 ##   ~1-2% for tens of milliseconds per stream, and on uncompressed payloads (the
 ##   CPU / ImageTexture preset) 6-27% for a similar cost. Levels 1-6 are the
 ##   practical range; 9-12 cost 5-13x compression time. The level does not change
 ##   runtime decompression cost; see the addon README for the measured tables.
+## - [b]compression/zstd_level[/b]: Zstd compression level (1-19), shown when the
+##   disk codec is Zstd. Requires an editor/debug build; template_release game
+##   runtimes have no encoder.
 ## - [b]compression/chunk_size_kb[/b]: split each mip into independent GDeflate
 ##   chunks of at most this many uncompressed KiB. Chunks decouple the
 ##   DirectStorage staging requirement from the texture size. 0 restores the
 ##   legacy one-stream-per-mip layout: the Windows backend must then split the
 ##   stream at load time and the staging buffer has to cover a whole mip, so keep
-##   it non-zero for new assets.
-## - [b]compression/disk_compression[/b]: None or GDeflate for the .dstex
-##   payload. Its default follows dsgd_extension/default_import_disk_compression
-##   for new imports; existing .import files keep their stored value.
+##   it non-zero for new assets. Zstd always uses row-aligned frames of about
+##   256 KiB regardless of this option.
 ## - [b]mipmaps/generate[/b]: Generate a full mip chain.
 ## - [b]process/size_limit[/b]: Resize the longer edge before mip generation.
 ## - [b]process/channel_remap/red|green|blue|alpha[/b]: Swizzle, invert, or replace channels (e.g. pack PBR masks, flip normal-map Y).
@@ -153,7 +160,8 @@ func _project_profile() -> int:
 static func default_disk_compression() -> int:
 	var configured := int(ProjectSettings.get_setting(
 		IMPORT_DISK_COMPRESSION_SETTING, DISK_COMPRESSION_GDEFLATE))
-	if configured != DISK_COMPRESSION_NONE and configured != DISK_COMPRESSION_GDEFLATE:
+	if configured != DISK_COMPRESSION_NONE and configured != DISK_COMPRESSION_GDEFLATE \
+			and configured != DISK_COMPRESSION_ZSTD:
 		return DISK_COMPRESSION_GDEFLATE
 	return configured
 
@@ -217,7 +225,7 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 			"name": "compression/disk_compression",
 			"default_value": default_disk_compression(),
 			"property_hint": PROPERTY_HINT_ENUM,
-			"hint_string": "None,GDeflate",
+			"hint_string": DISK_COMPRESSION_HINT_STRING,
 			"usage": PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_UPDATE_ALL_IF_MODIFIED,
 		},
 		{
@@ -225,6 +233,12 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 			"default_value": DEFAULT_GDEFLATE_LEVEL,
 			"property_hint": PROPERTY_HINT_RANGE,
 			"hint_string": "1,12,1,prefer_slider",
+		},
+		{
+			"name": "compression/zstd_level",
+			"default_value": DEFAULT_ZSTD_LEVEL,
+			"property_hint": PROPERTY_HINT_RANGE,
+			"hint_string": "1,19,1,prefer_slider",
 		},
 		{
 			"name": "compression/chunk_size_kb",
@@ -292,8 +306,13 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 func _get_option_visibility(path: String, option_name: StringName, options: Dictionary) -> bool:
 	if option_name == &"compression/high_quality" or option_name == &"compress/channel_pack":
 		return int(options.get("compression/mode", 0)) == 0
+	var disk_compression := int(options.get("compression/disk_compression", default_disk_compression()))
 	if option_name == &"compression/gdeflate_level":
-		return int(options.get("compression/disk_compression", default_disk_compression())) == 1
+		return disk_compression == DISK_COMPRESSION_GDEFLATE
+	if option_name == &"compression/zstd_level":
+		return disk_compression == DISK_COMPRESSION_ZSTD
+	if option_name == &"compression/chunk_size_kb":
+		return disk_compression != DISK_COMPRESSION_ZSTD
 	return true
 
 ## Returns true for an asset whose .import still stores the
@@ -582,8 +601,16 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	var format := img.get_format()
 	var mip_count: int = (img.get_mipmap_count() + 1) if img.has_mipmaps() else 1
 	var disk_compression: int = int(options.get("compression/disk_compression", default_disk_compression()))
+	if disk_compression != DISK_COMPRESSION_NONE and disk_compression != DISK_COMPRESSION_GDEFLATE \
+			and disk_compression != DISK_COMPRESSION_ZSTD:
+		disk_compression = DISK_COMPRESSION_GDEFLATE
 	var gdeflate_level: int = int(options.get("compression/gdeflate_level", options.get("compression/level", DEFAULT_GDEFLATE_LEVEL)))
-	var effective_compression_level: int = gdeflate_level if disk_compression == 1 else 0
+	var zstd_level: int = int(options.get("compression/zstd_level", DEFAULT_ZSTD_LEVEL))
+	var effective_compression_level: int = 0
+	if disk_compression == DISK_COMPRESSION_GDEFLATE:
+		effective_compression_level = gdeflate_level
+	elif disk_compression == DISK_COMPRESSION_ZSTD:
+		effective_compression_level = zstd_level
 	var chunk_size_kb: int = int(options.get("compression/chunk_size_kb", 8192))
 
 	var is_srgb: bool = int(color_options["color_space"]) == COLOR_SPACE_SRGB
@@ -592,7 +619,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 	# The codec may round dimensions itself; logical dims never exceed storage.
 	var v3_logical_width := mini(logical_width, width)
 	var v3_logical_height := mini(logical_height, height)
-	var write_err: Error = dstex.write_to_file(out_file_path, raw_data, width, height, format, mip_count, effective_compression_level, is_srgb, as_image_texture, v3_logical_width, v3_logical_height, 0, chunk_size_kb)
+	var write_err: Error = dstex.write_to_file(out_file_path, raw_data, width, height, format, mip_count, effective_compression_level, is_srgb, as_image_texture, v3_logical_width, v3_logical_height, 0, chunk_size_kb, disk_compression)
 	if write_err != OK:
 		push_error("[DirectStorage Importer] Failed to write .dstex file to: " + out_file_path)
 		return write_err
@@ -615,5 +642,13 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 			push_warning("[DirectStorage Importer] Asset '" + source_file + "' needs at least " + str(required_mb) + " MiB of DirectStorage staging memory (its largest single request) but dsgd_extension/staging_buffer_size_mb is " + str(staging_mb) + " MiB. DirectStorage/D3D12 loads of this asset will fail until that setting is at least " + str(required_mb) + " MiB or the texture is made smaller; non-Windows and CPU-fallback loads are unaffected.")
 
 	gen_files.append(out_file_path)
-	print("[DirectStorage Importer] Imported ", source_file, " -> ", out_file_path, " (Mode: ", effective_codec, ", GDeflate Level: ", gdeflate_level, ", As ImageTexture: ", as_image_texture, ")")
+	var codec_label := "None"
+	var codec_level := 0
+	if disk_compression == DISK_COMPRESSION_GDEFLATE:
+		codec_label = "GDeflate"
+		codec_level = gdeflate_level
+	elif disk_compression == DISK_COMPRESSION_ZSTD:
+		codec_label = "Zstd"
+		codec_level = zstd_level
+	print("[DirectStorage Importer] Imported ", source_file, " -> ", out_file_path, " (Mode: ", effective_codec, ", Disk Codec: ", codec_label, ", Level: ", codec_level, ", As ImageTexture: ", as_image_texture, ")")
 	return OK

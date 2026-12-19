@@ -1015,8 +1015,8 @@ void DSTex::remap_channels(const Ref<Image> &p_image, int p_red, int p_green, in
 }
 
 void DSTex::_bind_methods() {
-	ClassDB::bind_method(D_METHOD("write_to_file", "path", "raw_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "logical_width", "logical_height", "depth_or_layers", "chunk_size_kb"), &DSTex::write_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0), DEFVAL(0), DEFVAL(0), DEFVAL(0));
-	ClassDB::bind_method(D_METHOD("write_layered_to_file", "path", "layer_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "chunk_size_kb"), &DSTex::write_layered_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0));
+	ClassDB::bind_method(D_METHOD("write_to_file", "path", "raw_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "logical_width", "logical_height", "depth_or_layers", "chunk_size_kb", "compression_format"), &DSTex::write_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0), DEFVAL(0), DEFVAL(0), DEFVAL(0), DEFVAL(-1));
+	ClassDB::bind_method(D_METHOD("write_layered_to_file", "path", "layer_data", "width", "height", "format", "mip_count", "compression_level", "is_srgb", "as_image_texture", "chunk_size_kb", "compression_format"), &DSTex::write_layered_to_file, DEFVAL(1), DEFVAL(1), DEFVAL(false), DEFVAL(false), DEFVAL(0), DEFVAL(-1));
 	ClassDB::bind_method(D_METHOD("read_header", "path"), &DSTex::read_header);
 	ClassDB::bind_method(D_METHOD("read_from_file", "path"), &DSTex::read_from_file);
 	ClassDB::bind_method(D_METHOD("get_file_info", "path"), &DSTex::get_file_info);
@@ -1351,8 +1351,12 @@ bool DSTex::gacl_transform_matches_pixel_format(DSGaclTransform p_transform, int
 	}
 }
 
-Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_data, int p_width, int p_height, int p_format, int p_mip_count, int p_compression_level, bool p_is_srgb, bool p_as_image_texture, int p_logical_width, int p_logical_height, int p_depth_or_layers, int p_chunk_size_kb) {
+Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_data, int p_width, int p_height, int p_format, int p_mip_count, int p_compression_level, bool p_is_srgb, bool p_as_image_texture, int p_logical_width, int p_logical_height, int p_depth_or_layers, int p_chunk_size_kb, int p_compression_format) {
 	if (p_raw_data.size() == 0 || p_width <= 0 || p_height <= 0 || p_mip_count <= 0 || p_mip_count > static_cast<int>(DSTEX_MAX_MIP_COUNT)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	if (p_compression_format < -1 || p_compression_format > static_cast<int>(DSCompressionFormat::ZSTD)) {
+		UtilityFunctions::push_error("DSTex: Unsupported compression format: ", p_compression_format);
 		return ERR_INVALID_PARAMETER;
 	}
 	if (p_depth_or_layers < 0 || p_depth_or_layers > static_cast<int>(DSTEX_MAX_ARRAY_LAYERS)) {
@@ -1432,38 +1436,25 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		return footprint;
 	};
 
-	// Per-mip chunk payloads. chunk_size_kb == 0 keeps the historic one-stream
-	// per mip layout; a non-zero target splits a mip into row-aligned chunks so
-	// no single request has to stage the whole mip. Each chunk is an independent
-	// GDeflate stream, which is what lets the runtime upload a row range.
-	const uint64_t chunk_target_bytes = p_chunk_size_kb > 0
-			? static_cast<uint64_t>(p_chunk_size_kb) * 1024ULL
-			: 0;
+	// Resolve the codec before sizing chunks. Zstd always uses independent
+	// row-aligned frames of about 256 KiB (matching export-time repacking) so
+	// DirectStorage can parallelize GPU requests; GDeflate and NONE keep the
+	// caller's chunk_size_kb geometry.
+	DSCompressionFormat stored_format = p_compression_format >= 0
+			? static_cast<DSCompressionFormat>(p_compression_format)
+			: (p_compression_level > 0 ? DSCompressionFormat::GDEFLATE : DSCompressionFormat::NONE);
+	if (p_compression_level <= 0) {
+		stored_format = DSCompressionFormat::NONE;
+	}
+	const bool use_zstd = stored_format == DSCompressionFormat::ZSTD;
+	const uint64_t chunk_target_bytes = use_zstd
+			? 256ULL * 1024ULL
+			: (p_chunk_size_kb > 0 ? static_cast<uint64_t>(p_chunk_size_kb) * 1024ULL : 0);
 	const bool block_format = dstex_is_block_format(p_format);
-	std::vector<std::vector<PackedByteArray>> chunk_payloads;
-	std::vector<std::vector<uint32_t>> chunk_uncompressed_sizes;
-	bool any_chunked = false;
-	uint64_t total_compressed_size = 0;
-
-	if (p_compression_level > 0) {
-		Ref<GDeflateCompressor> compressor;
-		compressor.instantiate();
-		chunk_payloads.reserve(static_cast<size_t>(subresources));
-		chunk_uncompressed_sizes.reserve(static_cast<size_t>(subresources));
-		uint64_t source_offset = 0;
-		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
-		const int mip = static_cast<int>(subresource % static_cast<uint64_t>(mip_count));
-		const DSTexMipLayout &layout = layouts[mip];
-		const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
-		if (source_mip_size > input_size || source_offset > input_size - source_mip_size) {
-			return ERR_INVALID_DATA;
-		}
-
-		PackedByteArray footprint = build_footprint(layout, source_offset);
-
-		uint64_t rows_per_chunk = layout.row_count;
-		if (chunk_target_bytes > 0 && layout.row_pitch > 0) {
-			rows_per_chunk = std::max<uint64_t>(1, chunk_target_bytes / layout.row_pitch);
+	auto rows_per_chunk_for = [&](const DSTexMipLayout &p_layout) -> uint64_t {
+		uint64_t rows_per_chunk = p_layout.row_count;
+		if (chunk_target_bytes > 0 && p_layout.row_pitch > 0) {
+			rows_per_chunk = std::max<uint64_t>(1, chunk_target_bytes / p_layout.row_pitch);
 			if (block_format) {
 				// A later TEXTURE_REGION box must land on 4x4 block rows, so a
 				// chunk boundary is a multiple of 4 rows. The final chunk of a
@@ -1473,86 +1464,165 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 					rows_per_chunk = 4;
 				}
 			}
-			if (rows_per_chunk >= layout.row_count) {
-				rows_per_chunk = layout.row_count;
+			if (rows_per_chunk >= p_layout.row_count) {
+				rows_per_chunk = p_layout.row_count;
 			}
 		}
+		return rows_per_chunk;
+	};
+	std::vector<std::vector<PackedByteArray>> chunk_payloads;
+	std::vector<std::vector<uint32_t>> chunk_uncompressed_sizes;
+	bool any_chunked = false;
+	uint64_t total_compressed_size = 0;
+	bool store_uncompressed = stored_format == DSCompressionFormat::NONE;
+	chunk_payloads.reserve(static_cast<size_t>(subresources));
+	chunk_uncompressed_sizes.reserve(static_cast<size_t>(subresources));
 
-		std::vector<PackedByteArray> chunks;
-		std::vector<uint32_t> chunk_sizes;
-		const uint64_t chunk_count = rows_per_chunk >= layout.row_count
-				? 1
-				: (layout.row_count + rows_per_chunk - 1) / rows_per_chunk;
-		chunks.reserve(static_cast<size_t>(chunk_count));
-		chunk_sizes.reserve(static_cast<size_t>(chunk_count));
-		if (chunk_count == 1) {
-			PackedByteArray compressed_mip = compressor->compress(footprint, p_compression_level);
-			if (compressed_mip.size() == 0 || compressed_mip.size() > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
-					total_compressed_size > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(compressed_mip.size())) {
-				UtilityFunctions::push_error("DSTex: Failed to compress texture mip.");
+	if (!store_uncompressed && stored_format == DSCompressionFormat::GDEFLATE) {
+		Ref<GDeflateCompressor> compressor;
+		compressor.instantiate();
+		uint64_t source_offset = 0;
+		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
+			const int mip = static_cast<int>(subresource % static_cast<uint64_t>(mip_count));
+			const DSTexMipLayout &layout = layouts[mip];
+			const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
+			if (source_mip_size > input_size || source_offset > input_size - source_mip_size) {
 				return ERR_INVALID_DATA;
 			}
-			chunks.push_back(compressed_mip);
-			chunk_sizes.push_back(static_cast<uint32_t>(layout.footprint_size));
-			total_compressed_size += static_cast<uint64_t>(compressed_mip.size());
-		} else {
-			any_chunked = true;
+
+			PackedByteArray footprint = build_footprint(layout, source_offset);
+			const uint64_t rows_per_chunk = rows_per_chunk_for(layout);
+			std::vector<PackedByteArray> chunks;
+			std::vector<uint32_t> chunk_sizes;
+			const uint64_t chunk_count = rows_per_chunk >= layout.row_count
+					? 1
+					: (layout.row_count + rows_per_chunk - 1) / rows_per_chunk;
+			chunks.reserve(static_cast<size_t>(chunk_count));
+			chunk_sizes.reserve(static_cast<size_t>(chunk_count));
+			if (chunk_count == 1) {
+				PackedByteArray compressed_mip = compressor->compress(footprint, p_compression_level);
+				if (compressed_mip.size() == 0 || compressed_mip.size() > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+						total_compressed_size > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(compressed_mip.size())) {
+					UtilityFunctions::push_error("DSTex: Failed to compress texture mip.");
+					return ERR_INVALID_DATA;
+				}
+				chunks.push_back(compressed_mip);
+				chunk_sizes.push_back(static_cast<uint32_t>(layout.footprint_size));
+				total_compressed_size += static_cast<uint64_t>(compressed_mip.size());
+			} else {
+				any_chunked = true;
+				for (uint64_t row = 0; row < layout.row_count; row += rows_per_chunk) {
+					const uint64_t rows = std::min(rows_per_chunk, layout.row_count - row);
+					const uint64_t chunk_bytes = rows * layout.row_pitch;
+					PackedByteArray slice;
+					slice.resize(static_cast<int64_t>(chunk_bytes));
+					memcpy(slice.ptrw(), footprint.ptr() + row * layout.row_pitch, static_cast<size_t>(chunk_bytes));
+					PackedByteArray compressed_chunk = compressor->compress(slice, p_compression_level);
+					if (compressed_chunk.size() == 0 || compressed_chunk.size() > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+							total_compressed_size > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(compressed_chunk.size()) ||
+							chunk_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+						UtilityFunctions::push_error("DSTex: Failed to compress texture chunk.");
+						return ERR_INVALID_DATA;
+					}
+					chunks.push_back(compressed_chunk);
+					chunk_sizes.push_back(static_cast<uint32_t>(chunk_bytes));
+					total_compressed_size += static_cast<uint64_t>(compressed_chunk.size());
+				}
+			}
+			chunk_payloads.push_back(std::move(chunks));
+			chunk_uncompressed_sizes.push_back(std::move(chunk_sizes));
+			source_offset += source_mip_size;
+		}
+		if (total_compressed_size >= total_footprint) {
+			store_uncompressed = true;
+		}
+	} else if (!store_uncompressed && stored_format == DSCompressionFormat::ZSTD) {
+#if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+		const int zstd_level = std::clamp(p_compression_level, 1, 19);
+		bool all_shrink = true;
+		uint64_t source_offset = 0;
+		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
+			const int mip = static_cast<int>(subresource % static_cast<uint64_t>(mip_count));
+			const DSTexMipLayout &layout = layouts[mip];
+			const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
+			if (source_mip_size > input_size || source_offset > input_size - source_mip_size) {
+				return ERR_INVALID_DATA;
+			}
+
+			PackedByteArray footprint = build_footprint(layout, source_offset);
+			const uint64_t rows_per_chunk = rows_per_chunk_for(layout);
+			std::vector<PackedByteArray> chunks;
+			std::vector<uint32_t> chunk_sizes;
+			const uint64_t chunk_count = rows_per_chunk >= layout.row_count
+					? 1
+					: (layout.row_count + rows_per_chunk - 1) / rows_per_chunk;
+			chunks.reserve(static_cast<size_t>(chunk_count));
+			chunk_sizes.reserve(static_cast<size_t>(chunk_count));
 			for (uint64_t row = 0; row < layout.row_count; row += rows_per_chunk) {
 				const uint64_t rows = std::min(rows_per_chunk, layout.row_count - row);
 				const uint64_t chunk_bytes = rows * layout.row_pitch;
 				PackedByteArray slice;
 				slice.resize(static_cast<int64_t>(chunk_bytes));
 				memcpy(slice.ptrw(), footprint.ptr() + row * layout.row_pitch, static_cast<size_t>(chunk_bytes));
-				PackedByteArray compressed_chunk = compressor->compress(slice, p_compression_level);
-				if (compressed_chunk.size() == 0 || compressed_chunk.size() > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
-						total_compressed_size > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(compressed_chunk.size()) ||
+				PackedByteArray frame;
+				const Error err = zstd_codec::compress(reinterpret_cast<const uint8_t *>(slice.ptr()),
+						static_cast<size_t>(slice.size()), zstd_level, frame);
+				if (err != OK || frame.size() <= 0 || frame.size() >= slice.size()) {
+					all_shrink = false;
+					break;
+				}
+				if (frame.size() > static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) ||
+						total_compressed_size > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(frame.size()) ||
 						chunk_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
 					UtilityFunctions::push_error("DSTex: Failed to compress texture chunk.");
 					return ERR_INVALID_DATA;
 				}
-				chunks.push_back(compressed_chunk);
+				chunks.push_back(std::move(frame));
 				chunk_sizes.push_back(static_cast<uint32_t>(chunk_bytes));
-				total_compressed_size += static_cast<uint64_t>(compressed_chunk.size());
+				total_compressed_size += static_cast<uint64_t>(chunks.back().size());
 			}
+			if (!all_shrink) {
+				break;
+			}
+			if (chunks.size() > 1) {
+				any_chunked = true;
+			}
+			chunk_payloads.push_back(std::move(chunks));
+			chunk_uncompressed_sizes.push_back(std::move(chunk_sizes));
+			source_offset += source_mip_size;
 		}
-		chunk_payloads.push_back(std::move(chunks));
-		chunk_uncompressed_sizes.push_back(std::move(chunk_sizes));
-		source_offset += source_mip_size;
+		if (all_shrink) {
+			stored_format = DSCompressionFormat::ZSTD;
+		} else {
+			store_uncompressed = true;
 		}
+#else
+		UtilityFunctions::push_warning("DSTex: This build has no Zstd encoder; storing uncompressed payload.");
+		store_uncompressed = true;
+#endif
 	}
 
-	// Compression is not a benefit when the caller disables it (p_compression_level <= 0)
-	// or when the codec expands the payload: shipping the GDeflate stream would cost more
-	// disk bytes AND still require a decompression at load. Store the footprint bytes
-	// verbatim instead. NONE has no representation in the v2 layout (v2 carries no codec
-	// field), so this decision forces the v3 header below. The payload is still split on
-	// the same row grid (a NONE chunk is just a raw row slice), so an uncompressed or
-	// incompressible texture keeps the request-size bound that chunking provides.
-	const bool store_uncompressed = (p_compression_level <= 0) || (total_compressed_size >= total_footprint);
+	// Compression is not a benefit when the caller disables it
+	// (p_compression_level <= 0), selects NONE, or when the codec expands the
+	// payload: shipping a compressed stream would cost more disk bytes AND
+	// still require a decompression at load. Store the footprint bytes verbatim
+	// instead. NONE/Zstd have no representation in the v2 layout (v2 carries no
+	// codec field), so this decision forces the v3 header below. The payload is
+	// still split on the same row grid (a NONE chunk is just a raw row slice),
+	// so an uncompressed or incompressible texture keeps the request-size bound
+	// that chunking provides.
 	if (store_uncompressed) {
+		stored_format = DSCompressionFormat::NONE;
 		chunk_payloads.clear();
-		chunk_payloads.reserve(static_cast<size_t>(subresources));
 		chunk_uncompressed_sizes.clear();
-		chunk_uncompressed_sizes.reserve(static_cast<size_t>(subresources));
 		any_chunked = false;
+		total_compressed_size = 0;
 		uint64_t raw_offset = 0;
 		for (uint64_t subresource = 0; subresource < subresources; ++subresource) {
 			const DSTexMipLayout &layout = layouts[subresource % static_cast<uint64_t>(mip_count)];
 			const uint64_t source_mip_size = input_is_footprint_aligned ? layout.footprint_size : layout.source_size;
 			const PackedByteArray footprint = build_footprint(layout, raw_offset);
-			uint64_t rows_per_chunk = layout.row_count;
-			if (chunk_target_bytes > 0 && layout.row_pitch > 0) {
-				rows_per_chunk = std::max<uint64_t>(1, chunk_target_bytes / layout.row_pitch);
-				if (block_format) {
-					rows_per_chunk -= rows_per_chunk % 4ULL;
-					if (rows_per_chunk == 0) {
-						rows_per_chunk = 4;
-					}
-				}
-				if (rows_per_chunk >= layout.row_count) {
-					rows_per_chunk = layout.row_count;
-				}
-			}
+			const uint64_t rows_per_chunk = rows_per_chunk_for(layout);
 			std::vector<PackedByteArray> chunks;
 			std::vector<uint32_t> chunk_sizes;
 			if (rows_per_chunk >= layout.row_count) {
@@ -1617,16 +1687,16 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 		v3_ext.reserved0 = 0;
 		needs_v3 = true;
 	}
-	if (store_uncompressed) {
-		// An uncompressed payload must be v3: v2 has no codec field, so a NONE
-		// decision written as v2 would read back as GDeflate.
+	if (stored_format != DSCompressionFormat::GDEFLATE) {
+		// NONE and Zstd must be v3: v2 has no codec field, so writing either
+		// as v2 would read back as GDeflate.
 		needs_v3 = true;
 	}
 	// A chunk table is a v3 construct, so chunking forces the v3 layout too.
 	needs_v3 = needs_v3 || any_chunked;
 	header.version = needs_v3 ? 3 : 2;
 	header.reserved = needs_v3
-			? (static_cast<uint64_t>(store_uncompressed ? DSCompressionFormat::NONE : DSCompressionFormat::GDEFLATE) |
+			? (static_cast<uint64_t>(stored_format) |
 					(any_chunked ? DSTEX_CAP_CHUNKED : 0) |
 					// An explicitly supplied depth marks the container as a
 					// 2D_ARRAY even when it has a single slice.
@@ -1824,7 +1894,7 @@ Error DSTex::write_to_file(const String &p_path, const PackedByteArray &p_raw_da
 
 Error DSTex::write_layered_to_file(const String &p_path, const TypedArray<PackedByteArray> &p_layer_data,
 		int p_width, int p_height, int p_format, int p_mip_count, int p_compression_level,
-		bool p_is_srgb, bool p_as_image_texture, int p_chunk_size_kb) {
+		bool p_is_srgb, bool p_as_image_texture, int p_chunk_size_kb, int p_compression_format) {
 	const int layer_count = p_layer_data.size();
 	// LightmapGI writes a 2D_ARRAY sidecar even when the scene fits on one
 	// atlas page. One layer is a valid explicit array container.
@@ -1865,7 +1935,8 @@ Error DSTex::write_layered_to_file(const String &p_path, const TypedArray<Packed
 	// write_to_file validates the packed chain, computes per-mip footprints and
 	// emits DSTEX_CAP_LAYERED when depth_or_layers > 1.
 	return write_to_file(p_path, packed, p_width, p_height, p_format, p_mip_count,
-			p_compression_level, p_is_srgb, p_as_image_texture, 0, 0, layer_count, p_chunk_size_kb);
+			p_compression_level, p_is_srgb, p_as_image_texture, 0, 0, layer_count, p_chunk_size_kb,
+			p_compression_format);
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
@@ -2634,10 +2705,6 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 
 	Ref<GDeflateDecompressor> decompressor;
 	decompressor.instantiate();
-	if (chunked && zstd_source) {
-		UtilityFunctions::push_error("DSTex: Chunked Zstd sources are not supported by repack: ", p_src_path);
-		return PackedByteArray();
-	}
 	struct SourceZstdGuard {
 		zstd_codec::DecodeContext *ctx = nullptr;
 		~SourceZstdGuard() {
@@ -2734,6 +2801,17 @@ PackedByteArray DSTex::repack_with_compression_to_buffer(const String &p_src_pat
 						return PackedByteArray();
 					}
 					chunk_bytes = c_comp.ptr();
+				} else if (zstd_source) {
+					c_dec.resize(c_uncomp_bytes);
+					const Error err = zstd_codec::decompress(source_zstd_guard.ctx, c_comp.ptr(),
+							static_cast<size_t>(c_comp.size()), c_dec.ptrw(), static_cast<size_t>(c_dec.size()),
+							static_cast<uint64_t>(c_uncomp_bytes), nullptr);
+					if (err != OK || c_dec.size() != c_uncomp_bytes) {
+						file->close();
+						UtilityFunctions::push_error("DSTex: Failed to decompress Zstd chunk during repack: ", p_src_path);
+						return PackedByteArray();
+					}
+					chunk_bytes = c_dec.ptr();
 				} else {
 					c_dec = decompressor->decompress(c_comp, static_cast<int>(c_uncomp_bytes));
 					if (c_dec.size() != c_uncomp_bytes) {

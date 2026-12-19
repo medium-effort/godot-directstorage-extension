@@ -1203,6 +1203,19 @@ func test_layered_importer_accepts_godot_vram_modes() -> void:
 	assert_eq(LayeredImporter._default_gdeflate_level(), 0)
 	ProjectSettings.set_setting(key, 1)
 	assert_eq(LayeredImporter._default_gdeflate_level(), 3)
+	ProjectSettings.set_setting(key, 2)
+	assert_eq(LayeredImporter._default_gdeflate_level(), 3)
+	assert_eq(IMPORTER.default_disk_compression(), 2)
+
+	var legacy_src := TEST_DIR.path_join("layered_legacy.png")
+	_write_text(legacy_src + ".import", "[params]\ncompression/gdeflate_level=7\n")
+	assert_eq(LayeredImporter._resolve_disk_compression(legacy_src, {"compression/gdeflate_level": 7}, 7), 1)
+	var legacy_raw := TEST_DIR.path_join("layered_legacy_raw.png")
+	_write_text(legacy_raw + ".import", "[params]\ncompression/gdeflate_level=0\n")
+	assert_eq(LayeredImporter._resolve_disk_compression(legacy_raw, {"compression/gdeflate_level": 0}, 0), 0)
+	var new_src := TEST_DIR.path_join("layered_new.png")
+	assert_eq(LayeredImporter._resolve_disk_compression(new_src, {}, 3), 2)
+	assert_eq(LayeredImporter._resolve_disk_compression(new_src, {"compression/disk_compression": 0}, 0), 0)
 	if had:
 		ProjectSettings.set_setting(key, prev)
 	else:

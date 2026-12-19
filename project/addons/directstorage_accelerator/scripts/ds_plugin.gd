@@ -848,7 +848,7 @@ func _register_import_profile() -> void:
 		"name": disk_compression_setting,
 		"type": TYPE_INT,
 		"hint": PROPERTY_HINT_ENUM,
-		"hint_string": "None,GDeflate",
+		"hint_string": MANIFEST.IMPORTER_SCRIPT.DISK_COMPRESSION_HINT_STRING,
 	})
 	ProjectSettings.set_as_basic(disk_compression_setting, true)
 

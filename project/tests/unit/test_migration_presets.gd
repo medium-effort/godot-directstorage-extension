@@ -671,6 +671,11 @@ func test_migration_defaults_match_importer_gdeflate_level() -> void:
 		str(CORE.DS_DEFAULTS.get("compression/gdeflate_level", "")),
 		str(IMPORTER.DEFAULT_GDEFLATE_LEVEL)
 	)
+	assert_eq(str(IMPORTER.DEFAULT_ZSTD_LEVEL), "3")
+	assert_eq(
+		str(CORE.DS_DEFAULTS.get("compression/zstd_level", "")),
+		str(IMPORTER.DEFAULT_ZSTD_LEVEL)
+	)
 	var mapped: Dictionary = CORE.map_texture_params({"compress/mode": "2"})[0]
 	assert_eq(
 		str(mapped.get("compression/gdeflate_level", "")),
@@ -701,6 +706,27 @@ func test_default_import_disk_compression_setting_applies_to_migration() -> void
 	ProjectSettings.set_setting(key, 1)
 	mapped = CORE.map_texture_params({"compress/mode": "2"})[0]
 	assert_eq(str(mapped.get("compression/disk_compression", "")), "1")
+
+	ProjectSettings.set_setting(key, 2)
+	mapped = CORE.map_texture_params({"compress/mode": "2"})[0]
+	assert_eq(str(mapped.get("compression/disk_compression", "")), "2")
+	assert_eq(str(mapped.get("compression/zstd_level", "")), str(IMPORTER.DEFAULT_ZSTD_LEVEL))
+	rewritten = CORE.rewrite_import(raw.to_utf8_buffer(), "adopt", mapped).get_string_from_utf8()
+	assert_true(rewritten.contains("compression/disk_compression=2"))
+	assert_true(rewritten.contains("compression/zstd_level=3"))
+
+	# Existing sidecars keep explicit stored codec/level values during upgrade;
+	# only a missing codec key inherits the project-wide default.
+	var stored := ConfigFile.new()
+	stored.set_value("params", "compression/disk_compression", "1")
+	stored.set_value("params", "compression/zstd_level", "7")
+	var kept: Dictionary = CORE._existing_ds_params(stored)
+	assert_eq(str(kept.get("compression/disk_compression", "")), "1")
+	assert_eq(str(kept.get("compression/zstd_level", "")), "7")
+	var missing := ConfigFile.new()
+	var inherited: Dictionary = CORE._existing_ds_params(missing)
+	assert_eq(str(inherited.get("compression/disk_compression", "")), "2")
+	assert_eq(str(inherited.get("compression/zstd_level", "")), str(IMPORTER.DEFAULT_ZSTD_LEVEL))
 	Helpers.restore_setting(key, had, prev)
 
 
