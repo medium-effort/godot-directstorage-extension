@@ -13,9 +13,11 @@ This document summarizes the measured benchmark results behind the headline clai
 | :--- | ---: | ---: | :---: | :--- |
 | **Up to 2.8x faster cold boots** | `2502.7 ms` (Stock Vanilla) | `879.7 ms` | **2.85x** | `arena_v2` Flow 1 True Cold Boot (`2.26x` vs. Tuned 16-Thread Vanilla at `1985.2 ms`) |
 | **Up to 5.2x faster texture streaming** | `368.9 MiB/s` (Stock Vanilla) | `1948.8 MiB/s` (`2063.7 MiB/s` DS Batch) | **5.28x** | `bistro_v2` Flow 1 Phase 2 Logical Throughput (`2.38x` vs. Tuned Vanilla at `819.7 MiB/s`) |
-| **Up to 1.8x smaller exported texture footprint** | `917.4 MiB` (S3TC `.ctex`) | `500.9 MiB` (`textures.dspkg`) | **1.83x** | `bistro_v2` `main` (274 textures; `zone_b` 137 textures: `485.3 -> 242.1 MiB`, `2.00x` smaller) |
+| **Up to 1.8x smaller exported texture footprint** | `917.4 MiB` (uncompressed S3TC `.ctex`) | `500.9 MiB` (`textures.dspkg`) | **1.83x** | `bistro_v2` `main` (274 textures; `zone_b` 137 textures: `485.3 -> 242.1 MiB`, `2.00x` smaller) |
 
-On `bistro_v2`, total cold boot drops from `2557.3 ms` to `1314.8 ms` (**1.95x** vs. Stock Vanilla, **2.21x** vs. Tuned Vanilla at `2901.1 ms`). On `arena_v2`, Phase 2 logical streaming reaches `1940.7 MiB/s` (`1964.8 MiB/s` DS Batch) vs. `554.3 MiB/s` Stock (**3.50x**) and `751.4 MiB/s` Tuned (**2.58x**), and exported texture footprint shrinks from `1337.7 MiB` to `758.6 MiB` (**1.76x** smaller).
+The `1.8x` footprint reduction applies to VRAM-compressed S3TC `.ctex` datasets (`arena_v2` and `bistro_v2`), not stock Godot Lossless WebP/PNG `.ctex` assets. See [Section 7](#7-scope-lossless-migration-caveat--benchmarking-your-game) for lossless migration behavior.
+
+On `bistro_v2`, total cold boot drops from `2557.3 ms` to `1314.8 ms` (**1.95x** vs. Stock Vanilla, **2.21x** vs. Tuned Vanilla at `2901.1 ms`). On `arena_v2`, Phase 2 logical streaming reaches `1940.7 MiB/s` (`1964.8 MiB/s` DS Batch) vs. `554.3 MiB/s` Stock (**3.50x**) and `751.4 MiB/s` Tuned (**2.58x**), and exported texture footprint shrinks from `1337.7 MiB` to `758.6 MiB` (**1.76x** smaller vs. uncompressed S3TC `.ctex`).
 
 ---
 
@@ -50,7 +52,7 @@ On `bistro_v2`, total cold boot drops from `2557.3 ms` to `1314.8 ms` (**1.95x**
 
 ## 3. Cold Boot & Size vs. Speed Comparison (Flow 1: OS Cache Purged)
 
-Track 1 uses uncompressed S3TC payloads (`0%` compression, equal disk size) to isolate pure I/O and transport differences. Track 2 compresses `.dspkg` payloads with GDeflate or Zstd (CPU Fallback Zstd).
+Track 1 uses uncompressed S3TC payloads (`0%` compression, equal disk size) to isolate pure I/O and transport differences. Track 2 compresses `.dspkg` payloads with GDeflate or Zstd (CPU Fallback Zstd). In both tables, the Vanilla `.ctex` baseline stores uncompressed S3TC blocks on disk; stock Godot Lossless WebP/PNG `.ctex` is a separate baseline not included in these datasets.
 
 ### `arena_v2` Cold Boot (5-Iteration Median)
 
@@ -174,6 +176,24 @@ Streams `zone_b` into a live orbiting 3D scene (`arena_v2` also runs a determini
 | Total Device VRAM Delta / Reclaimed (MiB) | +1979.5 MiB / -1394.7 MiB | +1398.6 MiB / -1340.6 MiB |
 
 `DSTextureCache.get_cached_count()` returns cleanly to `0` on both presets; Godot's `RenderingDevice` retains a baseline working-set pool after eviction.
+
+---
+
+## 7. Scope, Lossless Migration Caveat & Benchmarking Your Game
+
+### Lossless Migration Caveat
+
+The `arena_v2` and `bistro_v2` benchmarks measure **VRAM-compressed** S3TC/BPTC `.ctex` datasets against GDeflate `.dspkg`. Stock Godot **Lossless** `.ctex` is a different baseline: it uses image-oriented WebP lossless or PNG compression, whereas `VRAM Uncompressed` `.dstex` stores raw pixels plus GDeflate (`textures.dspkg` is a package container, not a second general-purpose image compressor).
+
+As a result, migrating Lossless textures to `VRAM Uncompressed` can increase net export size (shrinking the `.pck` by less than `textures.dspkg` grows) while also holding uncompressed pixels in VRAM and cache. Because of this tradeoff, medium Lossless textures stay skipped by default in the migration tool. See the [Migration Guide](migration-guide.md) for per-row override options and quality warnings.
+
+### Benchmarking Your Game
+
+When evaluating `dsgd` on your own project:
+
+1. **Measure boot milestones separately**: record **pre-script**, **menu-ready**, and **playable** individually. Do not collapse them into one "boot time" when a splash screen or main menu overlaps loading.
+2. **Isolate each delta**: compare **renderer** (Vulkan vs. D3D12), **extension drop-in** (`.ctex` vs. `.dstex` with existing `load()`), and **batched prewarm / sliced mount** (`DSGD.request_load()` / `DSPreloader` / `DSGD.mount_scene_async()`) as separate measurements.
+3. **Separate metrics**: report **disk/package size**, **resident VRAM**, **wall-clock load time**, and **frame spikes** during mount/reveal independently rather than extrapolating one from another.
 
 ---
 

@@ -56,6 +56,7 @@ Medium Godot Lossless textures (`compress/mode=0`, estimated footprint from 512 
 
 - Large Lossless textures (`>= 16 MiB`) still map automatically to **Migrate - VRAM Uncompressed** (`compression/mode=1`, `compression/high_quality=false`). Use the per-row **Action** override if a large Lossless texture should instead be compressed or skipped.
 - The per-row **Action** override remains the escape hatch for migrating a medium or small Lossless texture or choosing a different action: **Migrate - VRAM Compressed**, **Migrate - VRAM Uncompressed**, **Migrate - Normal Map**, or **Skip (Keep Texture2D)**.
+- **Package-size and VRAM caveat:** Stock Godot Lossless `.ctex` uses WebP lossless or PNG, whereas **Migrate - VRAM Uncompressed** stores raw pixels plus GDeflate (`textures.dspkg` is a container, not a second image compressor). Migrating Lossless textures to **VRAM Uncompressed** can increase both `textures.dspkg` / net export size and resident VRAM compared with stock `.ctex`; use it selectively when exact pixels plus the DirectStorage GPU prewarm path are required and VRAM/package headroom exists. See [Benchmarks](benchmarks.md#7-scope-lossless-migration-caveat--benchmarking-your-game) for dataset scope and lossless tradeoffs.
 
 ### Lossy conversion warning (explicit per-row overrides)
 
@@ -78,7 +79,7 @@ Representative validation measurements (observed examples, not universal thresho
 - Smooth gradient albedo under BC1: PSNR `35.7 dB`, SSIM `0.866`, visible banding/mottling and about `+12%` luma noise.
 - Alpha sprite under BC3: full RGBA PSNR `40.9 dB` was misleading because most pixels were transparent; visible-pixel RGB PSNR was `23.1 dB`, with about `6.5%` of visible pixels losing alpha and edge halos.
 
-The dialog does not compute PSNR/SSIM live for every row. Quality preview is an on-demand, asynchronous per-row follow-up; see the repository plan for the preview design.
+The dialog does not compute PSNR/SSIM live for every row. An on-demand, asynchronous per-row quality and size preview is planned as a future follow-up.
 
 Every eligible texture remains manually toggleable regardless of the active preset. Selecting or hovering a row updates the **Details** side panel with its recommendation, action, current format, warnings, path, and UID. See the [Minimum Integration Guide](minimum-improvement-guide.md) for how to switch scene loads to `DSPreloader` before using **Scene Prewarm**.
 
@@ -120,7 +121,9 @@ You can override any row's action before migrating by clicking its **Action** co
 - **Migrate - Normal Map** - linear color space (`compression/color_space=0`), `compress/normal_map=1`, `compress/channel_pack=1`. This action keeps the row's current destination compression target (`compression/mode` and `compression/high_quality`) where one is already set, such as after choosing VRAM Compressed or VRAM Uncompressed on that row.
 
 > [!IMPORTANT]
-> Godot's built-in `Texture2D` importer defaults `compress/normal_map` to `0` (**Detect**), whereas `directstorage_texture` only supports `0` (**Disabled**) and `1` (**Enabled**). Only textures explicitly set to **Enable** (`1`) in their original `.import` file are auto-detected as **Migrate - Normal Map**. If a normal map was left on **Detect**, switch its **Action** cell to **Migrate - Normal Map** before migrating.
+> Godot's built-in `Texture2D` importer defaults `compress/normal_map` to `0` (**Detect**), whereas `directstorage_texture` only supports `0` (**Disabled**) and `1` (**Enabled**). For **Detect** rows, the migration scanner auto-detects likely normal maps using material and `.gltf`/`.glb` `normal_texture` references, filename tokens (`normal`, `normals`, `normalmap`, `nrm`, `nrml`), pixel statistics, and sibling albedo checks. Confirmed and likely matches are mapped to **Migrate - Normal Map** with review markers and an explicit confirmation prompt before migration; uncertain or name-only matches are flagged for manual review. Always verify normal maps and adjust a row's **Action** cell if needed.
+
+**Default GDeflate level:** Newly adopted migration sidecars write `compression/gdeflate_level=3` (shared with the importer default). **Upgrade** and **Repair** preserve each sidecar's existing `gdeflate_level`. Changing this level affects import time and disk size, not per-byte runtime decode cost.
 
 ---
 

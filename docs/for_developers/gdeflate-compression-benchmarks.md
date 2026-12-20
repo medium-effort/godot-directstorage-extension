@@ -2,6 +2,9 @@
 
 This developer reference records the detailed `compression/gdeflate_level` (1–12) measurements behind the default level `3` in [`ds_importer.gd`](../../project/addons/directstorage_accelerator/scripts/ds_importer.gd).
 
+> [!NOTE]
+> **Scope:** These tables compare GDeflate levels 1-12 against uncompressed S3TC and raw RGBA8 GPU-ready payloads only, not against stock Godot Lossless WebP/PNG `.ctex`. Both `ds_importer.gd` and newly adopted migration sidecars default to level `3`, while existing sidecars preserve their stored level on Upgrade/Repair.
+
 `compression/gdeflate_level` is applied at import time only: it changes the stored `.dstex` / `.dspkg` bytes, not the runtime decompression cost, which is per-byte identical at every level.
 
 For a user-friendly summary of which level to choose, see [Texture Import & Compression](../import-and-compression.md#2-gdeflate-compression-level).

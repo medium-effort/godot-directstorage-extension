@@ -4,7 +4,7 @@
 ## dsgd
 ### Unofficial DirectStorage Binding for Godot 4
 
-#### Up to:<br/>2.8x faster cold boots · 5.2x faster texture streaming · 1.8x smaller exported texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
+#### Up to:<br/>2.8x faster cold boots · 5.2x faster texture streaming · 1.8x smaller 3D texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
 </div>
 <br/>
 
@@ -12,15 +12,15 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 
 > DirectStorage is a feature intended to allow games to make full use of high-speed storage (such as NVMe SSDs) that can can deliver multiple gigabytes a second of small (eg 64kb) data reads with minimal CPU overhead.
 
-`dsgd` brings DirectStorage direct-to-VRAM texture streaming to Godot 4 on Windows (D3D12), using GDeflate compression by default for a smaller disk and export footprint, with a transparent multi-threaded CPU fallback on Linux, macOS, and non-D3D12 Windows renderers.
+`dsgd` brings DirectStorage direct-to-VRAM texture streaming to Godot 4 on Windows (D3D12), using GDeflate compression by default for a smaller exported texture footprint than uncompressed VRAM-compressed `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller), with a transparent multi-threaded CPU fallback on Linux, macOS, and non-D3D12 Windows renderers.
 
 ## Features
 
 - **Hardware-Accelerated Texture Streaming**: Streams D3D12-aligned `.dstex` textures directly into VRAM on Windows D3D12 with minimal CPU overhead.
-- **GDeflate Texture Compression**: Uses Godot's import pipeline to encode `.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, and `.dds` textures into GDeflate-compressed `.dstex` payloads (instead of `.ctex`, leaving source files untouched) for a smaller footprint and fast decompression.
+- **GDeflate Texture Compression**: Uses Godot's import pipeline to encode `.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, and `.dds` textures into GDeflate-compressed `.dstex` payloads (instead of `.ctex`, leaving source files untouched) for a smaller footprint than uncompressed S3TC `.ctex` and fast GPU decompression. See the [Migration Guide](docs/migration-guide.md) and [Benchmarks](docs/benchmarks.md) for lossless `.ctex` tradeoffs.
 - **Automatic Export Packaging**: Packs `.dstex` assets into a single `textures.dspkg` archive for low-overhead DirectStorage offset streaming (with optional basic TOC encryption), and deploys DirectStorage DLLs and license notices beside exported binaries.
 - **Cross-Platform Software Fallback**: Runs the exact same `.dstex` and `.dspkg` assets on Linux, macOS, and non-D3D12 Windows via `SoftwareFallback` (multi-threaded CPU Zstd/GDeflate decompression).
-- **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes.
+- **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes. Drop-in alone primarily delivers the exported footprint reduction (for VRAM-compressed textures) and storage-bandwidth relief; cold-boot and level-load speedups require batched prewarming (`DSGD.request_load()`, `DSGD.prewarm()`, or `DSPreloader`) rather than per-texture synchronous `load()` calls.
 - **Async Texture Prewarming**: Provides `DSTextureCache` and `DSPreloader` for tagged, stutter-free background texture streaming and VRAM budget management.
 - **Texture Migration Tool**: Includes an editor dialog (**Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**) to batch-convert existing project textures to `.dstex`.
 - **LightmapGI Layered Streaming**: A `DirectStorage Texture2DArray` importer converts baked lightmap atlases into layered 2D_ARRAY `.dstex` assets that stream through DirectStorage. Re-bakes can restore the importer automatically, and existing `.ctexarray` sidecars can be migrated while keeping their slice grid and UID.
@@ -30,12 +30,12 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 `dsgd` is built primarily for **texture-heavy 3D desktop games** targeting Windows (D3D12) where loading or streaming hundreds of megabytes (or gigabytes) of VRAM textures is a measurable bottleneck.
 
 **Best fit:**
-- **Texture-heavy 3D games (PBR, high-res stylized, or large worlds)**: Projects shipping large S3TC/BPTC (`VRAM Compressed`) texture libraries that want faster cold boots, faster level swaps, and ~1.8x smaller exported texture footprints without switching to Basis Universal.
+- **Texture-heavy 3D games (PBR, high-res stylized, or large worlds)**: Projects shipping large S3TC/BPTC (`VRAM Compressed`) texture libraries that want faster cold boots, faster level swaps, and ~1.8x smaller exported texture footprints against uncompressed S3TC `.ctex` on the measured 3D datasets without switching to Basis Universal.
 - **Open-world and seamless zone-streaming games**: Games that stream textures during active gameplay and need paced background GPU uploads (`DSPreloader` + `DSTextureCache`) with much lower CPU overhead than multi-threaded CPU decompression.
 - **Cross-platform desktop games with a primary Windows D3D12 target**: Projects that want DirectStorage hardware acceleration on Windows while keeping the exact same asset pipeline running on Linux and macOS via `SoftwareFallback`.
 
 **Probably not worth it (use Godot's built-in `Texture2D` importer instead):**
-- **Pure 2D, pixel-art, or UI-heavy games**: Godot's built-in importer already supports Lossless/Lossy PNG and WebP `.ctex` compression (which is usually smaller for 2D art) and avoids `.dstex` GPU padding and compatibility caveats.
+- **Pure 2D, pixel-art, or UI-heavy games**: Godot's built-in importer already supports Lossless/Lossy PNG and WebP `.ctex` compression (which is usually smaller for 2D art and can also be smaller than raw+GDeflate `.dstex` for medium lossless assets in 3D projects) and avoids `.dstex` GPU padding and compatibility caveats. Choose `VRAM Uncompressed` `.dstex` only when you need exact pixels plus the DirectStorage GPU prewarm path and have VRAM and package-size headroom, not for disk savings.
 - **Lightweight or low-asset 3D games**: If your project only ships tens of megabytes of textures, load times are already short enough that adding a separate `textures.dspkg` archive, D3D12 requirement, and runtime DLL deployment brings little practical gain. Even for disk size, GDeflate/Zstd mainly shrink large `VRAM Compressed` S3TC/BPTC or large uncompressed RGBA8 textures; savings on small textures are minimal.
 - **Geometry- or shader-bound scenes**: `dsgd` accelerates texture I/O and upload, not `.res` mesh loading, node instantiation, or PSO/shader compilation.
 - **Non-D3D12, mobile, or web projects**: DirectStorage hardware DMA only runs on Windows D3D12 (x64); mobile and web are unsupported. Embed PCK exports are supported on desktop, but `textures.dspkg` must stay a standalone file beside the executable (embedding the archive inside the PCK disables DirectStorage DMA).
@@ -46,8 +46,8 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 | :--- | :--- | :--- | :--- |
 | Windows 10/11 | `x86_64` | DirectStorage + GPU GDeflate (D3D12) | BypassIO on NVMe + NTFS; standard I/O on other local volumes. Falls back to `SoftwareFallback` on non-D3D12 renderers. |
 | Windows 10/11 | `arm64` | DirectStorage + GPU GDeflate (D3D12) | Supported but hardware-untested: native ARM64 builds, per-architecture runtime DLL staging, and D3D12/Win32DirectStorage backend initialization are CI-smoked under WARP. GPU GDeflate decompression and real NVMe/BypassIO behavior have not been verified on ARM64 hardware; `SoftwareFallback` remains available on non-D3D12 renderers. |
-| Linux | `x86_64` | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs. |
-| macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs. |
+| Linux | `x86_64` | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs than uncompressed texture payloads (not guaranteed smaller than stock Lossless WebP/PNG `.ctex`). |
+| macOS | Universal (`x86_64`, `arm64`) | `SoftwareFallback` (CPU Zstd / GDeflate) | Recompresses texture payloads in `.dspkg` to Zstd by default for fast CPU decompression and smaller installs than uncompressed texture payloads (not guaranteed smaller than stock Lossless WebP/PNG `.ctex`). |
 
 Requires **Godot 4.7** (tested on Godot 4.7.2).
 
@@ -63,6 +63,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 - [Migration Guide](docs/migration-guide.md) - Batch-converting existing project textures to `.dstex` and rolling back
 - [Texture Import & Compression](docs/import-and-compression.md) - `.dstex` workflow, NPOT sizing, GDeflate level guidance, and chunked payloads
 - [Runtime Streaming, Prewarm & Caching](docs/runtime-streaming-and-prewarm.md) - GPU/CPU fallback, volume I/O, `DSPreloader` streaming, `DSTextureCache` ownership, stall diagnostics, and Runtime API
+- [DSGD Facade Guide](docs/dsgd-facade-guide.md) - Advanced / all-in `DSGD.*` API replacing Godot's `load_threaded_*`, async scene loading, `add_child()`, and cache residency controls
 - [Scene Mounting & Progressive Attach](docs/scene-mounting-and-progressive-attach.md) - Designing game scenes for frame-budgeted mounting, deferred-call ordering, `current_scene` handoff, and safe shell teardown
 - [Diagnostics, Profiling & Benchmarking](docs/diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` capability/loader diagnostics, `DSRuntime` slice telemetry, and mode-switching
 - [Benchmarks & Performance Analysis](docs/benchmarks.md) - Full cold-boot, background-streaming, and footprint breakdown for `arena_v2` and `bistro`

@@ -35,6 +35,8 @@ As a rule of thumb:
 
 For full per-asset measurement tables and timings, see [GDeflate Compression Level Benchmarks](for_developers/gdeflate-compression-benchmarks.md).
 
+**Size expectations:** GDeflate compression ratios are content-dependent and measured against raw GPU-ready payloads (S3TC/BPTC blocks or raw RGBA8). Stock Godot Lossless `.ctex` uses WebP lossless or PNG and can be smaller on disk than `VRAM Uncompressed` raw+GDeflate `.dstex`; GDeflate is chosen for fast DirectStorage GPU decompression rather than maximum lossless image compression. Newly adopted migration sidecars share the importer's default `compression/gdeflate_level = 3`, while existing sidecars preserve their stored level on Upgrade/Repair.
+
 ### Export-Time Zstd Recompression
 
 On export, `dsgd_extension/export_texture_compression` can recompress `.dspkg` payloads to **Zstd 1.5.7** (`2 = Recompress to Zstd`, the default on Linux and macOS) or GDeflate/Uncompressed (`0 = Keep Source` by default on Windows), tuned by `dsgd_extension/texture_recompress_level` (`1-19`, default `3`; clamped to `12` for GDeflate). Zstd is decoded on CPU via `SoftwareFallback` and `DSResourceFormatLoader`, while Windows DirectStorage GPU decompression uses GDeflate or uncompressed payloads.

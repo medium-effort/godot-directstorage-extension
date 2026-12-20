@@ -191,5 +191,6 @@ Options passed to `DSGD.mount_scene_async()` are resolved into a detached, clamp
 ## Related Documentation
 
 - [Runtime Streaming, Prewarm & Caching](runtime-streaming-and-prewarm.md)
+- [DSGD Facade Guide](dsgd-facade-guide.md)
 - [`DSGD.mount_scene_async()`](../project/addons/directstorage_accelerator/scripts/dsgd.gd)
 - [`DSSceneSlicer` class reference](../project/addons/directstorage_accelerator/doc_classes/DSSceneSlicer.xml)

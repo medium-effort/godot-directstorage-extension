@@ -43,11 +43,11 @@ Three presets are provided in the Import dock:
 
 - **`compression/disk_compression`** (`int`, default: `1`)
 
-  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems.
+  Selects the on-disk / DirectStorage stream compression codec applied to the GPU-ready payload in `.dstex`: **None (`0`)** stores the raw 256-byte-pitch-aligned footprint verbatim (`DSCompressionFormat::NONE`, v3 header) with zero runtime decompression cost; **GDeflate (`1`)** compresses each mip or chunk with Microsoft GDeflate for smaller disk footprints than uncompressed payloads / uncompressed S3TC `.ctex` (stock Lossless WebP/PNG `.ctex` can be smaller) and hardware-accelerated GPU decompression on DirectStorage-capable Windows systems.
 
 - **`compression/gdeflate_level`** (`int`, default: `3`)
 
-  Microsoft GDeflate compression level (`1`–`12`). Defaults to `3`, which is close to free in encode time and captures a meaningful share of the reduction (~1–2% on block-compressed payloads, ~6–27% on uncompressed payloads). Higher values shrink files at the cost of slower import times, steeply so from `9` upward. Runtime decompression cost is per-byte identical at every level.
+  Microsoft GDeflate compression level (`1`–`12`). Defaults to `3`, which is close to free in encode time and captures a meaningful share of the reduction (~1–2% on block-compressed payloads, ~6–27% on uncompressed payloads). Higher values shrink files at the cost of slower import times, steeply so from `9` upward. Runtime decompression cost is per-byte identical at every level. Newly adopted migration sidecars also default to level `3`, while upgraded/repaired sidecars preserve their stored level.
 
 - **`compression/chunk_size_kb`** (`int`, default: `8192`)
 
@@ -71,7 +71,7 @@ Three presets are provided in the Import dock:
 
 - **`compression/mode`** (`int`, default: `0`)
 
-  **VRAM Compressed (`0`)**: compresses mipmaps using S3TC (BC1/BC3/BC4/BC5) or, with `compression/high_quality`, BPTC (BC7) prior to GDeflate compression. Reduces VRAM consumption and optimizes streaming bandwidth (recommended for 3D textures). **VRAM Uncompressed (`1`)**: retains raw pixel data (e.g. RGBA8) with mipmaps, compressed only on disk with lossless GDeflate. Preserves pixel fidelity with zero block artifacts (pixel art, crisp UI, LUTs) at higher runtime memory cost.
+  **VRAM Compressed (`0`)**: compresses mipmaps using S3TC (BC1/BC3/BC4/BC5) or, with `compression/high_quality`, BPTC (BC7) prior to GDeflate compression. Reduces VRAM consumption and optimizes streaming bandwidth (recommended for 3D textures). **VRAM Uncompressed (`1`)**: retains raw pixel data (e.g. RGBA8) with mipmaps, compressed only on disk with lossless GDeflate. Preserves pixel fidelity with zero block artifacts (pixel art, crisp UI, LUTs) at higher runtime memory cost, and typically a larger disk/export footprint than stock Lossless WebP/PNG `.ctex` (because raw pixels + GDeflate prioritize fast GPU decompression over maximum lossless image compression).
 
 - **`mipmaps/generate`** (`bool`, default: `true`)
 
@@ -107,7 +107,7 @@ Three presets are provided in the Import dock:
 
 - **`compatibility/as_image_texture`** (`bool`, default: `false`)
 
-  Forces the texture to load into CPU memory as an `ImageTexture` even when GPU streaming prewarm (`DSPreloader.prewarm_gpu_async`) is active. Standard `ResourceLoader` loads and CPU prewarm (`DSPreloader.prewarm_async`) already create `ImageTexture`s automatically. Enable this when using D3D12 GPU prewarm on assets that need CPU pixel access (`Light3D.light_projector`, `Decal` textures, `Texture2D.get_image()`), or when `Texture2D.get_width()` must report the exact authoring size for non-multiple-of-4 sources (the GPU path wraps the 4-pixel-aligned padded size in `Texture2DRD`). Note: uncompressed and float formats (`R8`, `RG8`, `RGB8`, `R16*`, float formats) and single-slice 2D_ARRAY containers always prewarm into `ImageTexture`; color formats with sRGB counterparts (`BC1`, `BC2`, `BC3`, `BC7`, `RGBA8`/`BGRA8`), linear block formats (`BC4`, `BC5`), and `BC6H` on either a 2D texture or a layered multi-slice 2D_ARRAY (HDR lightmap atlases) use the GPU path.
+  Forces the texture to load into CPU memory as an `ImageTexture` even when GPU streaming prewarm (`DSPreloader.prewarm_gpu_async`) is active. On Windows D3D12 (default `Safe` thread model), main-thread `.dspkg` `ResourceLoader.load()` calls also take the GPU `Texture2DRD` path, whereas off-render-thread `ResourceLoader.load_threaded_request()` loads (without prior prewarm) and CPU prewarm (`DSPreloader.prewarm_async()`) create `ImageTexture`s automatically. Enable this when using D3D12 GPU prewarm on assets that need CPU pixel access (`Light3D.light_projector`, `Decal` textures, `Texture2D.get_image()`), or when `Texture2D.get_width()` must report the exact authoring size for non-multiple-of-4 sources (the GPU path wraps the 4-pixel-aligned padded size in `Texture2DRD`). Note: uncompressed and float formats (`R8`, `RG8`, `RGB8`, `R16*`, float formats) and single-slice 2D_ARRAY containers always prewarm into `ImageTexture`; color formats with sRGB counterparts (`BC1`, `BC2`, `BC3`, `BC7`, `RGBA8`/`BGRA8`), linear block formats (`BC4`, `BC5`), and `BC6H` on either a 2D texture or a layered multi-slice 2D_ARRAY (HDR lightmap atlases) use the GPU path.
 
 > **Automatic Scene Compatibility Check**: When you open a scene in the Godot editor, the plugin scans `Light3D.light_projector` and `Decal` nodes and prints a yellow Output warning naming any textures bound to `Texture2DRD` that should be re-imported with `compatibility/as_image_texture`.
 
