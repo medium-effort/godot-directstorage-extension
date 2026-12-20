@@ -1114,6 +1114,8 @@ void DSPkg::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_repack_uncompressed"), &DSPkg::is_repack_uncompressed);
 	ClassDB::bind_method(D_METHOD("set_repack_compression_format", "format", "level"), &DSPkg::set_repack_compression_format, DEFVAL(3));
 	ClassDB::bind_method(D_METHOD("get_repack_compression_format"), &DSPkg::get_repack_compression_format);
+	ClassDB::bind_method(D_METHOD("set_repack_chunked", "enabled"), &DSPkg::set_repack_chunked);
+	ClassDB::bind_method(D_METHOD("is_repack_chunked"), &DSPkg::is_repack_chunked);
 	ClassDB::bind_method(D_METHOD("add_texture", "resource_path", "dstex_path", "mip_metadata"), &DSPkg::add_texture, DEFVAL(Dictionary()));
 	ClassDB::bind_method(D_METHOD("set_scene_dependencies", "scene_path", "dependencies"), &DSPkg::set_scene_dependencies);
 	ClassDB::bind_method(D_METHOD("set_prewarm_sequence", "scene_path", "ordered_paths", "boot_count"), &DSPkg::set_prewarm_sequence);
@@ -1160,6 +1162,7 @@ Error DSPkg::create(const String &p_output_path, uint64_t p_archive_fingerprint)
 	repack_uncompressed = false;
 	repack_target = -1;
 	repack_level = 3;
+	repack_zstd_chunked = false;
 	staging_entries.clear();
 	staged_scene_deps.clear();
 	staged_prewarm_sequences.clear();
@@ -1534,6 +1537,18 @@ int DSPkg::get_repack_compression_format() const {
 	return repack_target;
 }
 
+void DSPkg::set_repack_chunked(bool p_enabled) {
+	if (!is_building) {
+		UtilityFunctions::push_error("DSPkg: Not in building state. Call create() first.");
+		return;
+	}
+	repack_zstd_chunked = p_enabled;
+}
+
+bool DSPkg::is_repack_chunked() const {
+	return repack_zstd_chunked;
+}
+
 Error DSPkg::add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata) {
 	if (!is_building) {
 		UtilityFunctions::push_error("DSPkg: Not in building state. Call create() first.");
@@ -1864,9 +1879,9 @@ Error DSPkg::finalize() {
 	// spread over Godot's pool with the codec-agnostic dsgd_parallel_for helper.
 	std::vector<std::vector<PackedByteArray>> repack_frames(count);
 	std::vector<int> repack_formats(count, repack_target);
-	// Repacked chunks are stored flat across all mips (including single-chunk mips)
-	// in repack_frames[i] when the output is chunked. chunked output is emitted
-	// only when at least one mip has more than one chunk.
+	// Chunked Zstd repack output stores frames flat across all mips (including
+	// single-chunk mips) in repack_frames[i]. Chunked output is emitted only when
+	// repack_zstd_chunked is enabled and at least one mip has more than one chunk.
 	std::vector<uint8_t> repack_chunked(count, 0);
 	std::vector<PackedInt32Array> repack_mip_chunk_counts(count);
 	std::vector<PackedInt32Array> repack_chunk_uncompressed_sizes(count);
@@ -1899,9 +1914,10 @@ Error DSPkg::finalize() {
 			if (repack_target == static_cast<int>(DSCompressionFormat::ZSTD)) {
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 				// Zstd repacks always decode the source (chunked or not) to mip
-				// footprints and re-chunk to ~256 KiB row-aligned frames. The
-				// importer's chunk size is a storage unit, not the GPU request
-				// granularity for Zstd.
+				// footprints. By default each mip becomes one independent Zstd
+				// frame (non-chunked, fastest for CPU decoding); opt-in chunking
+				// re-splits mips into ~256 KiB row-aligned frames for future GPU
+				// Zstd uploads.
 				const int64_t subresources = static_cast<int64_t>(entry.subresource_count);
 				if (entry.source_mip_offsets.size() != subresources ||
 						entry.source_mip_sizes.size() != subresources ||
@@ -2041,6 +2057,29 @@ Error DSPkg::finalize() {
 				if (entry.chunked && (chunk_cursor != entry.source_chunk_compressed_sizes.size() ||
 						chunk_cursor != entry.source_chunk_uncompressed_sizes.size())) {
 					set_error(ERR_INVALID_DATA, "DSPkg: Chunk table does not match the staged source for Zstd repack: " + entry.dstex_path);
+					return;
+				}
+				if (!repack_zstd_chunked) {
+					std::vector<PackedByteArray> frames;
+					frames.reserve(static_cast<size_t>(subresources));
+					bool all_shrink = true;
+					for (int64_t m = 0; m < subresources; ++m) {
+						const uint64_t bytes = static_cast<uint64_t>(footprints[m].size());
+						PackedByteArray frame;
+						const Error err = zstd_codec::compress(footprints[m].ptr(), static_cast<size_t>(bytes),
+								repack_level, frame);
+						if (err != OK || frame.size() <= 0 || static_cast<uint64_t>(frame.size()) >= bytes) {
+							all_shrink = false;
+							break;
+						}
+						frames.push_back(std::move(frame));
+					}
+					if (all_shrink) {
+						repack_frames[i] = std::move(frames);
+						repack_formats[i] = static_cast<int>(DSCompressionFormat::ZSTD);
+					} else {
+						repack_formats[i] = static_cast<int>(DSCompressionFormat::NONE);
+					}
 					return;
 				}
 				PackedInt32Array mip_counts;
@@ -3145,6 +3184,63 @@ Error DSPkg::finalize() {
 		}
 		return true;
 	};
+	// Streams one repacked non-chunked NONE fallback mip straight to the output.
+	// Non-chunked sources decompress from their contiguous mip slice; chunked
+	// sources decompress each source chunk in order and concatenate the decoded
+	// row bands, without materializing the whole footprint in memory.
+	auto stream_decompressed_mip = [&](FileAccess *p_source, const DSPkgStagedEntry &p_item,
+			uint32_t p_mip, int64_t &r_chunk_cursor) -> bool {
+		if (p_mip >= static_cast<uint32_t>(p_item.mip_uncompressed_sizes.size())) {
+			UtilityFunctions::push_error("DSPkg: Missing mip metadata during repack fallback.");
+			return false;
+		}
+		const uint64_t expected_uncompressed =
+				static_cast<uint64_t>(static_cast<uint32_t>(p_item.mip_uncompressed_sizes[p_mip]));
+		const int32_t chunk_count = p_item.chunked && static_cast<int64_t>(p_mip) < p_item.mip_chunk_counts.size()
+				? p_item.mip_chunk_counts[p_mip]
+				: 1;
+		if (chunk_count <= 1) {
+			if (p_mip >= static_cast<uint32_t>(p_item.source_mip_offsets.size()) ||
+					p_mip >= static_cast<uint32_t>(p_item.source_mip_sizes.size())) {
+				UtilityFunctions::push_error("DSPkg: Missing source mip table during repack fallback.");
+				return false;
+			}
+			const uint64_t mip_size = static_cast<uint64_t>(static_cast<uint32_t>(p_item.source_mip_sizes[p_mip]));
+			return stream_decompressed_range(p_source, p_item.compression_format,
+					static_cast<uint64_t>(p_item.source_mip_offsets[p_mip]), mip_size, expected_uncompressed);
+		}
+		uint64_t written = 0;
+		for (int32_t c = 0; c < chunk_count; ++c) {
+			if (r_chunk_cursor >= p_item.source_chunk_offsets.size() ||
+					r_chunk_cursor >= p_item.source_chunk_compressed_sizes.size() ||
+					r_chunk_cursor >= p_item.source_chunk_uncompressed_sizes.size()) {
+				UtilityFunctions::push_error("DSPkg: Chunk table does not match the staged source during repack fallback.");
+				return false;
+			}
+			const int64_t chunk_offset = p_item.source_chunk_offsets[r_chunk_cursor];
+			const uint64_t chunk_compressed =
+					static_cast<uint64_t>(static_cast<uint32_t>(p_item.source_chunk_compressed_sizes[r_chunk_cursor]));
+			const uint64_t chunk_uncompressed =
+					static_cast<uint64_t>(static_cast<uint32_t>(p_item.source_chunk_uncompressed_sizes[r_chunk_cursor]));
+			if (chunk_offset < 0 || chunk_compressed == 0 || chunk_uncompressed == 0 ||
+					written > expected_uncompressed ||
+					chunk_uncompressed > expected_uncompressed - written) {
+				UtilityFunctions::push_error("DSPkg: Invalid chunk size during repack fallback.");
+				return false;
+			}
+			if (!stream_decompressed_range(p_source, p_item.compression_format,
+						static_cast<uint64_t>(chunk_offset), chunk_compressed, chunk_uncompressed)) {
+				return false;
+			}
+			written += chunk_uncompressed;
+			++r_chunk_cursor;
+		}
+		if (written != expected_uncompressed) {
+			UtilityFunctions::push_error("DSPkg: Chunk table uncompressed total does not match the mip footprint.");
+			return false;
+		}
+		return true;
+	};
 
 	// Opt-in source consumption. Aliases can share one .dstex, so count the
 	// canonical writes per simplified path and unlink only after the last one
@@ -3341,6 +3437,51 @@ Error DSPkg::finalize() {
 					file->close();
 					return ERR_INVALID_PARAMETER;
 				}
+			}
+		} else if (repack_entry && !uses_stored_frames(i) && item.chunked) {
+			// Non-chunked NONE fallback from a chunked source: stream one
+			// decompressed footprint per mip with 512-byte mip starts, matching
+			// the non-chunked TOC layout.
+			int64_t chunk_cursor = 0;
+			for (uint32_t mip = 0; mip < mips; ++mip) {
+				if (mip > 0) {
+					uint64_t aligned_mip_offset = 0;
+					if (!align_up(payload_offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, aligned_mip_offset)) {
+						UtilityFunctions::push_error("DSPkg: Payload mip file offset alignment overflow.");
+						source->close();
+						file->close();
+						return ERR_INVALID_PARAMETER;
+					}
+					if (!write_zero_padding(payload_offset, aligned_mip_offset)) {
+						write_failed = true;
+						source->close();
+						return fail_write("payload");
+					}
+					payload_offset = aligned_mip_offset;
+				}
+				if (!stream_decompressed_mip(source.ptr(), item, mip, chunk_cursor)) {
+					source->close();
+					if (write_failed) {
+						return fail_write("payload");
+					}
+					file->close();
+					return ERR_FILE_CORRUPT;
+				}
+				const uint64_t out_size =
+						static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip]));
+				if (!checked_add(payload_offset, out_size, payload_offset)) {
+					UtilityFunctions::push_error("DSPkg: Payload file offset overflow.");
+					source->close();
+					file->close();
+					return ERR_INVALID_PARAMETER;
+				}
+			}
+			if (item.chunked && (chunk_cursor != item.source_chunk_compressed_sizes.size() ||
+					chunk_cursor != item.source_chunk_uncompressed_sizes.size())) {
+				UtilityFunctions::push_error("DSPkg: Chunk table does not match the staged source during repack fallback.");
+				source->close();
+				file->close();
+				return ERR_INVALID_DATA;
 			}
 		} else if (item.chunked) {
 			// Mirror add_texture's chunk span: 512-aligned mip starts, 8-aligned

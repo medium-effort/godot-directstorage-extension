@@ -6,7 +6,7 @@
 	<description>
 		[DSPkg] packages existing [code].dstex[/code] files into a [code].dspkg[/code] archive without recompressing their payloads. Supports version 1, version 2, version 3, and version 4 archives. Version 2 archives store per-entry GPU mip metadata ([code]DSPkgMipEntry[/code]), enabling direct GPU streaming and hardware decompression from package files into VRAM. Version 3 archives store 32-bit per-entry flags ([code]flags[/code]), preserving [code]is_srgb[/code] and [code]as_image_texture[/code] attributes across archive roundtrips. Version 4 archives support table-of-contents (TOC) structure encryption and Poly1305 authentication.
 		Encrypted archives carry their key as the PCK entry [code]res://.dspkg/toc.key[/code]: 48 bytes made of a 16-byte derived magic followed by the 32-byte key. [method open] reads and validates that entry itself, so a shipped game does not need to install a key. [method set_global_encryption_key] exists for editor previews and test tooling; it is not part of the shipped runtime path.
-		Every build of this extension exposes all 20 [DSPkg] bindings, in the editor, in debug, and in release; no build strips the archive builder or the key helpers. Both GDeflate codec classes are registered in every build as well.
+		Every build of this extension exposes the full [DSPkg] binding surface, in the editor, in debug, and in release; no build strips the archive builder or the key helpers. Both GDeflate codec classes are registered in every build as well.
 		Use [method create], [method add_texture], and [method finalize] to build an archive. Use [method open] and the reader methods to inspect or extract entry data. The resource loader also uses [code]res://textures.dspkg[/code] for bundled texture lookups.
 	</description>
 	<tutorials>
@@ -17,7 +17,7 @@
 			<param index="0" name="resource_path" type="String" />
 			<param index="1" name="dstex_path" type="String" />
 			<param index="2" name="mip_metadata" type="Dictionary" default="{}" />
-			<description>Adds an existing [code].dstex[/code] file to an archive currently being built. [param mip_metadata] can provide per-mip footprint metadata ([code]mip_sizes[/code], [code]mip_uncompressed_sizes[/code], [code]mip_row_pitches[/code]) for GPU mip metadata archive generation; if empty, metadata is read automatically from the source [code].dstex[/code] file. Call [method create] first. Only the file's header and mip table are read here; the payload stays on disk and is streamed by [method finalize], which re-stats the file and aborts if it changed in between. Version 3 sources are accepted when they carry inline GDeflate payloads (their logical dimensions are staged for the v5 entry extension); version 3 Zstd/GACL/chunked payloads are refused. Returns [constant OK] on success, [constant ERR_UNCONFIGURED] if not building, [constant ERR_CANT_OPEN] if [param dstex_path] cannot be opened or its header cannot be read, [constant ERR_UNAVAILABLE] if a version 3 source uses payload features the v4 archive cannot represent, or [constant ERR_INVALID_DATA] if the file's mip table does not match its declared mip count, if [param mip_metadata] contradicts the file's mip sizes, or if a size total overflows.</description>
+			<description>Adds an existing [code].dstex[/code] file to an archive currently being built. [param mip_metadata] can provide per-mip footprint metadata ([code]mip_sizes[/code], [code]mip_uncompressed_sizes[/code], [code]mip_row_pitches[/code]) for GPU mip metadata archive generation; if empty, metadata is read automatically from the source [code].dstex[/code] file. Call [method create] first. Only the file's header and mip table are read here; the payload stays on disk and is streamed by [method finalize], which re-stats the file and aborts if it changed in between. Version 3 sources are accepted when they carry a valid per-entry codec (their logical dimensions are staged for the v5 entry extension), including chunked payloads; version 3 GACL-transform payloads are refused. Returns [constant OK] on success, [constant ERR_UNCONFIGURED] if not building, [constant ERR_CANT_OPEN] if [param dstex_path] cannot be opened or its header cannot be read, [constant ERR_UNAVAILABLE] if a version 3 source uses payload features the v4 archive cannot represent, or [constant ERR_INVALID_DATA] if the file's mip table does not match its declared mip count, if [param mip_metadata] contradicts the file's mip sizes, or if a size total overflows.</description>
 		</method>
 		<method name="compute_key_id" qualifiers="static">
 			<return type="String" />
@@ -85,6 +85,10 @@
 			<return type="bool" />
 			<description>Returns whether identical-source payload deduplication is enabled for the archive builder.</description>
 		</method>
+		<method name="is_repack_chunked" qualifiers="const">
+			<return type="bool" />
+			<description>Returns whether chunked Zstd repacking is enabled for [method finalize]. Defaults to [code]false[/code], which emits one Zstd frame per mip.</description>
+		</method>
 		<method name="is_repack_uncompressed" qualifiers="const">
 			<return type="bool" />
 			<description>Returns whether [method finalize] repacks GDeflate-compressed [code].dstex[/code] payloads into uncompressed [code]NONE[/code] entries.</description>
@@ -150,6 +154,11 @@
 			<param index="0" name="enabled" type="bool" />
 			<description>Enables or disables deduplicating identical [code].dstex[/code] payloads across alias entries (such as a source [code].png[/code] path and its imported [code].dstex[/code] path) during [method finalize]. Must be called while building an archive.</description>
 		</method>
+		<method name="set_repack_chunked">
+			<return type="void" />
+			<param index="0" name="enabled" type="bool" />
+			<description>Enables or disables chunked Zstd repacking during [method finalize]. When [code]false[/code] (default), each mip is emitted as one independent Zstd frame without a chunk table, which is faster for CPU decoding. When [code]true[/code], each mip is split into row-aligned chunks of about 256 KiB with one independent Zstd frame per chunk for future GPU Zstd uploads. Only affects the Zstd repack target. Must be called while building an archive.</description>
+		</method>
 		<method name="set_repack_uncompressed">
 			<return type="void" />
 			<param index="0" name="enabled" type="bool" />
@@ -159,7 +168,7 @@
 			<return type="int" />
 			<param index="0" name="format" type="int" />
 			<param index="1" name="level" type="int" default="3" />
-			<description>Sets the export-time repack codec: 0 = NONE, 1 = keep the GDeflate source, 2 = Zstd. Zstd entries are emitted as v5 with the Zstd capability bit; an entry whose frames do not shrink falls back to NONE. Chunked sources are not supported by Zstd repack yet. Requires an editor/debug build for encoding. Returns [constant ERR_UNCONFIGURED] when not building, [constant ERR_INVALID_PARAMETER] for an unsupported format, and [constant ERR_UNAVAILABLE] when no Zstd encoder is compiled in.</description>
+			<description>Sets the export-time repack codec: 0 = NONE, 1 = keep the GDeflate source, 2 = Zstd. Zstd entries are emitted as v5 with the Zstd capability bit; an entry whose frames do not shrink falls back to NONE. By default each mip is emitted as one Zstd frame (non-chunked); use [method set_repack_chunked] to opt into row-aligned ~256 KiB chunks. Requires an editor/debug build for encoding. Returns [constant ERR_UNCONFIGURED] when not building, [constant ERR_INVALID_PARAMETER] for an unsupported format, and [constant ERR_UNAVAILABLE] when no Zstd encoder is compiled in.</description>
 		</method>
 		<method name="get_repack_compression_format" qualifiers="const">
 			<return type="int" />

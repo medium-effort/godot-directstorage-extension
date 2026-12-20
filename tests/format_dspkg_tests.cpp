@@ -3265,9 +3265,250 @@ GDEX_TEST_T(dspkg, zstd_repack_none_fallback_decompresses_gdeflate_source, TAG_I
 #endif
 }
 
-// A chunked GDeflate source repacked to Zstd must decode every source chunk,
-// re-chunk each mip into row-aligned ~256 KiB frames, and emit a chunked v5
-// TOC/payload instead of aborting the export (#0390).
+// Default Zstd repack output is non-chunked (one frame per mip) for both
+// non-chunked and chunked sources. Opt-in chunking still produces the
+// row-aligned ~256 KiB chunk layout for future GPU Zstd uploads.
+GDEX_TEST_T(dspkg, zstd_repack_default_is_non_chunked_with_opt_in_chunking, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	const char *dstex_path = "user://gdextest_zstd_default_layout.dstex";
+	const char *pkg_path = "user://gdextest_zstd_default_layout.dspkg";
+	const char *entry_path = "res://gdextest_zstd_default_layout.png";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	// 512x512 RGBA8 (1 MiB, row pitch 2048) + 256x256 RGBA8 (256 KiB, row
+	// pitch 1024). Both widths keep natural rows 256-byte aligned so the
+	// footprint equals the source mip bytes.
+	godot::PackedByteArray raw;
+	int w = 512;
+	int h = 512;
+	for (int m = 0; m < 2; ++m) {
+		godot::Ref<godot::Image> img = godot::Image::create(w, h, false, godot::Image::FORMAT_RGBA8);
+		img->fill(godot::Color(0.25f * static_cast<float>(m + 1), 0.5f, 0.75f, 1.0f));
+		raw.append_array(img->get_data());
+		w = std::max(1, w / 2);
+		h = std::max(1, h / 2);
+	}
+	const int64_t mip_offsets_raw[2] = { 0, 512 * 512 * 4 };
+	const int64_t mip_sizes_raw[2] = { 512 * 512 * 4, 256 * 256 * 4 };
+
+	struct LayoutCase {
+		int source_chunk_kb;
+		bool opt_in_chunked;
+		bool expect_chunked;
+	};
+	const LayoutCase cases[] = {
+		{ 0, false, false }, // non-chunked source stays non-chunked by default
+		{ 64, false, false }, // chunked source decodes and emits non-chunked output by default
+		{ 0, true, true }, // explicit opt-in re-chunks a non-chunked source
+	};
+
+	for (const LayoutCase &layout_case : cases) {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+		godot::Ref<godot::DSTex> tex_writer;
+		tex_writer.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+							   godot::String(dstex_path), raw, 512, 512, godot::Image::FORMAT_RGBA8, 2, 1,
+							   false, false, 0, 0, 0, layout_case.source_chunk_kb)),
+				static_cast<int64_t>(godot::OK));
+		godot::Dictionary src_hdr = tex_writer->read_header(godot::String(dstex_path));
+		GDEX_ASSERT_EQ((int)src_hdr["compression_format"], static_cast<int>(godot::DSCompressionFormat::GDEFLATE));
+		GDEX_EXPECT_EQ(static_cast<bool>(src_hdr["chunked"]), layout_case.source_chunk_kb > 0);
+
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x13579BDFULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_FALSE(builder->is_repack_chunked());
+		if (layout_case.opt_in_chunked) {
+			builder->set_repack_chunked(true);
+			GDEX_EXPECT_TRUE(builder->is_repack_chunked());
+		}
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+							   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String(entry_path), godot::String(dstex_path), src_hdr)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x13579BDFULL)),
+				static_cast<int64_t>(godot::OK));
+		godot::Dictionary info = reader->get_entry_info(godot::String(entry_path));
+		GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::ZSTD));
+		GDEX_EXPECT_EQ(static_cast<bool>(info["chunked"]), layout_case.expect_chunked);
+		const uint64_t capabilities = static_cast<uint64_t>(static_cast<int64_t>(info["capabilities"]));
+		GDEX_EXPECT_TRUE((capabilities & godot::DSPKG_CAP_ZSTD) != 0);
+		GDEX_EXPECT_EQ((capabilities & godot::DSPKG_CAP_CHUNKED) != 0, layout_case.expect_chunked);
+
+		const godot::PackedInt32Array counts = info["mip_chunk_counts"];
+		const godot::PackedInt64Array mip_offsets = info["mip_offsets"];
+		const godot::PackedInt32Array mip_sizes = info["mip_sizes"];
+		const godot::PackedInt32Array mip_uncompressed = info["mip_uncompressed_sizes"];
+		const godot::PackedInt64Array chunk_offsets = info["chunk_offsets"];
+		const godot::PackedInt32Array chunk_compressed = info["chunk_compressed_sizes"];
+		const godot::PackedInt32Array chunk_uncompressed = info["chunk_uncompressed_sizes"];
+		GDEX_ASSERT_EQ(counts.size(), 2);
+		GDEX_EXPECT_EQ(static_cast<int64_t>(counts[0]), static_cast<int64_t>(layout_case.expect_chunked ? 4 : 1));
+		GDEX_EXPECT_EQ(static_cast<int64_t>(counts[1]), static_cast<int64_t>(1));
+		GDEX_EXPECT_EQ(chunk_offsets.size(), static_cast<int64_t>(layout_case.expect_chunked ? 4 : 0));
+		GDEX_ASSERT_EQ(mip_offsets.size(), 2);
+		GDEX_ASSERT_EQ(mip_sizes.size(), 2);
+		GDEX_ASSERT_EQ(mip_uncompressed.size(), 2);
+		for (int64_t mip = 0; mip < 2; ++mip) {
+			GDEX_EXPECT_EQ(static_cast<int64_t>(mip_offsets[mip]) % 512, 0);
+			GDEX_EXPECT_TRUE(static_cast<int64_t>(mip_sizes[mip]) > 0);
+			GDEX_EXPECT_TRUE(static_cast<int64_t>(mip_sizes[mip]) < static_cast<int64_t>(mip_uncompressed[mip]));
+			GDEX_EXPECT_EQ(static_cast<int64_t>(mip_uncompressed[mip]), mip_sizes_raw[mip]);
+		}
+
+		if (layout_case.expect_chunked) {
+			int64_t compressed_sum = 0;
+			for (int64_t c = 0; c < 4; ++c) {
+				GDEX_EXPECT_EQ(static_cast<int64_t>(chunk_uncompressed[c]), static_cast<int64_t>(256 * 1024));
+				GDEX_EXPECT_EQ(static_cast<int64_t>(chunk_offsets[c]) % (c == 0 ? 512 : 8), 0);
+				compressed_sum += static_cast<int64_t>(chunk_compressed[c]);
+			}
+			GDEX_EXPECT_EQ(compressed_sum, static_cast<int64_t>(mip_sizes[0]));
+		}
+
+		godot::Ref<godot::FileAccess> pkg_file = godot::FileAccess::open(godot::String(pkg_path), godot::FileAccess::READ);
+		GDEX_ASSERT_TRUE(pkg_file.is_valid() && pkg_file->is_open());
+		zstd_codec::DecodeContext *zstd_ctx = zstd_codec::create_decode_context();
+		GDEX_ASSERT_TRUE(zstd_ctx != nullptr);
+		int64_t chunk_cursor = 0;
+		for (int64_t mip = 0; mip < 2; ++mip) {
+			const int64_t count = static_cast<int64_t>(counts[mip]);
+			godot::PackedByteArray decoded;
+			if (count > 1) {
+				for (int64_t c = 0; c < count; ++c, ++chunk_cursor) {
+					pkg_file->seek(static_cast<int64_t>(chunk_offsets[chunk_cursor]));
+					godot::PackedByteArray comp = pkg_file->get_buffer(static_cast<int64_t>(chunk_compressed[chunk_cursor]));
+					GDEX_ASSERT_EQ(comp.size(), static_cast<int64_t>(chunk_compressed[chunk_cursor]));
+					godot::PackedByteArray dec;
+					const int64_t chunk_size = static_cast<int64_t>(chunk_uncompressed[chunk_cursor]);
+					dec.resize(chunk_size);
+					const godot::Error err = zstd_codec::decompress(zstd_ctx, comp.ptr(), static_cast<size_t>(comp.size()),
+							dec.ptrw(), static_cast<size_t>(dec.size()), static_cast<uint64_t>(chunk_size), nullptr);
+					GDEX_ASSERT_EQ(static_cast<int64_t>(err), static_cast<int64_t>(godot::OK));
+					decoded.append_array(dec);
+				}
+			} else {
+				pkg_file->seek(static_cast<int64_t>(mip_offsets[mip]));
+				godot::PackedByteArray comp = pkg_file->get_buffer(static_cast<int64_t>(mip_sizes[mip]));
+				GDEX_ASSERT_EQ(comp.size(), static_cast<int64_t>(mip_sizes[mip]));
+				const int64_t expected = static_cast<int64_t>(mip_uncompressed[mip]);
+				decoded.resize(expected);
+				const godot::Error err = zstd_codec::decompress(zstd_ctx, comp.ptr(), static_cast<size_t>(comp.size()),
+						decoded.ptrw(), static_cast<size_t>(decoded.size()), static_cast<uint64_t>(expected), nullptr);
+				GDEX_ASSERT_EQ(static_cast<int64_t>(err), static_cast<int64_t>(godot::OK));
+			}
+			GDEX_ASSERT_EQ(decoded.size(), mip_sizes_raw[mip]);
+			GDEX_EXPECT_EQ(memcmp(decoded.ptr(), raw.ptr() + mip_offsets_raw[mip], static_cast<size_t>(mip_sizes_raw[mip])), 0);
+		}
+		zstd_codec::free_decode_context(zstd_ctx);
+		pkg_file->close();
+		reader = godot::Ref<godot::DSPkg>();
+	}
+#endif
+}
+
+// Default Zstd repack that cannot shrink every mip falls back to non-chunked
+// NONE even when the source is chunked, streaming each mip footprint directly.
+GDEX_TEST_T(dspkg, zstd_repack_none_fallback_from_chunked_source, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	const char *dstex_path = "user://gdextest_zstd_chunked_fallback.dstex";
+	const char *pkg_path = "user://gdextest_zstd_chunked_fallback.dspkg";
+	const char *entry_path = "res://gdextest_zstd_chunked_fallback.png";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	const int64_t top_bytes = 512 * 512 * 4;
+	const int64_t tail_bytes = 256 * 256 * 4;
+	godot::PackedByteArray raw;
+	raw.resize(top_bytes + tail_bytes);
+	memset(raw.ptrw(), 0x3C, static_cast<size_t>(top_bytes));
+	godot::PackedByteArray tail = make_incompressible_payload(tail_bytes, 0x9E3779B9u);
+	memcpy(raw.ptrw() + top_bytes, tail.ptr(), static_cast<size_t>(tail_bytes));
+
+	godot::Ref<godot::DSTex> tex_writer;
+	tex_writer.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+						   godot::String(dstex_path), raw, 512, 512, godot::Image::FORMAT_RGBA8, 2, 1,
+						   false, false, 0, 0, 0, 64)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary src_hdr = tex_writer->read_header(godot::String(dstex_path));
+	GDEX_ASSERT_EQ((int)src_hdr["compression_format"], static_cast<int>(godot::DSCompressionFormat::GDEFLATE));
+	GDEX_ASSERT_TRUE(static_cast<bool>(src_hdr["chunked"]));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x2468ACE0ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+						   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(godot::String(entry_path), godot::String(dstex_path), src_hdr)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+
+	godot::Ref<godot::DSPkg> reader;
+	reader.instantiate();
+	GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path), 0x2468ACE0ULL)),
+			static_cast<int64_t>(godot::OK));
+	godot::Dictionary info = reader->get_entry_info(godot::String(entry_path));
+	GDEX_EXPECT_EQ((int)info["compression_format"], static_cast<int>(godot::DSCompressionFormat::NONE));
+	GDEX_EXPECT_FALSE(static_cast<bool>(info["chunked"]));
+	const uint64_t capabilities = static_cast<uint64_t>(static_cast<int64_t>(info["capabilities"]));
+	GDEX_EXPECT_EQ((capabilities & godot::DSPKG_CAP_CHUNKED) != 0, false);
+	const godot::PackedInt32Array counts = info["mip_chunk_counts"];
+	const godot::PackedInt64Array mip_offsets = info["mip_offsets"];
+	const godot::PackedInt32Array mip_sizes = info["mip_sizes"];
+	const godot::PackedInt32Array mip_uncompressed = info["mip_uncompressed_sizes"];
+	GDEX_ASSERT_EQ(counts.size(), 2);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(counts[0]), 1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(counts[1]), 1);
+	GDEX_ASSERT_EQ(mip_offsets.size(), 2);
+	GDEX_ASSERT_EQ(mip_sizes.size(), 2);
+	GDEX_ASSERT_EQ(mip_uncompressed.size(), 2);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(mip_sizes[0]), top_bytes);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(mip_sizes[1]), tail_bytes);
+
+	godot::Ref<godot::FileAccess> pkg_file = godot::FileAccess::open(godot::String(pkg_path), godot::FileAccess::READ);
+	GDEX_ASSERT_TRUE(pkg_file.is_valid() && pkg_file->is_open());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(mip_offsets[0]) % 512, 0);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(mip_offsets[1]) % 512, 0);
+	pkg_file->seek(static_cast<int64_t>(mip_offsets[0]));
+	godot::PackedByteArray payload0 = pkg_file->get_buffer(top_bytes);
+	GDEX_ASSERT_EQ(payload0.size(), top_bytes);
+	GDEX_EXPECT_EQ(memcmp(payload0.ptr(), raw.ptr(), static_cast<size_t>(top_bytes)), 0);
+	pkg_file->seek(static_cast<int64_t>(mip_offsets[1]));
+	godot::PackedByteArray payload1 = pkg_file->get_buffer(tail_bytes);
+	GDEX_ASSERT_EQ(payload1.size(), tail_bytes);
+	GDEX_EXPECT_EQ(memcmp(payload1.ptr(), raw.ptr() + top_bytes, static_cast<size_t>(tail_bytes)), 0);
+	pkg_file->close();
+#endif
+}
+
+// With chunked repack explicitly enabled, a chunked GDeflate source must decode
+// every source chunk, re-chunk each mip into row-aligned ~256 KiB frames, and
+// emit a chunked v5 TOC/payload instead of aborting the export (#0390).
 GDEX_TEST_T(dspkg, zstd_repack_rechunks_chunked_source, TAG_INTEGRATION) {
 #if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 	(void)ctx;
@@ -3315,6 +3556,8 @@ GDEX_TEST_T(dspkg, zstd_repack_rechunks_chunked_source, TAG_INTEGRATION) {
 	builder.instantiate();
 	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0x2A3B4C5DULL)),
 			static_cast<int64_t>(godot::OK));
+	builder->set_repack_chunked(true);
+	GDEX_ASSERT_TRUE(builder->is_repack_chunked());
 	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
 						   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
 			static_cast<int64_t>(godot::OK));

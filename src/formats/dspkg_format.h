@@ -267,9 +267,13 @@ private:
 	// enable only when those generated files can be regenerated.
 	bool consume_sources_enabled = false;
 	bool repack_uncompressed = false;
-	// -1 keeps the source codec; 0 repacks to NONE; 2 repacks to Zstd.
+	// -1 keeps the source codec; 0 repacks to NONE; 1 repacks to GDeflate; 2 repacks to Zstd.
 	int repack_target = -1;
 	int repack_level = 3;
+	// Opt-in: split Zstd repack output into row-aligned ~256 KiB chunks for
+	// future GPU Zstd uploads. Default false emits one frame per mip, which is
+	// faster for CPU decoding and matches the source-agnostic non-chunked layout.
+	bool repack_zstd_chunked = false;
 	std::vector<DSPkgStagedEntry> staging_entries;
 	HashMap<String, PackedStringArray> staged_scene_deps;
 	HashMap<String, DSPkgStagedPrewarmSequence> staged_prewarm_sequences;
@@ -340,6 +344,8 @@ public:
 	bool is_repack_uncompressed() const;
 	Error set_repack_compression_format(int p_format, int p_level = 3);
 	int get_repack_compression_format() const;
+	void set_repack_chunked(bool p_enabled);
+	bool is_repack_chunked() const;
 	Error add_texture(const String &p_resource_path, const String &p_dstex_path, const Dictionary &p_mip_metadata = Dictionary());
 	Error set_scene_dependencies(const String &p_scene_path, const PackedStringArray &p_dependencies);
 	Error set_prewarm_sequence(const String &p_scene_path, const PackedStringArray &p_ordered_paths, int32_t p_boot_count);
