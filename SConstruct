@@ -839,24 +839,55 @@ if env["platform"] == "windows":
 # thirdparty_sources here: that silently dropped Monocypher from macOS/Linux
 # builds and broke the link with undefined crypto_aead_lock/crypto_aead_unlock/
 # crypto_blake2b/crypto_wipe.
-thirdparty_objects = thirdparty_sources + monocypher_sources
+OBJ_DIR = "build/obj"
+
+
+def _obj_target_path(src, suffix=None):
+    """Map a repository source path to its out-of-tree object path under OBJ_DIR."""
+    root_abs = os.path.abspath(".")
+    if hasattr(src, "get_abspath"):
+        src_abs = src.get_abspath()
+    elif hasattr(src, "srcnode"):
+        src_abs = src.srcnode().get_abspath()
+    else:
+        src_abs = os.path.abspath(str(src))
+    rel = os.path.relpath(src_abs, root_abs).replace("\\", "/")
+    stem, _ = os.path.splitext(rel)
+    if suffix is None:
+        suffix = env.subst("$SHOBJSUFFIX")
+    return f"{OBJ_DIR}/{stem}{suffix}"
+
+
+def _build_shared_objects(build_env, src_list):
+    """Compile each source into OBJ_DIR while keeping source trees free of objects."""
+    if not isinstance(src_list, (list, tuple)):
+        src_list = [src_list]
+    objects = []
+    suffix = build_env.subst("$SHOBJSUFFIX")
+    for src in src_list:
+        objects.extend(build_env.SharedObject(target=_obj_target_path(src, suffix), source=src))
+    return objects
+
+
 avx2_objects = []
 if env["platform"] == "windows" and "msvc" in env["TOOLS"]:
     thirdparty_env = env.Clone()
     thirdparty_env.Append(CCFLAGS=["/wd4244", "/wd4127", "/wd4267", "/wd4100", "/wd4245", "/wd4456", "/wd4018", "/wd4146", "/wd4310", "/FS"])
     monocypher_env = thirdparty_env.Clone()
     monocypher_env.Append(CFLAGS=["/std:c11"])
-    monocypher_objects = monocypher_env.SharedObject(monocypher_sources)
-    thirdparty_objects = thirdparty_env.SharedObject(thirdparty_sources) + monocypher_objects
+    monocypher_objects = _build_shared_objects(monocypher_env, monocypher_sources)
+    thirdparty_objects = _build_shared_objects(thirdparty_env, thirdparty_sources) + monocypher_objects
     if env["arch"] == "x86_64":
         # Isolate the compressor: second copy of the GDeflate/deflate hot path
         # with /arch:AVX2, dispatched at runtime by GDeflateCompress.cpp.
         avx2_env = thirdparty_env.Clone()
         avx2_env.Append(CCFLAGS=["/arch:AVX2"])
-        avx2_objects = avx2_env.SharedObject("src/compression/gdeflate_compress_avx2_msvc.c")
+        avx2_objects = _build_shared_objects(avx2_env, "src/compression/gdeflate_compress_avx2_msvc.c")
         thirdparty_objects += avx2_objects
+else:
+    thirdparty_objects = _build_shared_objects(env, thirdparty_sources + monocypher_sources)
 
-sources = project_sources + thirdparty_objects
+sources = _build_shared_objects(env, project_sources) + thirdparty_objects
 
 # Embed GDExtension class reference data in editor/debug builds so Godot can
 # show the extension API in the Help window and on Ctrl-click.
@@ -865,7 +896,7 @@ if env["target"] in ["editor", "template_debug"]:
         "src/gen/doc_data.gen.cpp",
         source=Glob("project/addons/directstorage_accelerator/doc_classes/*.xml"),
     )
-    sources.append(doc_data)
+    sources.extend(_build_shared_objects(env, doc_data))
 
 
 output_dir = "project/addons/directstorage_accelerator/bin/"
@@ -970,9 +1001,10 @@ if not (SCons.Script.GetOption("clean") or SCons.Script.GetOption("help")):
         target_name=target_name,
         addon_binary_stem=ADDON_BINARY_STEM,
     )
-    sources.append(_build_prov["cpp"])
+    sources.extend(_build_shared_objects(env, _build_prov["cpp"]))
     if _build_prov.get("rc"):
-        sources.append(env.RES(_build_prov["rc"]))
+        _rc_suffix = env.subst("$RESSUFFIX") or ".res"
+        sources.extend(env.RES(target=_obj_target_path(_build_prov["rc"], _rc_suffix), source=_build_prov["rc"]))
 
 
 

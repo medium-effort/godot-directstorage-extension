@@ -167,10 +167,14 @@ def main() -> int:
         log("PASS: no changed C/C++ translation units; nothing to check.")
         return 0
 
-    # godot-cpp sets OBJSUFFIX to .<platform>.<target>[.dev].<arch>.obj.
+    # SConstruct routes main-build objects under build/obj/ with godot-cpp's
+    # OBJSUFFIX (.<platform>.<target>[.dev].<arch>.obj).
     # template_release dev_build=no has no .dev segment.
     suffix = f".windows.template_release.{args.arch}.obj"
-    objects = [(str(Path(path).with_suffix("")) + suffix).replace("/", "\\") for path in sources]
+    objects = [
+        str(Path("build/obj") / Path(path).with_suffix("")).replace("/", "\\") + suffix
+        for path in sources
+    ]
 
     log(f"compiling {len(objects)} changed translation unit(s) under template_release...")
     command = [

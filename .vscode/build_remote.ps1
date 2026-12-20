@@ -2471,7 +2471,7 @@ if ($ShouldSync) {
     }
 
     if ($syncExit -ne 0) {
-        Show-BuildFailure -Step "Post-build Sync" -Message "Sync failed with exit code $syncExit (see the [sync] lines above)." -Code $syncExit
+        Write-Status "[6/6] WARNING: Post-build sync exited with code $syncExit (see the [sync] lines above). The build itself succeeded; only sync had errors." -ForegroundColor Yellow
     }
 }
 else {

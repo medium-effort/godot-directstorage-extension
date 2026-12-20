@@ -199,6 +199,14 @@ def safe_copy_file(src_file, dst_file, dry_run=False):
             raise
 
 
+def _is_offline_drive(path):
+    """Return True when path sits on a Windows drive letter that is not currently mounted."""
+    drive, _ = os.path.splitdrive(os.path.normpath(path))
+    if not drive:
+        return False
+    return not os.path.exists(drive + os.sep)
+
+
 def is_copy_blocked(exc):
     """Whether an OS error means the destination refuses the write right now.
 
@@ -474,6 +482,10 @@ def _sync_single_addon_target(addon_dir, target, log, dry_run, content_compare=F
         )
         return result
 
+    if _is_offline_drive(target):
+        log.warn(f"addon target drive is offline ({target}); skipped.")
+        return result
+
     copy_filter = without_manifest(addon_files_filter) if content_compare else addon_files_filter
     stats = {}
     try:
@@ -538,6 +550,10 @@ def sync_copyable_target(addon_dir, src_dir, env, log, dry_run, content_compare=
     if not base:
         result.attempted = False
         log.info("copyable : skipped (SYNC_ADDON_COPYABLE_DIR is not configured)")
+        return result
+
+    if _is_offline_drive(base):
+        log.warn(f"copyable target drive is offline ({base}); skipped.")
         return result
 
     copy_filter = without_manifest(addon_files_filter) if content_compare else addon_files_filter

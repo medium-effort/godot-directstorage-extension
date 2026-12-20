@@ -85,6 +85,7 @@ project/demo_generated/
 # Test Frameworks & Static Analysis (gdextest, cppcheck, logs)
 # ==============================================================================
 build/gdextest/
+build/obj/
 build/release_smoke/
 /build/addon_versions/
 # gdextest test libraries. libdirectstorage_tests* = pre-dsgd leftovers, kept
