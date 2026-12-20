@@ -53,6 +53,7 @@ private:
 	// Byte/VRAM budget. 0 disables the byte cap; guarded by cache_mutex.
 	uint64_t total_cached_bytes = 0;
 	int64_t max_vram_bytes = 0;
+	bool max_vram_user_overridden = false;
 	bool warned_vram_over_budget = false;
 
 	struct CacheEntry {
@@ -73,6 +74,9 @@ private:
 	// Evicts oldest unheld entries until the byte total fits p_target_bytes.
 	// p_skip_prewarm keeps waiting prewarm entries as victims until the hard pass.
 	void _evict_to_byte_budget_locked(std::vector<Ref<Texture>> &r_evicted, uint64_t p_target_bytes, bool p_skip_prewarm);
+	// Applies a MiB byte budget and evicts unheld entries. Caller must hold
+	// cache_mutex and release r_evicted after unlocking.
+	void _apply_max_vram_mb_locked(int64_t p_mb, std::vector<Ref<Texture>> &r_evicted);
 	void _remove_entry(const String &p_canonical_path);
 	void _bind_alias_locked(const String &p_canonical_path, const String &p_alias_path);
 	void _unbind_alias_locked(const String &p_alias_path);

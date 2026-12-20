@@ -476,7 +476,10 @@ DSTextureCache::DSTextureCache() {
 	}
 	ProjectSettings *ps = ProjectSettings::get_singleton();
 	if (ps != nullptr && ps->has_setting(dsgd_settings::key("texture_cache_max_vram_mb"))) {
-		set_max_vram_mb(static_cast<int64_t>(ps->get_setting(dsgd_settings::key("texture_cache_max_vram_mb"))));
+		const int64_t configured_mb = static_cast<int64_t>(ps->get_setting(dsgd_settings::key("texture_cache_max_vram_mb")));
+		if (configured_mb > 0) {
+			set_max_vram_mb(configured_mb);
+		}
 	}
 	// DSTextureCache is constructed at MODULE_INITIALIZATION_LEVEL_SCENE before
 	// RenderingServer is registered; querying get_gpu_adapter_info() before
@@ -490,6 +493,7 @@ DSTextureCache::DSTextureCache() {
 }
 
 void DSTextureCache::apply_vram_budget_guard(const Dictionary &p_adapter) {
+	std::vector<Ref<Texture>> evicted;
 	Dictionary adapter = p_adapter;
 	if (adapter.is_empty()) {
 		DSContext *ctx = DSContext::get_singleton();
@@ -501,11 +505,13 @@ void DSTextureCache::apply_vram_budget_guard(const Dictionary &p_adapter) {
 
 	const bool auto_integrated = static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_integrated_gpu", "auto_tune_for_integrated_gpu", Variant(true)));
 	const bool auto_low_vram = static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu", Variant(true)));
+	const bool auto_vram_budget = static_cast<bool>(dsgd_settings::get_setting("auto_tune_texture_cache_vram_budget", "auto_tune_texture_cache_vram_budget", Variant(true)));
 	const bool available = static_cast<bool>(adapter.get("available", false));
 	const bool integrated = static_cast<bool>(adapter.get("is_uma", false)) ||
 			static_cast<bool>(adapter.get("integrated_gpu_guess", false));
 	const int64_t dedicated_mb = static_cast<int64_t>(adapter.get("dedicated_vram_mb", static_cast<int64_t>(0)));
 	int cap = 0;
+	int vram_cap_mb = 0;
 	bool cap_from_integrated = false;
 	if (auto_integrated && integrated) {
 		cap = 128;
@@ -513,12 +519,13 @@ void DSTextureCache::apply_vram_budget_guard(const Dictionary &p_adapter) {
 	} else if (auto_low_vram && available && !integrated && dedicated_mb > 0) {
 		if (dedicated_mb < 3584) {
 			// DXGI-safe 4 GiB boundary: real 4 GiB cards report ~4004 MiB,
-			// so 3584 keeps them in the 256-entry tier instead of the <4 GiB one.
+			// so 3584 keeps them in the 512-entry tier instead of the <4 GiB one.
 			cap = 128;
 		} else if (dedicated_mb < 7168) {
 			// DXGI-safe 8 GiB boundary: real 8 GiB cards report ~7900-8060 MiB,
 			// so 7168 keeps them at the full 512 default.
-			cap = 256;
+			cap = 512;
+			vram_cap_mb = auto_vram_budget ? 1280 : 0;
 		}
 	}
 	if (cap > 0) {
@@ -535,7 +542,14 @@ void DSTextureCache::apply_vram_budget_guard(const Dictionary &p_adapter) {
 						"=true; set false to use the configured value).");
 			}
 		}
+		if (vram_cap_mb > 0 && !max_vram_user_overridden && max_vram_bytes == 0) {
+			_apply_max_vram_mb_locked(vram_cap_mb, evicted);
+			UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) +
+					"Texture cache auto-tune set texture_cache_max_vram_mb=" +
+					String::num_int64(vram_cap_mb) + " MiB (dsgd_extension/auto_tune_for_low_vram_gpu=true and auto_tune_texture_cache_vram_budget=true; set auto_tune_texture_cache_vram_budget=false or a positive texture_cache_max_vram_mb to override).");
+		}
 	}
+	ds_texture_cache_release_evicted(evicted);
 }
 
 DSTextureCache::~DSTextureCache() {
@@ -1371,39 +1385,44 @@ int DSTextureCache::get_cached_count() const {
 	return static_cast<int>(cache_map.size());
 }
 
+void DSTextureCache::_apply_max_vram_mb_locked(int64_t p_mb, std::vector<Ref<Texture>> &r_evicted) {
+	if (p_mb <= 0) {
+		max_vram_bytes = 0;
+		warned_vram_over_budget = false;
+		return;
+	}
+	const uint64_t mib = 1024ULL * 1024ULL;
+	const uint64_t wanted = static_cast<uint64_t>(p_mb) > UINT64_MAX / mib
+			? UINT64_MAX : static_cast<uint64_t>(p_mb) * mib;
+	max_vram_bytes = wanted > static_cast<uint64_t>(INT64_MAX)
+			? INT64_MAX : static_cast<int64_t>(wanted);
+	warned_vram_over_budget = false;
+
+	const uint64_t cap = static_cast<uint64_t>(max_vram_bytes);
+	_evict_to_byte_budget_locked(r_evicted, cap, false);
+	if (total_cached_bytes > cap) {
+		warned_vram_over_budget = true;
+		UtilityFunctions::push_warning("DSTextureCache: byte budget (",
+				static_cast<int64_t>(cap / mib),
+				" MiB) reached with no evictable entry; keeping temporary over-budget residency instead of freeing a live RID.");
+	}
+
+	std::vector<const Texture *> live_refs;
+	live_refs.reserve(cache_map.size());
+	for (const KeyValue<String, CacheEntry> &kv : cache_map) {
+		if (kv.value.texture.is_valid()) {
+			live_refs.push_back(kv.value.texture.ptr());
+		}
+	}
+	ds_texture_cache_drop_live_refs(r_evicted, live_refs);
+}
+
 void DSTextureCache::set_max_vram_mb(int64_t p_mb) {
 	std::vector<Ref<Texture>> evicted;
 	{
 		std::lock_guard<std::mutex> lock(cache_mutex);
-		if (p_mb <= 0) {
-			max_vram_bytes = 0;
-			warned_vram_over_budget = false;
-			return;
-		}
-		const uint64_t mib = 1024ULL * 1024ULL;
-		const uint64_t wanted = static_cast<uint64_t>(p_mb) > UINT64_MAX / mib
-				? UINT64_MAX : static_cast<uint64_t>(p_mb) * mib;
-		max_vram_bytes = wanted > static_cast<uint64_t>(INT64_MAX)
-				? INT64_MAX : static_cast<int64_t>(wanted);
-		warned_vram_over_budget = false;
-
-		const uint64_t cap = static_cast<uint64_t>(max_vram_bytes);
-		_evict_to_byte_budget_locked(evicted, cap, false);
-		if (total_cached_bytes > cap) {
-			warned_vram_over_budget = true;
-			UtilityFunctions::push_warning("DSTextureCache: byte budget (",
-					static_cast<int64_t>(cap / mib),
-					" MiB) reached with no evictable entry; keeping temporary over-budget residency instead of freeing a live RID.");
-		}
-
-		std::vector<const Texture *> live_refs;
-		live_refs.reserve(cache_map.size());
-		for (const KeyValue<String, CacheEntry> &kv : cache_map) {
-			if (kv.value.texture.is_valid()) {
-				live_refs.push_back(kv.value.texture.ptr());
-			}
-		}
-		ds_texture_cache_drop_live_refs(evicted, live_refs);
+		max_vram_user_overridden = true;
+		_apply_max_vram_mb_locked(p_mb, evicted);
 	}
 	ds_texture_cache_release_evicted(evicted);
 }

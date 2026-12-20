@@ -397,8 +397,9 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 	_section(lines, "3. Texture cache and auto-tune")
 	_add(lines, "setting auto_tune_for_integrated_gpu: %s" % str(_setting("dsgd_extension/auto_tune_for_integrated_gpu", true)))
 	_add(lines, "setting auto_tune_for_low_vram_gpu: %s" % str(_setting("dsgd_extension/auto_tune_for_low_vram_gpu", true)))
+	_add(lines, "setting auto_tune_texture_cache_vram_budget: %s" % str(_setting("dsgd_extension/auto_tune_texture_cache_vram_budget", true)))
 	_add(lines, "setting texture_cache_max_entries: %s" % str(_setting("dsgd_extension/texture_cache_max_entries", 512)))
-	_add(lines, "setting texture_cache_max_vram_mb (0 = disabled): %s" % str(_setting("dsgd_extension/texture_cache_max_vram_mb", 0)))
+	_add(lines, "setting texture_cache_max_vram_mb (0 = auto on 4-6 GB tier when enabled; positive = explicit): %s" % str(_setting("dsgd_extension/texture_cache_max_vram_mb", 0)))
 	if cache == null:
 		_add(lines, "DSTextureCache singleton unavailable")
 	else:
@@ -409,7 +410,7 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 	if profiler != null:
 		_add(lines, "DSProfiler cached_texture_bytes: %s" % _fmt_bytes(int(_call(profiler, "get_cached_texture_bytes", 0))))
 	_add(lines, "note: the byte budget uses the same unheld LRU rule as max_entries")
-	_add(lines, "note: startup auto-tune clamps only max_entries, never max_vram_mb")
+	_add(lines, "note: startup auto-tune caps max_entries and derives a 1280 MiB byte budget on 4-6 GB discrete GPUs when texture_cache_max_vram_mb=0; explicit or runtime values win")
 
 	_section(lines, "4. Queues and pacing")
 	if ctx != null:

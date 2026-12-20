@@ -142,10 +142,14 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 	save_setting("dsgd_extension/texture_cache_max_entries");
 	save_setting("dsgd_extension/auto_tune_for_integrated_gpu");
 	save_setting("dsgd_extension/auto_tune_for_low_vram_gpu");
+	save_setting("dsgd_extension/texture_cache_max_vram_mb");
+	save_setting("dsgd_extension/auto_tune_texture_cache_vram_budget");
 
 	ps->set_setting("dsgd_extension/texture_cache_max_entries", 512);
 	ps->set_setting("dsgd_extension/auto_tune_for_integrated_gpu", true);
 	ps->set_setting("dsgd_extension/auto_tune_for_low_vram_gpu", true);
+	ps->set_setting("dsgd_extension/texture_cache_max_vram_mb", 0);
+	ps->set_setting("dsgd_extension/auto_tune_texture_cache_vram_budget", true);
 
 	auto make_cache = [&](bool p_auto_low_vram = true) {
 		// Suppress the constructor's live-adapter VRAM guard so the synthetic
@@ -162,7 +166,7 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		return c;
 	};
 
-	// Discrete <3.5 GiB -> clamped to 128.
+	// Discrete <3.5 GiB -> clamped to 128, no auto byte budget.
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -172,9 +176,10 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(3583);
 		c->apply_vram_budget_guard(adapter);
 		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(128));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(0));
 	}
 
-	// Real 4 GiB DXGI report (~4004 MiB) -> medium tier, not the <4 GiB cap.
+	// Real 4 GiB DXGI report (~4004 MiB) -> 4-6 GB tier (512 entries + 1280 MiB auto budget).
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -183,10 +188,11 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["integrated_gpu_guess"] = false;
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(4004);
 		c->apply_vram_budget_guard(adapter);
-		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(256));
+		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(512));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(1280));
 	}
 
-	// Discrete 4-8 GiB -> clamped to 256.
+	// Discrete 4-6 GiB -> 512 entries + 1280 MiB auto budget.
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -195,10 +201,26 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["integrated_gpu_guess"] = false;
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(6144);
 		c->apply_vram_budget_guard(adapter);
-		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(256));
+		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(512));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(1280));
 	}
 
-	// Discrete 4-8 GiB DXGI report (real 8 GiB card ~7900 MiB) -> keeps 512.
+	// User-raised ProjectSettings max_entries on 4-6 GiB -> reduction-only 512 cap + auto budget.
+	{
+		ps->set_setting("dsgd_extension/texture_cache_max_entries", 1024);
+		godot::DSTextureCache *c = make_cache();
+		ps->set_setting("dsgd_extension/texture_cache_max_entries", 512);
+		godot::Dictionary adapter;
+		adapter["available"] = true;
+		adapter["is_uma"] = false;
+		adapter["integrated_gpu_guess"] = false;
+		adapter["dedicated_vram_mb"] = static_cast<int64_t>(4004);
+		c->apply_vram_budget_guard(adapter);
+		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(512));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(1280));
+	}
+
+	// Discrete 8 GiB DXGI report (real 8 GiB card ~7900 MiB) -> keeps 512, no auto budget.
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -208,9 +230,10 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(7900);
 		c->apply_vram_budget_guard(adapter);
 		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(512));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(0));
 	}
 
-	// Discrete >=8 GiB -> keeps 512.
+	// Discrete >=8 GiB -> keeps 512, no auto budget.
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -220,9 +243,10 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(8192);
 		c->apply_vram_budget_guard(adapter);
 		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(512));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(0));
 	}
 
-	// Integrated/UMA -> clamped to 128.
+	// Integrated/UMA -> clamped to 128, no auto budget.
 	{
 		godot::DSTextureCache *c = make_cache();
 		godot::Dictionary adapter;
@@ -232,6 +256,7 @@ GDEX_TEST(cache_budget, vram_guard_clamps_default_by_adapter_tier) {
 		adapter["dedicated_vram_mb"] = static_cast<int64_t>(0);
 		c->apply_vram_budget_guard(adapter);
 		GDEX_EXPECT_EQ(static_cast<int64_t>(c->get_max_entries()), static_cast<int64_t>(128));
+		GDEX_EXPECT_EQ(c->get_max_vram_mb(), static_cast<int64_t>(0));
 	}
 
 	// Explicit user override via set_max_entries() is preserved.
@@ -266,17 +291,36 @@ GDEX_TEST(cache_budget, initialize_ds_applies_vram_guard_on_live_d3d12) {
 		GDEX_SKIP("D3D12 backend unavailable (headless or non-D3D12 driver)");
 	}
 
+	// Ensure singleton is restored if prev_cache was replaced; DSTextureCache
+	// destructor nulls singleton when fresh_cache is deleted, which matches
+	// gdextest's existing per-test DSTextureCache lifecycle.
 	godot::DSTextureCache *prev_cache = godot::DSTextureCache::get_singleton();
+	(void)prev_cache;
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	auto save_setting = [&](const char *key) {
+		bool had = ps->has_setting(key);
+		godot::Variant prev = had ? ps->get_setting(key) : godot::Variant();
+		ctx.add_teardown([ps, key, had, prev]() {
+			if (had) {
+				ps->set_setting(key, prev);
+			} else {
+				ps->clear(key);
+			}
+		});
+	};
+	save_setting("dsgd_extension/texture_cache_max_vram_mb");
+	save_setting("dsgd_extension/auto_tune_texture_cache_vram_budget");
+	ps->set_setting("dsgd_extension/texture_cache_max_vram_mb", 0);
+	ps->set_setting("dsgd_extension/auto_tune_texture_cache_vram_budget", true);
 	godot::DSTextureCache *fresh_cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(fresh_cache != nullptr);
 	ctx.add_teardown([ds, fresh_cache]() {
 		ds->shutdown_ds();
 		fresh_cache->clear();
 		memdelete(fresh_cache);
 	});
-	// Ensure singleton is restored if prev_cache was replaced; DSTextureCache
-	// destructor nulls singleton when fresh_cache is deleted, which matches
-	// gdextest's existing per-test DSTextureCache lifecycle.
-	(void)prev_cache;
 
 	GDEX_ASSERT_TRUE(ds->initialize_ds());
 	const godot::Dictionary adapter = ds->get_gpu_adapter_info();
@@ -289,9 +333,14 @@ GDEX_TEST(cache_budget, initialize_ds_applies_vram_guard_on_live_d3d12) {
 	if (integrated || (dedicated_mb > 0 && dedicated_mb < 3584)) {
 		expected_cap = 128;
 	} else if (dedicated_mb >= 3584 && dedicated_mb < 7168) {
-		expected_cap = 256;
+		expected_cap = 512;
 	}
 	GDEX_EXPECT_LE(static_cast<int64_t>(fresh_cache->get_max_entries()), expected_cap);
+	if (!integrated && dedicated_mb >= 3584 && dedicated_mb < 7168) {
+		GDEX_EXPECT_EQ(fresh_cache->get_max_vram_mb(), static_cast<int64_t>(1280));
+	} else {
+		GDEX_EXPECT_EQ(fresh_cache->get_max_vram_mb(), static_cast<int64_t>(0));
+	}
 }
 
 // A prewarm batch must not evict its own unconsumed entries. With a 2-entry

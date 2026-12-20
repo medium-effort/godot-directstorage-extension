@@ -107,10 +107,14 @@ static void register_directstorage_project_settings() {
 	register_setting(dsgd_settings::key("queue_capacity"), Variant::INT, 512, PROPERTY_HINT_RANGE, "128,8192,64");
 	register_setting(dsgd_settings::key("auto_tune_for_integrated_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("auto_tune_for_low_vram_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
+	register_setting(dsgd_settings::key("auto_tune_texture_cache_vram_budget"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("texture_cache_enabled"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("texture_cache_max_entries"), Variant::INT, 512, PROPERTY_HINT_RANGE, "16,2048,16");
-	// Optional VRAM byte budget for the texture cache. 0 keeps the historical
-	// entry-count-only behavior; explicit user values are never auto-tuned.
+	// Optional VRAM byte budget for the texture cache. 0 uses the auto-derived
+	// 1280 MiB budget on 4-6 GB discrete GPUs when both auto_tune_for_low_vram_gpu
+	// and auto_tune_texture_cache_vram_budget are true. Explicit positive values
+	// are never auto-tuned; set auto_tune_texture_cache_vram_budget=false to keep
+	// 0 as disabled.
 	register_setting(dsgd_settings::key("texture_cache_max_vram_mb"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,65536,1");
 	// Editor lightmap workflow switches. Registered natively so they are
 	// discoverable in Project Settings in every build, including exported and
