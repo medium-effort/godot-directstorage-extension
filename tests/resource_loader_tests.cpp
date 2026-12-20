@@ -25,6 +25,7 @@
 #include <godot_cpp/classes/texture2d_array_rd.hpp>
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/texture_layered.hpp>
+#include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -1169,6 +1170,35 @@ GDEX_TEST_T(loader, double_load_counter_tracks_prewarmed_reread, TAG_INTEGRATION
 					godot::ResourceFormatLoader::CACHE_MODE_IGNORE));
 	GDEX_ASSERT_TRUE(control.is_valid());
 	GDEX_EXPECT_EQ(double_loads(), control_before);
+}
+
+GDEX_TEST_T(loader, recent_gpu_load_trace_records_entry_context, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_FAIL("DSContext singleton is missing");
+		return;
+	}
+	const godot::Dictionary before = ds->get_loader_stats();
+	const int64_t loads_before = static_cast<int64_t>(before["loader_gpu_loads"]);
+	ds->note_loader_gpu_load(godot::String("user://gdextest_trace_asset.dstex"),
+			godot::String("user://gdextest_trace_asset.png"),
+			static_cast<int32_t>(godot::ResourceFormatLoader::CACHE_MODE_REUSE),
+			true, false, true);
+	const godot::Dictionary after = ds->get_loader_stats();
+	GDEX_EXPECT_EQ(static_cast<int64_t>(after["loader_gpu_loads"]), loads_before + 1);
+	const godot::Array recent = after["loader_recent_gpu_loads"];
+	GDEX_ASSERT_TRUE(recent.size() > 0);
+	const godot::Dictionary record = recent[recent.size() - 1];
+	GDEX_EXPECT_EQ(static_cast<int64_t>(record["seq"]), loads_before + 1);
+	GDEX_ASSERT_TRUE(godot::String(record["path"]) == godot::String("user://gdextest_trace_asset.dstex"));
+	GDEX_ASSERT_TRUE(godot::String(record["original_path"]) == godot::String("user://gdextest_trace_asset.png"));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(record["cache_mode"]),
+			static_cast<int64_t>(godot::ResourceFormatLoader::CACHE_MODE_REUSE));
+	GDEX_EXPECT_EQ(static_cast<bool>(record["prewarmed"]), true);
+	GDEX_EXPECT_EQ(static_cast<bool>(record["pending"]), false);
+	GDEX_EXPECT_EQ(static_cast<bool>(record["layered"]), true);
+	GDEX_EXPECT_EQ(static_cast<bool>(record["main_thread"]), true);
+	GDEX_EXPECT_TRUE(record.has("render_thread"));
 }
 
 GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {

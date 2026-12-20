@@ -509,9 +509,12 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		bool p_is_layered,
 		bool p_gdeflate_prevalidated) const {
 	(void)p_is_srgb;
+	const bool prewarmed_at_entry = DSPreloader::was_texture_prewarmed(p_cache_key) ||
+			(!p_original_cache_key.is_empty() && DSPreloader::was_texture_prewarmed(p_original_cache_key));
+	const bool pending_at_entry = DSPreloader::is_texture_pending(p_cache_key) ||
+			(!p_original_cache_key.is_empty() && DSPreloader::is_texture_pending(p_original_cache_key));
 	if (DSContext *ds_ctx = DSContext::get_singleton()) {
-		if (DSPreloader::was_texture_prewarmed(p_cache_key) ||
-				(!p_original_cache_key.is_empty() && DSPreloader::was_texture_prewarmed(p_original_cache_key))) {
+		if (prewarmed_at_entry) {
 			ds_ctx->note_loader_double_load();
 		}
 	}
@@ -522,7 +525,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				p_mip_offsets, p_mip_sizes, p_mip_uncompressed_sizes, p_mip_row_pitches,
 				p_mip_chunk_counts, p_chunk_offsets, p_chunk_compressed_sizes, p_chunk_uncompressed_sizes,
 				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_use_sub_threads,
-				p_compression_format, p_as_image_texture, p_gdeflate_prevalidated);
+				p_compression_format, p_as_image_texture, p_gdeflate_prevalidated,
+				prewarmed_at_entry, pending_at_entry);
 	}
 	// The codec comes from the container header, never from the extension: a
 	// writer that loses to its own compression stores NONE payloads, and those
@@ -771,7 +775,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 					result_texture = tex_rd;
 					ownership_transferred = true;
 					if (ds_ctx != nullptr) {
-						ds_ctx->note_loader_gpu_load();
+						ds_ctx->note_loader_gpu_load(p_cache_key, p_original_cache_key, p_cache_mode,
+								prewarmed_at_entry, pending_at_entry, false);
 					}
 				} else {
 					String failure_reason = uploads.size() == 0 ? String("no request was staged") : String();
@@ -1174,7 +1179,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		const PackedInt32Array &p_chunk_uncompressed_sizes, bool p_chunked,
 		const String &p_cache_key, const String &p_original_cache_key,
 		int32_t p_cache_mode, bool p_use_sub_threads, int p_compression_format,
-		bool p_as_image_texture, bool p_gdeflate_prevalidated) const {
+		bool p_as_image_texture, bool p_gdeflate_prevalidated,
+		bool p_prewarmed_at_entry, bool p_pending_at_entry) const {
 	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
 	if (p_array_layers < 1 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
 			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
@@ -1301,7 +1307,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 							DSTextureOwner::attach(tex_rd, tex_rid);
 						}
 						if (ds_ctx != nullptr) {
-							ds_ctx->note_loader_gpu_load();
+							ds_ctx->note_loader_gpu_load(p_cache_key, p_original_cache_key, p_cache_mode,
+									p_prewarmed_at_entry, p_pending_at_entry, true);
 						}
 						return tex_rd;
 					}

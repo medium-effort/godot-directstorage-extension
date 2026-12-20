@@ -90,6 +90,26 @@ private:
 	std::array<std::atomic<uint64_t>, LOADER_FALLBACK_COUNT> loader_fallbacks{};
 	std::atomic<bool> loader_thread_fallback_warned{ false };
 
+	// Bounded diagnostic trace for recent loader GPU loads. Each entry carries the
+	// prewarmed/pending state sampled at payload entry, which separates a prewarm
+	// race from a cache-mode or path-key mismatch. Exposed through
+	// get_loader_stats() and get_capability_report()["loader_recent_gpu_loads"].
+	static constexpr std::size_t LOADER_GPU_TRACE_LIMIT = 512;
+	struct LoaderGpuLoadTrace {
+		uint64_t seq = 0;
+		String path;
+		String original_path;
+		int32_t cache_mode = 0;
+		bool prewarmed = false;
+		bool pending = false;
+		bool layered = false;
+		bool main_thread = false;
+		bool render_thread = false;
+		uint64_t usec = 0;
+	};
+	mutable std::mutex loader_trace_mutex;
+	std::deque<LoaderGpuLoadTrace> loader_gpu_trace;
+
 	// Runtime override latch. Each setter latches one bit so initialize_ds_locked()
 	// keeps the explicit value over ProjectSettings. reset_runtime_overrides()
 	// clears the mask without changing current values; a re-init is then needed.
@@ -426,7 +446,10 @@ public:
 	// configured" from "the GPU path is configured but this load took the CPU
 	// fallback". Process-lifetime atomics with no reset API: read deltas around a
 	// scene load rather than absolute values, since other loads move them too.
-	void note_loader_gpu_load();
+	// Records one completed GPU-path texture load. p_prewarmed and p_pending are
+	// the prewarm state sampled when the payload loader started, so diagnostics
+	// can tell whether the fallback raced the prewarm or missed by cache/path key.
+	void note_loader_gpu_load(const String &p_path, const String &p_original_path = String(), int32_t p_cache_mode = 0, bool p_prewarmed = false, bool p_pending = false, bool p_layered = false);
 	void note_loader_cache_hit();
 	// A texture path that was prewarmed in this session fell through the cache /
 	// pending-awaited fast path and was read again by the loader.
@@ -438,8 +461,9 @@ public:
 	// Snapshot of the same counters without the GPU/adapter queries
 	// get_capability_report() performs. Keys: loader_gpu_loads, loader_cache_hits
 	// (alias loader_hits), loader_double_loads, loader_cpu_fallbacks
-	// (reason -> count). Not bound to script: the capability report carries the
-	// same values for GDScript consumers.
+	// (reason -> count), and loader_recent_gpu_loads (bounded Array of recent
+	// GPU-path load records, newest last). Not bound to script: the capability
+	// report carries the same values for GDScript consumers.
 	Dictionary get_loader_stats() const;
 	// Installed-runtime identity and feature probes without the GPU queries in
 	// get_capability_report(). Returns {} off Windows.

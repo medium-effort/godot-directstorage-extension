@@ -166,7 +166,9 @@ private:
 			bool p_use_sub_threads,
 			int p_compression_format,
 			bool p_as_image_texture,
-			bool p_gdeflate_prevalidated = false) const;
+			bool p_gdeflate_prevalidated = false,
+			bool p_prewarmed_at_entry = false,
+			bool p_pending_at_entry = false) const;
 
 protected:
 	static void _bind_methods();

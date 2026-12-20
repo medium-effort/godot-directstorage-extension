@@ -836,8 +836,26 @@ static const char *ds_loader_fallback_name(int p_reason) {
 	return names[p_reason];
 }
 
-void DSContext::note_loader_gpu_load() {
-	loader_gpu_loads.fetch_add(1, std::memory_order_relaxed);
+void DSContext::note_loader_gpu_load(const String &p_path, const String &p_original_path, int32_t p_cache_mode, bool p_prewarmed, bool p_pending, bool p_layered) {
+	const uint64_t seq = loader_gpu_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+	LoaderGpuLoadTrace entry;
+	entry.seq = seq;
+	entry.path = p_path;
+	entry.original_path = (p_original_path != p_path) ? p_original_path : String();
+	entry.cache_mode = p_cache_mode;
+	entry.prewarmed = p_prewarmed;
+	entry.pending = p_pending;
+	entry.layered = p_layered;
+	entry.main_thread = Thread::is_main_thread();
+	RenderingServer *rs = RenderingServer::get_singleton();
+	entry.render_thread = rs != nullptr && rs->is_on_render_thread();
+	Time *time_singleton = Time::get_singleton();
+	entry.usec = time_singleton != nullptr ? static_cast<uint64_t>(time_singleton->get_ticks_usec()) : 0;
+	std::lock_guard<std::mutex> lock(loader_trace_mutex);
+	loader_gpu_trace.push_back(entry);
+	if (loader_gpu_trace.size() > LOADER_GPU_TRACE_LIMIT) {
+		loader_gpu_trace.pop_front();
+	}
 }
 
 void DSContext::note_loader_cache_hit() {
@@ -894,6 +912,29 @@ Dictionary DSContext::get_loader_stats() const {
 	stats["loader_cache_hits"] = cache_hits;
 	stats["loader_double_loads"] = static_cast<int64_t>(loader_double_loads.load(std::memory_order_relaxed));
 	stats["loader_cpu_fallbacks"] = fallback_counts;
+	Array recent_gpu_loads;
+	{
+		std::lock_guard<std::mutex> lock(loader_trace_mutex);
+		if (!loader_gpu_trace.empty()) {
+			recent_gpu_loads.resize(static_cast<int64_t>(loader_gpu_trace.size()));
+			int64_t index = 0;
+			for (const LoaderGpuLoadTrace &entry : loader_gpu_trace) {
+				Dictionary item;
+				item["seq"] = static_cast<int64_t>(entry.seq);
+				item["path"] = entry.path;
+				item["original_path"] = entry.original_path;
+				item["cache_mode"] = static_cast<int64_t>(entry.cache_mode);
+				item["prewarmed"] = entry.prewarmed;
+				item["pending"] = entry.pending;
+				item["layered"] = entry.layered;
+				item["main_thread"] = entry.main_thread;
+				item["render_thread"] = entry.render_thread;
+				item["usec"] = static_cast<int64_t>(entry.usec);
+				recent_gpu_loads.set(index++, item);
+			}
+		}
+	}
+	stats["loader_recent_gpu_loads"] = recent_gpu_loads;
 	return stats;
 }
 
@@ -989,6 +1030,7 @@ Dictionary DSContext::get_capability_report() const {
 	report["loader_cache_hits"] = loader_stats["loader_cache_hits"];
 	report["loader_double_loads"] = loader_stats["loader_double_loads"];
 	report["loader_cpu_fallbacks"] = loader_stats["loader_cpu_fallbacks"];
+	report["loader_recent_gpu_loads"] = loader_stats["loader_recent_gpu_loads"];
 	report["startup_timings"] = get_startup_timings();
 	// Expose the backend's render-thread handoff telemetry when it has any.
 	// A backend without rendezvous (fallback, or Win32 on a single-thread model)
