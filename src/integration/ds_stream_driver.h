@@ -93,6 +93,10 @@ public:
 			double p_baseline_ema_ms, double p_target_ms);
 	// Slow-baseline scenes cap the background GPU window at 2 chunks.
 	static int gpu_bg_window_ceiling(int p_configured_max_window, bool p_slow_baseline);
+	// Scales configured mild/heavy GPU pump strides toward the 16.6 ms reference
+	// frame time on slow baselines. Pure so gdextest can pin the formula.
+	static int effective_gpu_pump_stride(int p_configured_stride, bool p_slow_baseline,
+			bool p_baseline_init, double p_baseline_ema_ms);
 	bool should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms);
 	void step_cpu_aimd(const String &p_label, double p_frame_ms, double p_mild_at,
 			double p_heavy_at, int p_cores, bool p_did_pump);

@@ -21,6 +21,7 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <cmath>
 
 namespace godot {
 
@@ -36,8 +37,8 @@ constexpr double BASELINE_FLOOR_MAX_MS = 100.0;
 constexpr double SLOW_BASELINE_ENTER_RATIO = 1.05;
 constexpr double SLOW_BASELINE_EXIT_RATIO = 1.0;
 constexpr double SLOW_WARM_MAX_HEADROOM_MS = 2.0;
-constexpr double SLOW_MILD_MAX_HEADROOM_MS = 3.0;
-constexpr double SLOW_HEAVY_MAX_HEADROOM_MS = 8.0;
+constexpr double SLOW_MILD_MAX_HEADROOM_MS = 5.0;
+constexpr double SLOW_HEAVY_MAX_HEADROOM_MS = 14.0;
 constexpr uint64_t SHUTDOWN_JOIN_TIMEOUT_USEC = 2000000ULL;
 
 // Bounds mirror _PACING_BOUNDS in ds_runtime.gd. Clamp in int64_t before
@@ -249,13 +250,26 @@ int DSStreamDriver::step_gpu_window(int p_current_window, const String &p_label,
 	return window;
 }
 
+int DSStreamDriver::effective_gpu_pump_stride(int p_configured_stride, bool p_slow_baseline,
+		bool p_baseline_init, double p_baseline_ema_ms) {
+	const int configured = std::max(1, p_configured_stride);
+	if (!p_slow_baseline || !p_baseline_init || p_baseline_ema_ms <= GPU_FRAME_BUDGET_MILD_MS) {
+		return configured;
+	}
+	const int scaled = static_cast<int>(std::lround(
+			static_cast<double>(configured) * (GPU_FRAME_BUDGET_MILD_MS / p_baseline_ema_ms)));
+	return std::clamp(scaled, 1, configured);
+}
+
 bool DSStreamDriver::should_pump_gpu_now(double p_frame_ms, double p_mild_budget_ms, double p_heavy_budget_ms) {
 	const String effective = effective_gpu_slice_label(slice_label, p_frame_ms, p_mild_budget_ms, p_heavy_budget_ms);
 	int stride = 1;
 	if (effective == "heavy") {
-		stride = pacing.gpu_pump_stride_heavy;
+		stride = effective_gpu_pump_stride(pacing.gpu_pump_stride_heavy, slow_baseline_active, baseline_init,
+				baseline_ema_ms);
 	} else if (effective == "mild") {
-		stride = pacing.gpu_pump_stride_mild;
+		stride = effective_gpu_pump_stride(pacing.gpu_pump_stride_mild, slow_baseline_active, baseline_init,
+				baseline_ema_ms);
 	}
 	gpu_pump_frames_since++;
 	if (gpu_pump_frames_since < stride) {

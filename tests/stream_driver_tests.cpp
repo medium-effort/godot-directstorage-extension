@@ -629,9 +629,9 @@ GDEX_TEST_T(stream_driver, thresholds_slow_baseline_and_outlier_cap, TAG_UNIT) {
 	const auto expect_dogwalk = [&](const DSStreamThresholds &t) {
 		GDEX_EXPECT_NEAR(t.warm_at, 27.72, 1e-9);
 		GDEX_EXPECT_NEAR(t.mild_at, 29.04, 1e-9);
-		GDEX_EXPECT_NEAR(t.heavy_at, 34.40, 1e-9);
+		GDEX_EXPECT_NEAR(t.heavy_at, 35.64, 1e-9);
 		GDEX_EXPECT_NEAR(t.gpu_mild_budget, 29.04, 1e-9);
-		GDEX_EXPECT_NEAR(t.gpu_heavy_budget, 34.40, 1e-9);
+		GDEX_EXPECT_NEAR(t.gpu_heavy_budget, 35.64, 1e-9);
 	};
 	expect_dogwalk(dogwalk_capped);
 	expect_dogwalk(dogwalk_uncapped);
@@ -640,13 +640,13 @@ GDEX_TEST_T(stream_driver, thresholds_slow_baseline_and_outlier_cap, TAG_UNIT) {
 	const DSStreamThresholds base_60 = DSStreamDriver::compute_thresholds_for(
 			true, true, true, true, 60.0, 16.67);
 	GDEX_EXPECT_NEAR(base_60.warm_at, 62.0, 1e-9);
-	GDEX_EXPECT_NEAR(base_60.mild_at, 63.0, 1e-9);
-	GDEX_EXPECT_NEAR(base_60.heavy_at, 68.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_60.mild_at, 65.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_60.heavy_at, 74.0, 1e-9);
 	const DSStreamThresholds base_500 = DSStreamDriver::compute_thresholds_for(
 			true, true, true, true, 500.0, 16.67);
 	GDEX_EXPECT_NEAR(base_500.warm_at, 102.0, 1e-9);
-	GDEX_EXPECT_NEAR(base_500.mild_at, 103.0, 1e-9);
-	GDEX_EXPECT_NEAR(base_500.heavy_at, 108.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_500.mild_at, 105.0, 1e-9);
+	GDEX_EXPECT_NEAR(base_500.heavy_at, 114.0, 1e-9);
 
 	// Defensive fallback: slow flag with an uninitialized baseline uses the
 	// existing target-only formula.
@@ -692,6 +692,26 @@ GDEX_TEST_T(stream_driver, gpu_window_ceiling_caps_slow_baseline_at_two, TAG_UNI
 	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(4, false), 4);
 	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(1, true), 1);
 	GDEX_EXPECT_EQ(DSStreamDriver::gpu_bg_window_ceiling(0, true), 1);
+}
+
+GDEX_TEST_T(stream_driver, effective_gpu_pump_stride_scales_on_slow_baseline, TAG_UNIT) {
+	using godot::DSStreamDriver;
+	// Fast / uninitialized / at-or-below the 16.6 ms reference keeps configured strides.
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, false, true, 32.3), 3);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(8, false, true, 32.3), 8);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, true, false, 32.3), 3);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(8, true, false, 32.3), 8);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, true, true, 10.0), 3);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(8, true, true, 10.0), 8);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, true, true, 16.6), 3);
+	// 32.3 ms (~31 FPS) reduces configured strides from 3/8 to 2/4.
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, true, true, 32.3), 2);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(8, true, true, 32.3), 4);
+	// 10 FPS floor clamps to 1 and never exceeds the configured stride.
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(3, true, true, 100.0), 1);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(8, true, true, 100.0), 1);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(0, true, true, 100.0), 1);
+	GDEX_EXPECT_EQ(DSStreamDriver::effective_gpu_pump_stride(1, true, true, 32.3), 1);
 }
 
 GDEX_TEST_T(stream_driver, set_stream_pacing_config_clamps_bound_dictionary, TAG_INTEGRATION) {
@@ -974,6 +994,70 @@ GDEX_TEST_T(stream_driver, mild_capped_tick_pumps_gpu_on_stride, TAG_INTEGRATION
 	driver.tick(0.0200, true);
 	GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
 	driver.shutdown();
+}
+
+GDEX_TEST_T(stream_driver, slow_baseline_tick_uses_scaled_gpu_pump_stride, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	if (!ds->is_initialized()) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+	godot::Engine *engine = godot::Engine::get_singleton();
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(engine));
+	const int prev_max_fps = engine->get_max_fps();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	const uint64_t gpu_tag = ds->prewarm_async(godot::PackedStringArray());
+	ds->cancel_prewarm(gpu_tag);
+	ctx.add_teardown([engine, prev_max_fps, cache, gpu_tag]() {
+		godot::StreamDriverTickTest::cleanup_tag(gpu_tag);
+		engine->set_max_fps(prev_max_fps);
+		cache->clear();
+		memdelete(cache);
+	});
+
+	engine->set_max_fps(60);
+	const auto seed_slow_driver = [&](godot::DSStreamDriver &r_driver) {
+		godot::DSStreamPacingConfig cfg = r_driver.get_pacing();
+		cfg.gpu_pump_stride_mild = 3;
+		cfg.gpu_pump_stride_heavy = 8;
+		r_driver.set_pacing(cfg);
+		r_driver.set_background_pacing(true);
+		r_driver.tick(0.0323, false);
+		GDEX_EXPECT_NEAR(r_driver.get_baseline_ema_ms(), 32.3, 1e-9);
+		GDEX_EXPECT_TRUE(r_driver.get_slow_baseline_active());
+	};
+
+	// Mild: 36.5 ms exceeds mild_at (35.53 ms) but stays below heavy_at (43.605 ms).
+	// Slow-baseline stride is 3 -> 2, so the queued chunk pumps on the second tick.
+	{
+		godot::DSStreamDriver driver;
+		seed_slow_driver(driver);
+		godot::StreamDriverTickTest::inject_cancelled_gpu_chunk(gpu_tag);
+		driver.tick(0.0365, true);
+		GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
+		driver.tick(0.0365, true);
+		GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
+		driver.shutdown();
+	}
+	godot::StreamDriverTickTest::cleanup_tag(gpu_tag);
+
+	// Heavy: 45.0 ms exceeds heavy_at (43.605 ms). Slow-baseline stride is 8 -> 4,
+	// so the queued chunk remains until the fourth tick.
+	{
+		godot::DSStreamDriver driver;
+		seed_slow_driver(driver);
+		godot::StreamDriverTickTest::inject_cancelled_gpu_chunk(gpu_tag);
+		for (int i = 0; i < 3; ++i) {
+			driver.tick(0.045, true);
+			GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 1);
+		}
+		driver.tick(0.045, true);
+		GDEX_EXPECT_EQ(godot::StreamDriverTickTest::queued_gpu_chunk_count(gpu_tag), 0);
+		driver.shutdown();
+	}
 }
 
 GDEX_TEST_T(stream_driver, baseline_outlier_guard_and_slow_latch_via_tick, TAG_INTEGRATION) {

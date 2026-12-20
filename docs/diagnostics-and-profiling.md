@@ -115,7 +115,7 @@ if Engine.has_singleton("DSErrorHandler"):
 
 ## 3. Backpressure Slice Telemetry (`DSRuntime`)
 
-While `DSRuntime` drains async prewarm batches, it classifies each CPU/GPU ingestion slice as `"warm"`, `"mild"`, or `"heavy"` using a frame-time EMA and the device's idle baseline. Fast scenes use frame-headroom thresholds anchored to the VSync/`Engine.max_fps` target; naturally slow scenes (idle baseline more than 5% above target, exiting at or below target) use bounded baseline-relative thresholds (+2/+3/+8 ms maximum headroom, baseline capped at 100 ms) and cap the background GPU window at 2 chunks. Idle frames over 250 ms are excluded from baseline calibration.
+While `DSRuntime` drains async prewarm batches, it classifies each CPU/GPU ingestion slice as `"warm"`, `"mild"`, or `"heavy"` using a frame-time EMA and the device's idle baseline. Fast scenes use frame-headroom thresholds anchored to the VSync/`Engine.max_fps` target; naturally slow scenes (idle baseline more than 5% above target, exiting at or below target) use bounded baseline-relative thresholds (+2/+5/+14 ms maximum headroom, baseline capped at 100 ms), scale the configured mild/heavy GPU pump strides toward the 16.6 ms reference frame time when the baseline is slower than 60 FPS, and cap the background GPU window at 2 chunks. Idle frames over 250 ms are excluded from baseline calibration.
 
 On `/root/DSRuntime`:
 
