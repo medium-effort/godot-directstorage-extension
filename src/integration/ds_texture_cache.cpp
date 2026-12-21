@@ -460,6 +460,11 @@ void DSTextureCache::_bind_methods() {
 }
 
 DSTextureCache::DSTextureCache() {
+	// Startup capture: this runs at MODULE_INITIALIZATION_LEVEL_SCENE, so the
+	// project settings read below come from project.godot (loaded before module
+	// init). Runtime ProjectSettings.set_setting() calls after startup do not
+	// reconfigure this singleton; use set_max_vram_mb() / DSGD.set_vram_budget_mb()
+	// for live changes.
 	{
 		std::lock_guard<std::mutex> lock(singleton_mutex);
 		singleton = this;
@@ -1454,6 +1459,10 @@ void DSTextureCache::_apply_max_vram_mb_locked(int64_t p_mb, std::vector<Ref<Tex
 	ds_texture_cache_drop_live_refs(r_evicted, live_refs);
 }
 
+// Runtime setter for the VRAM byte budget. The constructor reads
+// dsgd_extension/texture_cache_max_vram_mb once at module init, so calling
+// ProjectSettings.set_setting() after startup has no effect on the live cache;
+// route runtime overrides (including 0 to disable) through here.
 void DSTextureCache::set_max_vram_mb(int64_t p_mb) {
 	std::vector<Ref<Texture>> evicted;
 	{

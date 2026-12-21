@@ -892,7 +892,10 @@ static func get_residency() -> Dictionary:
 
 ## Sets the runtime texture-cache byte budget in MiB. [code]0[/code] disables the
 ## byte cap. This is session-scoped: the persistent form is the
-## [code]dsgd_extension/texture_cache_max_vram_mb[/code] project setting.
+## [code]dsgd_extension/texture_cache_max_vram_mb[/code] project setting, which is
+## read only at startup during module initialization. Mutating that project
+## setting at runtime after module init does not reconfigure the existing cache;
+## use this method or [code]DSTextureCache.set_max_vram_mb()[/code] instead.
 static func set_vram_budget_mb(mb: int) -> void:
 	var cache: Object = _get_bound_singleton("DSTextureCache")
 	if cache == null:

@@ -105,6 +105,14 @@ static void register_directstorage_project_settings() {
 	register_setting(dsgd_settings::key("max_cpu_threads"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,32,1");
 	register_setting(dsgd_settings::key("debug_break_on_error"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("queue_capacity"), Variant::INT, 512, PROPERTY_HINT_RANGE, "128,8192,64");
+	// Startup configuration for the texture cache: DSTextureCache is constructed
+	// at MODULE_INITIALIZATION_LEVEL_SCENE and reads texture_cache_enabled,
+	// texture_cache_max_entries, and texture_cache_max_vram_mb in its constructor;
+	// apply_vram_budget_guard() reads the auto_tune_* toggles from the constructor
+	// (when RenderingServer exists) and from DSContext::initialize_ds(). Mutating
+	// these via ProjectSettings.set_setting() after module init does not
+	// reconfigure the live cache; use DSTextureCache.set_max_vram_mb() or
+	// DSGD.set_vram_budget_mb() for runtime changes.
 	register_setting(dsgd_settings::key("auto_tune_for_integrated_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("auto_tune_for_low_vram_gpu"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	register_setting(dsgd_settings::key("auto_tune_texture_cache_vram_budget"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");

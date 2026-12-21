@@ -108,6 +108,10 @@ public:
 
 	static DSTextureCache *get_singleton();
 
+	// Constructs the singleton and captures the startup configuration from
+	// dsgd_extension/texture_cache_enabled, texture_cache_max_entries, and
+	// texture_cache_max_vram_mb. Called at MODULE_INITIALIZATION_LEVEL_SCENE, so
+	// later ProjectSettings mutations do not reconfigure this instance.
 	DSTextureCache();
 	~DSTextureCache();
 
@@ -139,7 +143,11 @@ public:
 	void clear();
 	int clear_unused();
 
-	// Optional VRAM byte budget. 0 disables it; values are MiB.
+	// Optional VRAM byte budget. 0 disables it; values are MiB. This is the
+	// runtime path: the constructor reads dsgd_extension/texture_cache_max_vram_mb
+	// once at module init, so a ProjectSettings.set_setting() after startup does
+	// not update the live singleton. Calling this setter latches an override that
+	// startup auto-tune will not replace (DSGD.set_vram_budget_mb() forwards here).
 	void set_max_vram_mb(int64_t p_mb);
 	int64_t get_max_vram_mb() const;
 	int64_t get_cached_bytes() const;
@@ -249,7 +257,10 @@ public:
 	int get_max_entries() const;
 	// Reduction-only VRAM guard: called after RenderingServer is up (e.g. from
 	// DSContext::initialize_ds()) because DSTextureCache is constructed at
-	// MODULE_INITIALIZATION_LEVEL_SCENE before RenderingServer exists.
+	// MODULE_INITIALIZATION_LEVEL_SCENE before RenderingServer exists. Re-reads
+	// the auto_tune_* toggles each call, but an already applied auto budget or an
+	// explicit runtime override is not undone. Configure the auto-tune toggles in
+	// project settings before startup; they are startup configuration.
 	void apply_vram_budget_guard(const Dictionary &p_adapter = Dictionary());
 	int get_cached_count() const;
 };
