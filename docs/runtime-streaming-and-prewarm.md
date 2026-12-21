@@ -190,7 +190,7 @@ For live menus or hub worlds that speculatively preload the next level:
 
 - **Wait for the first rendered frame**: defer speculative preloads until after boot splash and `await RenderingServer.frame_post_draw`.
 - **Adopt instead of restarting**: if the player starts the level while a speculative prewarm is already in flight, adopt the active tag (or `scene_tag`), flip `DSRuntime.set_background_pacing(false)` so the remaining assets finish at full loading-screen speed, and await completion.
-- **Cancel and drain cleanly**: on Cancel, Quit, or Load Error, call `DSPreloader.cancel_prewarm(tag)` (or `DSPreloader.cancel_scene_prewarm(scene_tag)`). If your game also started its own `ResourceLoader.load_threaded_request()`, drain it with `ResourceLoader.load_threaded_get()` and drop the reference before calling `DSTextureCache.clear_unused()`.
+- **Cancel and drain cleanly**: on Cancel, Quit, or Load Error, call `DSPreloader.cancel_prewarm(tag)` (or `DSPreloader.cancel_scene_prewarm(scene_tag)`). If your game also started its own `ResourceLoader.load_threaded_request()`, drain it with `ResourceLoader.load_threaded_get()` and drop the reference before calling `DSTextureCache.clear_unused()`. Textures already stored by a cancelled prewarm stay protected from the `texture_cache_max_vram_mb` retention budget and count against `texture_cache_max_entries` for subsequent prewarm batches until consumed or reclaimed with `DSTextureCache.clear_unused()` (or `DSGD.release_unused()`).
 
 ---
 
