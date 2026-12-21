@@ -22,6 +22,12 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 from godot_path import resolve_godot, resolve_powershell  # noqa: E402
+from verify_staging import (  # noqa: E402
+    cleanup_verify_project,
+    editor_library_path,
+    locked_shadow_library,
+    stage_verify_project,
+)
 
 SCENE_ROOTS = ("main.tscn", "demo", "addons/directstorage_accelerator")
 ERROR_MARKERS = ("ERROR:", "Parse Error:", "SCRIPT ERROR")
@@ -87,63 +93,78 @@ def main() -> int:
         print(f"[check_scenes] Validator script not found at '{validator}'.", file=sys.stderr)
         return 1
 
-    if not ensure_imported(repo_root, project_dir, godot):
-        return 1
+    manifest = project_dir / "addons" / "directstorage_accelerator" / "directstorage_accelerator.gdextension"
+    library = editor_library_path(manifest)
+    staged_dir = None
+    active_project_dir = project_dir
+    if library is not None and library.is_file():
+        shadow = locked_shadow_library(library)
+        if shadow is not None:
+            print(f"[check_scenes] Shadow library is locked ({shadow}); staging a fresh verify copy under build/verify_project/...")
+            staged_dir = stage_verify_project(repo_root, project_dir, label="scenes")
+            active_project_dir = staged_dir
 
-    scenes = collect_scenes(project_dir)
-    if not scenes:
-        print(f"[check_scenes] No .tscn files found under {', '.join(SCENE_ROOTS)}.")
+    try:
+        if not ensure_imported(repo_root, active_project_dir, godot):
+            return 1
+
+        scenes = collect_scenes(active_project_dir)
+        if not scenes:
+            print(f"[check_scenes] No .tscn files found under {', '.join(SCENE_ROOTS)}.")
+            return 0
+
+        print("=" * 80)
+        print(f" [Scene Load Check] Validating {len(scenes)} authored scene(s)...")
+        print(f" Godot Binary : {godot}")
+        print(f" Project Root : {active_project_dir}")
+        print("=" * 80)
+
+        failed: list[str] = []
+        for scene in scenes:
+            resolved = scene.resolve()
+            try:
+                rel = resolved.relative_to(active_project_dir.resolve()).as_posix()
+            except ValueError:
+                rel = resolved.as_posix()
+            res_path = "res://" + rel
+            if args.verbose:
+                print(f"Checking: {rel}", file=sys.stderr)
+
+            try:
+                result = subprocess.run(
+                    [godot, "--path", str(active_project_dir), "--headless",
+                     "--script", str(validator), "--", res_path],
+                    capture_output=True, text=True,
+                )
+            except OSError as exc:
+                print(f"  [FAIL] {rel}: {exc}", file=sys.stderr)
+                failed.append(rel)
+                continue
+
+            out = (result.stdout or "") + (result.stderr or "")
+            has_error = result.returncode != 0 or any(marker in out for marker in ERROR_MARKERS)
+
+            if has_error:
+                print(f"  [FAIL] {rel}", file=sys.stderr)
+                for line in out.splitlines():
+                    if line.strip():
+                        print(f"         {line}", file=sys.stderr)
+                failed.append(rel)
+            else:
+                print(f"  [PASS] {rel}")
+
+        print("-" * 80)
+        if failed:
+            print(f" [SCENE CHECK FAILED] {len(failed)} of {len(scenes)} scene(s) failed load validation.",
+                  file=sys.stderr)
+            print("=" * 80, file=sys.stderr)
+            return 1
+        print(f" [SCENE CHECK PASSED] All {len(scenes)} scene(s) loaded cleanly.")
+        print("=" * 80)
         return 0
-
-    print("=" * 80)
-    print(f" [Scene Load Check] Validating {len(scenes)} authored scene(s)...")
-    print(f" Godot Binary : {godot}")
-    print(f" Project Root : {project_dir}")
-    print("=" * 80)
-
-    failed: list[str] = []
-    for scene in scenes:
-        resolved = scene.resolve()
-        try:
-            rel = resolved.relative_to(project_dir).as_posix()
-        except ValueError:
-            rel = resolved.as_posix()
-        res_path = "res://" + rel
-        if args.verbose:
-            print(f"Checking: {rel}", file=sys.stderr)
-
-        try:
-            result = subprocess.run(
-                [godot, "--path", str(project_dir), "--headless",
-                 "--script", str(validator), "--", res_path],
-                capture_output=True, text=True,
-            )
-        except OSError as exc:
-            print(f"  [FAIL] {rel}: {exc}", file=sys.stderr)
-            failed.append(rel)
-            continue
-
-        out = (result.stdout or "") + (result.stderr or "")
-        has_error = result.returncode != 0 or any(marker in out for marker in ERROR_MARKERS)
-
-        if has_error:
-            print(f"  [FAIL] {rel}", file=sys.stderr)
-            for line in out.splitlines():
-                if line.strip():
-                    print(f"         {line}", file=sys.stderr)
-            failed.append(rel)
-        else:
-            print(f"  [PASS] {rel}")
-
-    print("-" * 80)
-    if failed:
-        print(f" [SCENE CHECK FAILED] {len(failed)} of {len(scenes)} scene(s) failed load validation.",
-              file=sys.stderr)
-        print("=" * 80, file=sys.stderr)
-        return 1
-    print(f" [SCENE CHECK PASSED] All {len(scenes)} scene(s) loaded cleanly.")
-    print("=" * 80)
-    return 0
+    finally:
+        if staged_dir is not None:
+            cleanup_verify_project(staged_dir)
 
 
 if __name__ == "__main__":

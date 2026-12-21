@@ -83,46 +83,6 @@ static uint64_t ds_startup_ticks_usec() {
 	return time ? static_cast<uint64_t>(time->get_ticks_usec()) : 0;
 }
 
-static int64_t ds_timing_usec(const Dictionary &p_timings, const char *p_key) {
-	return static_cast<int64_t>(p_timings.get(p_key, static_cast<int64_t>(0)));
-}
-
-static String ds_timing_ms_text(int64_t p_usec) {
-	return String::num(static_cast<double>(p_usec) / 1000.0, 2);
-}
-
-// One parseable startup line for benchmark logs; the same values are exposed
-// through DSContext.get_startup_timings() and DSDiagnosticsSnapshot.
-static String ds_format_startup_timings(const Dictionary &p_timings) {
-	if (p_timings.is_empty()) {
-		return String();
-	}
-	String text = String(dsgd_log::EXTENSION_PREFIX) + "Startup timings (ms): total=" +
-			ds_timing_ms_text(ds_timing_usec(p_timings, "total_usec")) +
-			", settings=" + ds_timing_ms_text(ds_timing_usec(p_timings, "settings_usec")) +
-			", adapter_autotune=" + ds_timing_ms_text(ds_timing_usec(p_timings, "adapter_autotune_usec")) +
-			", vram_guard=" + ds_timing_ms_text(ds_timing_usec(p_timings, "vram_guard_usec")) +
-			", win32_attempt=" + ds_timing_ms_text(ds_timing_usec(p_timings, "win32_attempt_usec")) +
-			", win32_cleanup=" + ds_timing_ms_text(ds_timing_usec(p_timings, "win32_cleanup_usec")) +
-			", publish=" + ds_timing_ms_text(ds_timing_usec(p_timings, "publish_usec")) +
-			", fallback=" + ds_timing_ms_text(ds_timing_usec(p_timings, "fallback_usec"));
-	const Dictionary win32 = static_cast<Dictionary>(p_timings.get("win32", Dictionary()));
-	if (!win32.is_empty()) {
-		text += " | Win32Backend: total=" + ds_timing_ms_text(ds_timing_usec(win32, "total_usec")) +
-				", renderer_gate=" + ds_timing_ms_text(ds_timing_usec(win32, "renderer_gate_usec")) +
-				", preflight=" + ds_timing_ms_text(ds_timing_usec(win32, "preflight_usec")) +
-				", drive_probe=" + ds_timing_ms_text(ds_timing_usec(win32, "drive_probe_usec")) +
-				", runtime_load=" + ds_timing_ms_text(ds_timing_usec(win32, "runtime_load_usec")) +
-				", config=" + ds_timing_ms_text(ds_timing_usec(win32, "config_usec")) +
-				", factory=" + ds_timing_ms_text(ds_timing_usec(win32, "factory_usec")) +
-				", staging_setup=" + ds_timing_ms_text(ds_timing_usec(win32, "staging_setup_usec")) +
-				", queue_setup=" + ds_timing_ms_text(ds_timing_usec(win32, "queue_setup_usec")) +
-				", thread_start=" + ds_timing_ms_text(ds_timing_usec(win32, "thread_start_usec")) +
-				", ready_log=" + ds_timing_ms_text(ds_timing_usec(win32, "ready_log_usec"));
-	}
-	return text;
-}
-
 // Derive the flush mode from the thread that actually executes it. The
 // DSRuntime gate is a snapshot taken earlier on the main thread: a GPU
 // destination staged after that check must not be processed by a worker,
@@ -1395,8 +1355,8 @@ bool DSContext::initialize_ds_locked() {
 #endif
 	// Lightweight sub-timers (microseconds) around each initialization stage so
 	// the startup breakdown can attribute boot CPU time. They do not gate or
-	// reorder any work; the measured values are published through
-	// get_startup_timings(), DSDiagnosticsSnapshot, and one startup log line.
+	// reorder any work; the measured values are exposed on demand through
+	// get_startup_timings() and DSDiagnosticsSnapshot.
 	const uint64_t overall_start = ds_startup_ticks_usec();
 	uint64_t stage_start = overall_start;
 	StartupTimings init_timings;
@@ -1578,7 +1538,6 @@ bool DSContext::initialize_ds_locked() {
 			mark_phase(init_timings.publish_usec);
 			record_timings(true);
 			UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialized with Win32Backend.");
-			UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 			return true;
 		} else {
 			// Never published, so there is nothing to un-publish.
@@ -1604,7 +1563,6 @@ bool DSContext::initialize_ds_locked() {
 		mark_phase(init_timings.fallback_usec);
 		record_timings(false);
 		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialization failed: FallbackBackend could not start.");
-		UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 		return false;
 	}
 	{
@@ -1634,7 +1592,6 @@ bool DSContext::initialize_ds_locked() {
 	mark_phase(init_timings.fallback_usec);
 	record_timings(true);
 	UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "DirectStorage Context initialized with FallbackBackend.");
-	UtilityFunctions::print(ds_format_startup_timings(get_startup_timings()));
 	return true;
 }
 

@@ -545,8 +545,10 @@ void DSTextureCache::apply_vram_budget_guard(const Dictionary &p_adapter) {
 		if (vram_cap_mb > 0 && !max_vram_user_overridden && max_vram_bytes == 0) {
 			_apply_max_vram_mb_locked(vram_cap_mb, evicted);
 			UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) +
-					"Texture cache auto-tune set texture_cache_max_vram_mb=" +
-					String::num_int64(vram_cap_mb) + " MiB (dsgd_extension/auto_tune_for_low_vram_gpu=true and auto_tune_texture_cache_vram_budget=true; set auto_tune_texture_cache_vram_budget=false or a positive texture_cache_max_vram_mb to override).");
+					"Low-VRAM GPU detected (" + String::num_int64(dedicated_mb) +
+					" MiB): texture cache VRAM budget auto-tuned to " +
+					String::num_int64(vram_cap_mb) +
+					" MiB. Override with dsgd_extension/texture_cache_max_vram_mb > 0, or disable dsgd_extension/auto_tune_texture_cache_vram_budget.");
 		}
 	}
 	ds_texture_cache_release_evicted(evicted);
