@@ -1402,19 +1402,19 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 
 static uint64_t estimate_payload_bytes(const DSPreloader::Payload &p_meta);
 
-// Mirrors DSTextureCache::store_texture()'s per-entry prewarm byte rule: the
-// headroom is max(next payload bytes, byte_cap / 4), and the protected set
-// (existing prewarm-origin plus non-evictable bytes) must fit below
-// hard_limit - next_bytes or the store's hard pass would evict an unconsumed
-// prewarm entry.
-static bool prewarm_payload_fits_byte_budget(uint64_t p_protected_bytes, uint64_t p_payload_bytes, uint64_t p_byte_cap) {
+// Admits prewarm payloads against the soft byte_cap enforced by normal
+// (non-prewarm) loads, so a subsequent on-demand store does not immediately
+// evict unconsumed prewarm-origin entries. store_texture()'s +25% prewarm
+// headroom remains a runtime safety cushion for estimation error or
+// concurrent inserts rather than capacity that prewarm plans into.
+static bool prewarm_payload_fits_byte_budget(uint64_t p_protected_bytes, uint64_t p_payload_bytes, uint64_t p_byte_cap, bool p_allow_oversize_first) {
 	if (p_byte_cap == 0) {
 		return true;
 	}
-	const uint64_t headroom = std::max<uint64_t>(p_payload_bytes, p_byte_cap / 4ULL);
-	const uint64_t hard_limit = p_byte_cap > UINT64_MAX - headroom ? UINT64_MAX : p_byte_cap + headroom;
-	const uint64_t hard_target = hard_limit > p_payload_bytes ? hard_limit - p_payload_bytes : 0;
-	return p_protected_bytes <= hard_target;
+	if (p_payload_bytes <= p_byte_cap && p_protected_bytes <= p_byte_cap - p_payload_bytes) {
+		return true;
+	}
+	return p_allow_oversize_first && p_protected_bytes == 0;
 }
 
 // Truncates r_payloads to the budgeted prefix and marks only those admitted
@@ -1431,7 +1431,7 @@ static size_t truncate_prewarm_payloads_for_cache_budget(DSTextureCache *p_cache
 	uint64_t protected_bytes = budget.protected_bytes;
 	while (admitted < total && static_cast<int64_t>(admitted) < static_cast<int64_t>(budget.max_new_entries)) {
 		const uint64_t bytes = estimate_payload_bytes(r_payloads[admitted]);
-		if (!prewarm_payload_fits_byte_budget(protected_bytes, bytes, budget.byte_cap)) {
+		if (!prewarm_payload_fits_byte_budget(protected_bytes, bytes, budget.byte_cap, admitted == 0)) {
 			break;
 		}
 		if (bytes > UINT64_MAX - protected_bytes) {

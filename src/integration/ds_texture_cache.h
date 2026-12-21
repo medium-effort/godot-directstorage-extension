@@ -147,11 +147,12 @@ public:
 	// Snapshot of cache capacity available to a new prewarm batch (C++-only,
 	// not bound). DSPreloader admits a budgeted prefix before enqueueing so an
 	// oversized batch does not stream and then evict its own tail. max_new_entries
-	// counts entries that fit below prewarm_hard_cap(max_entries) without
-	// evicting an existing prewarm-origin or non-evictable entry. byte_cap is 0
-	// when the byte cap is disabled; otherwise protected_bytes is the sum of
-	// resident prewarm-origin and non-evictable entry bytes the batch must fit
-	// around (evictable ordinary entries are reclaimed by store_texture()).
+	// counts entries that fit within the soft max_entries cap enforced by normal
+	// loads without evicting an existing prewarm-origin or non-evictable entry
+	// (prewarm_hard_cap() remains a runtime safety cushion in store_texture()).
+	// byte_cap is 0 when the byte cap is disabled; otherwise protected_bytes is
+	// the sum of resident prewarm-origin and non-evictable entry bytes the batch
+	// must fit around (evictable ordinary entries are reclaimed by store_texture()).
 	struct PrewarmBudget {
 		int max_new_entries = 0;
 		uint64_t protected_bytes = 0;

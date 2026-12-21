@@ -438,8 +438,8 @@ GDEX_TEST(cache_budget, prewarm_budget_counts_protected_entries_and_bytes) {
 
 	const uint64_t mib = 1024ULL * 1024ULL;
 	godot::DSTextureCache::PrewarmBudget budget = cache->get_prewarm_budget();
-	// max_entries 4 -> hard cap 4 + max(1, 4/4) = 5.
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(5));
+	// Admission uses the soft max_entries cap (4), not prewarm_hard_cap() (5).
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(4));
 	GDEX_EXPECT_EQ(budget.protected_bytes, static_cast<uint64_t>(0));
 	GDEX_EXPECT_EQ(budget.byte_cap, static_cast<uint64_t>(2) * mib);
 
@@ -447,14 +447,14 @@ GDEX_TEST(cache_budget, prewarm_budget_counts_protected_entries_and_bytes) {
 	GDEX_ASSERT_TRUE(cache->store("res://cache_budget_ordinary", make_test_texture(0.1f),
 			godot::DSTextureCache::CACHE_MODE_REUSE, "", false, mib));
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(5));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(4));
 	GDEX_EXPECT_EQ(budget.protected_bytes, static_cast<uint64_t>(0));
 
 	// Unconsumed prewarm-origin entry: protected until consumed.
 	GDEX_ASSERT_TRUE(cache->store("res://cache_budget_prewarm", make_test_texture(0.2f),
 			godot::DSTextureCache::CACHE_MODE_REUSE, "", true, mib / 2));
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(4));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(3));
 	GDEX_EXPECT_EQ(budget.protected_bytes, mib / 2);
 
 	// Externally held ordinary entry: non-evictable, counts once.
@@ -462,7 +462,7 @@ GDEX_TEST(cache_budget, prewarm_budget_counts_protected_entries_and_bytes) {
 	GDEX_ASSERT_TRUE(cache->store("res://cache_budget_held", held,
 			godot::DSTextureCache::CACHE_MODE_REUSE, "", false, mib / 4));
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(3));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(2));
 	GDEX_EXPECT_EQ(budget.protected_bytes, mib / 2 + mib / 4);
 
 	// Held prewarm entry carries both flags but is still one slot and one byte charge.
@@ -470,20 +470,20 @@ GDEX_TEST(cache_budget, prewarm_budget_counts_protected_entries_and_bytes) {
 	GDEX_ASSERT_TRUE(cache->store("res://cache_budget_held_prewarm", held_prewarm,
 			godot::DSTextureCache::CACHE_MODE_REUSE, "", true, mib / 8));
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(2));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(1));
 	GDEX_EXPECT_EQ(budget.protected_bytes, mib / 2 + mib / 4 + mib / 8);
 
 	// Consuming the unheld prewarm entry clears prewarm_origin and returns it
 	// to ordinary reclaimable residency.
 	GDEX_ASSERT_TRUE(cache->get_cached("res://cache_budget_prewarm", godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(3));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(2));
 	GDEX_EXPECT_EQ(budget.protected_bytes, mib / 4 + mib / 8);
 
 	// Disabling the byte cap zeroes both byte fields while entry slots stay honest.
 	cache->set_max_vram_mb(0);
 	budget = cache->get_prewarm_budget();
-	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(3));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(budget.max_new_entries), static_cast<int64_t>(2));
 	GDEX_EXPECT_EQ(budget.protected_bytes, static_cast<uint64_t>(0));
 	GDEX_EXPECT_EQ(budget.byte_cap, static_cast<uint64_t>(0));
 }
