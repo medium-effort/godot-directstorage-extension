@@ -144,6 +144,21 @@ public:
 	int64_t get_max_vram_mb() const;
 	int64_t get_cached_bytes() const;
 
+	// Snapshot of cache capacity available to a new prewarm batch (C++-only,
+	// not bound). DSPreloader admits a budgeted prefix before enqueueing so an
+	// oversized batch does not stream and then evict its own tail. max_new_entries
+	// counts entries that fit below prewarm_hard_cap(max_entries) without
+	// evicting an existing prewarm-origin or non-evictable entry. byte_cap is 0
+	// when the byte cap is disabled; otherwise protected_bytes is the sum of
+	// resident prewarm-origin and non-evictable entry bytes the batch must fit
+	// around (evictable ordinary entries are reclaimed by store_texture()).
+	struct PrewarmBudget {
+		int max_new_entries = 0;
+		uint64_t protected_bytes = 0;
+		uint64_t byte_cap = 0;
+	};
+	PrewarmBudget get_prewarm_budget() const;
+
 	// Async prewarm entry points. DSPreloader does the work; these thin
 	// delegates are the GDScript-visible surface (this class is already
 	// registered, DSPreloader is not).
@@ -151,7 +166,10 @@ public:
 	// resolves .import/package remaps internally, skips paths already held
 	// in the caches, enqueues the DSContext stream queue and returns the
 	// stream tag for DSContext::is_prewarm_complete/get_prewarm_progress/
-	// cancel_prewarm. prewarm_gpu_async() is the Phase-2 GPU variant (same
+	// cancel_prewarm. Paths are treated in priority order: when the resolved
+	// batch exceeds the cache budget, the admitted prefix is streamed and the
+	// remaining paths are deferred to normal on-demand load with one summary
+	// warning. prewarm_gpu_async() is the Phase-2 GPU variant (same
 	// contract; GPU-eligible payloads allocate on the render thread and
 	// complete as Texture2DRD, the rest take the memory path under the
 	// same tag). pump_gpu_prewarm() posts at most one pending GPU chunk

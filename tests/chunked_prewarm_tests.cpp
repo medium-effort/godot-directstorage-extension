@@ -13,6 +13,7 @@
 #include "core/ds_context.h"
 #include "formats/dstex_format.h"
 #include "integration/ds_preloader.h"
+#include "integration/ds_resource_format_loader.h"
 #include "integration/ds_texture_cache.h"
 
 #include <godot_cpp/classes/dir_access.hpp>
@@ -82,6 +83,75 @@ bool write_bytes(const char *p_path, const godot::PackedByteArray &p_bytes) {
 
 void put_u32(godot::PackedByteArray &r_bytes, int64_t p_offset, uint32_t p_value) {
 	memcpy(r_bytes.ptrw() + p_offset, &p_value, sizeof(p_value));
+}
+
+void track_cleanup_string(::gdextest::TestContext &ctx, const godot::String &p_path) {
+	ctx.add_teardown([p_path]() {
+		godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+		if (ps != nullptr) {
+			godot::DirAccess::remove_absolute(ps->globalize_path(p_path));
+		}
+	});
+}
+
+godot::PackedByteArray make_rgba8_payload(int p_width, int p_height, uint32_t p_seed) {
+	const int64_t bytes = static_cast<int64_t>(p_width) * static_cast<int64_t>(p_height) * 4;
+	godot::PackedByteArray data;
+	data.resize(bytes);
+	uint8_t *dst = data.ptrw();
+	uint32_t state = p_seed != 0 ? p_seed : 1u;
+	for (int64_t i = 0; i < bytes; ++i) {
+		state = state * 1664525u + 1013904223u;
+		dst[i] = static_cast<uint8_t>(state >> 24);
+	}
+	return data;
+}
+
+bool write_rgba8_dstex(const godot::String &p_path, int p_width, int p_height, uint32_t p_seed) {
+	godot::Ref<godot::DSTex> writer;
+	writer.instantiate();
+	if (writer.is_null() || !writer.is_valid()) {
+		return false;
+	}
+	const godot::PackedByteArray data = make_rgba8_payload(p_width, p_height, p_seed);
+	return writer->write_to_file(p_path, data, p_width, p_height, godot::Image::FORMAT_RGBA8, 1, 1) == godot::OK;
+}
+
+// Mirrors estimate_payload_bytes(): v2 sums per-mip uncompressed footprints.
+uint64_t dstex_payload_bytes(const godot::String &p_path) {
+	godot::Ref<godot::DSTex> reader;
+	reader.instantiate();
+	if (reader.is_null() || !reader.is_valid()) {
+		return 0;
+	}
+	const godot::Dictionary header = reader->read_header(p_path);
+	if (header.is_empty()) {
+		return 0;
+	}
+	uint64_t bytes = 0;
+	const godot::PackedInt32Array sizes = header["mip_uncompressed_sizes"];
+	for (int64_t i = 0; i < sizes.size(); ++i) {
+		if (sizes[i] > 0) {
+			bytes += static_cast<uint64_t>(sizes[i]);
+		}
+	}
+	return bytes;
+}
+
+bool settle_prewarm(godot::DSContext *p_ds, godot::DSTextureCache *p_cache, uint64_t p_tag, godot::OS *p_os, godot::Time *p_time, uint64_t p_timeout_ms = 20000) {
+	const uint64_t deadline = p_time->get_ticks_msec() + p_timeout_ms;
+	while (p_time->get_ticks_msec() < deadline) {
+		if (p_ds->has_stream_pending()) {
+			p_ds->flush_stream_async();
+		}
+		p_ds->collect_completed_results();
+		p_cache->poll_completed(p_tag, 0, 4000);
+		if (p_ds->is_prewarm_complete(p_tag) && p_cache->get_unbuilt_prewarm_count(p_tag) == 0) {
+			return true;
+		}
+		p_os->delay_msec(10);
+	}
+	return false;
 }
 
 } // namespace
@@ -432,4 +502,346 @@ GDEX_TEST_T(layered_prewarm, cpu_prewarm_builds_texture2darray, TAG_INTEGRATION)
 	GDEX_EXPECT_EQ(layered->get_layers(), 2);
 	GDEX_EXPECT_EQ(layered->get_width(), 64);
 	GDEX_EXPECT_EQ(layered->get_height(), 64);
+}
+
+// Budget-aware admission: max_entries 2 gives a prewarm hard cap of 3, so the
+// first three of four paths are queued and resident with zero prewarm
+// evictions, while the fourth is deferred, not marked prewarmed, and loads on
+// demand afterward.
+GDEX_TEST_T(prewarm_budget, truncates_entry_cap_and_defers_tail, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::OS *os = godot::OS::get_singleton();
+	godot::Time *time = godot::Time::get_singleton();
+	if (os == nullptr || time == nullptr) {
+		GDEX_SKIP("OS/Time singletons unavailable.");
+	}
+
+	constexpr int kCount = 4;
+	godot::String paths[kCount];
+	godot::PackedStringArray path_list;
+	for (int i = 0; i < kCount; ++i) {
+		paths[i] = "user://gdextest_prewarm_budget_entry_" + godot::String::num_int64(i) + ".dstex";
+		track_cleanup_string(ctx, paths[i]);
+		if (!write_rgba8_dstex(paths[i], 64, 64, 0x1100u + static_cast<uint32_t>(i))) {
+			GDEX_ABORT_TEST("fixture DSTex write failed");
+		}
+		path_list.push_back(paths[i]);
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(2); // hard cap = 2 + max(1, 2/4) = 3
+	cache->set_max_vram_mb(0);
+	cache->clear();
+	godot::DSPreloader::shutdown();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	cache->_reset_prewarm_eviction_stats_for_testing();
+#endif
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t tag = godot::DSPreloader::prewarm_async(path_list);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+	});
+
+	const godot::Vector2i admitted_progress = ds->get_prewarm_progress(tag);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(admitted_progress.y), static_cast<int64_t>(3));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[0]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[1]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[2]));
+	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(paths[3]));
+
+	if (!settle_prewarm(ds, cache, tag, os, time, 20000)) {
+		const godot::Vector2i progress = ds->get_prewarm_progress(tag);
+		GDEX_FAIL(std::string("budgeted prewarm did not settle (done=") + std::to_string(progress.x) +
+				", total=" + std::to_string(progress.y) + ").");
+		return;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+#endif
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(3));
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[0], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[1], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[2], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[3], godot::DSTextureCache::CACHE_MODE_REUSE).is_null());
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	const godot::Variant loaded = loader->_load(paths[3], godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_REUSE);
+	godot::Ref<godot::Texture2D> loaded_tex(loaded);
+	GDEX_ASSERT_TRUE(loaded_tex.is_valid());
+	GDEX_EXPECT_EQ(loaded_tex->get_width(), 64);
+	GDEX_EXPECT_EQ(loaded_tex->get_height(), 64);
+}
+
+// Byte admission mirrors store_texture()'s per-entry headroom: a 1 MiB cap
+// with 512 KiB payloads admits three entries (1.5 MiB = cap + one-entry
+// headroom) without prewarm eviction and defers the fourth.
+GDEX_TEST_T(prewarm_budget, byte_cap_truncates_with_per_entry_headroom, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::OS *os = godot::OS::get_singleton();
+	godot::Time *time = godot::Time::get_singleton();
+	if (os == nullptr || time == nullptr) {
+		GDEX_SKIP("OS/Time singletons unavailable.");
+	}
+
+	constexpr uint64_t kPayloadBytes = 256ULL * 512ULL * 4ULL; // 512 KiB
+	constexpr int kCount = 4;
+	godot::String paths[kCount];
+	godot::PackedStringArray path_list;
+	for (int i = 0; i < kCount; ++i) {
+		paths[i] = "user://gdextest_prewarm_budget_byte_" + godot::String::num_int64(i) + ".dstex";
+		track_cleanup_string(ctx, paths[i]);
+		if (!write_rgba8_dstex(paths[i], 256, 512, 0x2200u + static_cast<uint32_t>(i))) {
+			GDEX_ABORT_TEST("fixture DSTex write failed");
+		}
+		GDEX_ASSERT_EQ(dstex_payload_bytes(paths[i]), kPayloadBytes);
+		path_list.push_back(paths[i]);
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(16);
+	cache->set_max_vram_mb(1); // 1 MiB byte cap
+	cache->clear();
+	godot::DSPreloader::shutdown();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	cache->_reset_prewarm_eviction_stats_for_testing();
+#endif
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t tag = godot::DSPreloader::prewarm_async(path_list);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+	});
+
+	const godot::Vector2i admitted_progress = ds->get_prewarm_progress(tag);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(admitted_progress.y), static_cast<int64_t>(3));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[0]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[1]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[2]));
+	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(paths[3]));
+
+	if (!settle_prewarm(ds, cache, tag, os, time, 20000)) {
+		const godot::Vector2i progress = ds->get_prewarm_progress(tag);
+		GDEX_FAIL(std::string("byte-budget prewarm did not settle (done=") + std::to_string(progress.x) +
+				", total=" + std::to_string(progress.y) + ").");
+		return;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+#endif
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(3));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(3ULL * kPayloadBytes));
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[0], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[1], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[2], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[3], godot::DSTextureCache::CACHE_MODE_REUSE).is_null());
+}
+
+// A single payload larger than the byte cap still fits as the batch prefix
+// when nothing is protected yet, matching store_texture()'s one-entry overshoot.
+GDEX_TEST_T(prewarm_budget, admits_single_payload_larger_than_byte_cap, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::OS *os = godot::OS::get_singleton();
+	godot::Time *time = godot::Time::get_singleton();
+	if (os == nullptr || time == nullptr) {
+		GDEX_SKIP("OS/Time singletons unavailable.");
+	}
+
+	constexpr uint64_t kPayloadBytes = 512ULL * 768ULL * 4ULL; // 1.5 MiB
+	const godot::String path = "user://gdextest_prewarm_budget_oversize.dstex";
+	track_cleanup_string(ctx, path);
+	if (!write_rgba8_dstex(path, 512, 768, 0x3300u)) {
+		GDEX_ABORT_TEST("fixture DSTex write failed");
+	}
+	GDEX_ASSERT_EQ(dstex_payload_bytes(path), kPayloadBytes);
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(16);
+	cache->set_max_vram_mb(1); // 1 MiB byte cap, smaller than the 1.5 MiB payload
+	cache->clear();
+	godot::DSPreloader::shutdown();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	cache->_reset_prewarm_eviction_stats_for_testing();
+#endif
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	godot::PackedStringArray path_list;
+	path_list.push_back(path);
+	const uint64_t tag = godot::DSPreloader::prewarm_async(path_list);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+	});
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_prewarm_progress(tag).y), static_cast<int64_t>(1));
+
+	if (!settle_prewarm(ds, cache, tag, os, time, 20000)) {
+		GDEX_FAIL("single oversize prewarm did not settle.");
+		return;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+#endif
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(1));
+	GDEX_EXPECT_TRUE(cache->get_cached(path, godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+}
+
+// The paced CPU entry point applies the same prefix admission before queueing.
+GDEX_TEST_T(prewarm_budget, cpu_paced_truncates_before_queueing, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+
+	constexpr int kCount = 3;
+	godot::PackedStringArray path_list;
+	for (int i = 0; i < kCount; ++i) {
+		const godot::String path = "user://gdextest_prewarm_budget_paced_" + godot::String::num_int64(i) + ".dstex";
+		track_cleanup_string(ctx, path);
+		if (!write_rgba8_dstex(path, 64, 64, 0x4400u + static_cast<uint32_t>(i))) {
+			GDEX_ABORT_TEST("fixture DSTex write failed");
+		}
+		path_list.push_back(path);
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(1); // hard cap = 1 + max(1, 1/4) = 2
+	cache->set_max_vram_mb(0);
+	cache->clear();
+	godot::DSPreloader::shutdown();
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t tag = godot::DSPreloader::prewarm_cpu_paced_async(path_list);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+	});
+
+	GDEX_EXPECT_EQ(godot::DSPreloader::get_queued_cpu_prewarm_count(tag), 2);
+	const godot::Vector2i progress = ds->get_prewarm_progress(tag);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(progress.x), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(progress.y), static_cast<int64_t>(2));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(path_list[0]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(path_list[1]));
+	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(path_list[2]));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(0));
+}
+
+// The GPU entry point shares admission: with prefer_gpu=false it stays on the
+// memory route here, so the test is headless-safe and still exercises the
+// prewarm_gpu_async() admission placement.
+GDEX_TEST_T(prewarm_budget, gpu_entry_point_truncates_prefix, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::OS *os = godot::OS::get_singleton();
+	godot::Time *time = godot::Time::get_singleton();
+	if (os == nullptr || time == nullptr) {
+		GDEX_SKIP("OS/Time singletons unavailable.");
+	}
+
+	constexpr int kCount = 3;
+	godot::String paths[kCount];
+	godot::PackedStringArray path_list;
+	for (int i = 0; i < kCount; ++i) {
+		paths[i] = "user://gdextest_prewarm_budget_gpu_" + godot::String::num_int64(i) + ".dstex";
+		track_cleanup_string(ctx, paths[i]);
+		if (!write_rgba8_dstex(paths[i], 64, 64, 0x5500u + static_cast<uint32_t>(i))) {
+			GDEX_ABORT_TEST("fixture DSTex write failed");
+		}
+		path_list.push_back(paths[i]);
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(1); // hard cap = 1 + max(1, 1/4) = 2
+	cache->set_max_vram_mb(0);
+	cache->clear();
+	godot::DSPreloader::shutdown();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	cache->_reset_prewarm_eviction_stats_for_testing();
+#endif
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t tag = godot::DSPreloader::prewarm_gpu_async(path_list, 16, false);
+	GDEX_ASSERT_TRUE(tag != 0);
+	ctx.add_teardown([ds, tag]() {
+		ds->cancel_prewarm(tag);
+	});
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_prewarm_progress(tag).y), static_cast<int64_t>(2));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[0]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[1]));
+	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(paths[2]));
+
+	if (!settle_prewarm(ds, cache, tag, os, time, 20000)) {
+		const godot::Vector2i progress = ds->get_prewarm_progress(tag);
+		GDEX_FAIL(std::string("gpu-entry prewarm did not settle (done=") + std::to_string(progress.x) +
+				", total=" + std::to_string(progress.y) + ").");
+		return;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+#endif
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(2));
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[0], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[1], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[2], godot::DSTextureCache::CACHE_MODE_REUSE).is_null());
 }

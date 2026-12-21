@@ -647,6 +647,38 @@ int DSTextureCache::prewarm_hard_cap(int p_max_entries) {
 	return static_cast<int>(std::min<int64_t>(with_headroom, std::numeric_limits<int>::max()));
 }
 
+DSTextureCache::PrewarmBudget DSTextureCache::get_prewarm_budget() const {
+	std::lock_guard<std::mutex> lock(cache_mutex);
+	PrewarmBudget budget;
+	const int64_t hard_cap = static_cast<int64_t>(prewarm_hard_cap(max_entries));
+	int64_t protected_entries = 0;
+	uint64_t protected_bytes = 0;
+	for (const KeyValue<String, CacheEntry> &kv : cache_map) {
+		const CacheEntry &entry = kv.value;
+		// These are the entries the prewarm hard pass would have to evict:
+		// unconsumed prewarm entries plus entries that cannot be evicted at all
+		// (externally held or in a takeover). Evictable ordinary entries are
+		// reclaimed by store_texture()'s soft pass and do not reduce the batch
+		// budget.
+		if (entry.prewarm_origin || !_is_entry_evictable_locked(kv.key, entry.texture)) {
+			++protected_entries;
+			if (entry.estimated_bytes > UINT64_MAX - protected_bytes) {
+				protected_bytes = UINT64_MAX;
+			} else {
+				protected_bytes += entry.estimated_bytes;
+			}
+		}
+	}
+	const int64_t available_entries = hard_cap - protected_entries;
+	budget.max_new_entries = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(available_entries,
+			std::numeric_limits<int>::max())));
+	if (max_vram_bytes > 0) {
+		budget.byte_cap = static_cast<uint64_t>(max_vram_bytes);
+		budget.protected_bytes = protected_bytes;
+	}
+	return budget;
+}
+
 void DSTextureCache::_remove_entry(const String &p_canonical_path) {
 	if (!cache_map.has(p_canonical_path)) {
 		return;

@@ -171,6 +171,9 @@ public:
 	// Resolve + dedup + enqueue. Returns the DSContext stream tag, or 0 when
 	// DSContext is unavailable. Never blocks: requests sit in stream_queue
 	// until the batch manager drains them via flush_stream_async().
+	// Paths are treated in priority order: when the resolved batch exceeds the
+	// texture cache budget, only the admitted prefix is enqueued and the rest
+	// are deferred to normal on-demand load (one summary warning per batch).
 	static uint64_t prewarm_async(const PackedStringArray &p_paths);
 
 	// Stage 1 scene-prewarm prep. The resolve + enqueue work runs in a native
@@ -208,7 +211,10 @@ public:
 	// Paced CPU/RAM prewarm: resolves payloads and queues them in state().cpu_queue
 	// instead of dumping all requests into DSContext at once. DSRuntime pumps
 	// items via pump_cpu_prewarm() using an adaptive AIMD window when
-	// background_pacing is active.
+	// background_pacing is active. Paths are treated in priority order at queue
+	// time: payloads beyond the current cache budget are deferred to on-demand
+	// load with one summary warning (store_texture() remains authoritative if
+	// the cache changes before the queued items are pumped).
 	static uint64_t prewarm_cpu_paced_async(const PackedStringArray &p_paths);
 	static void pump_cpu_prewarm(int p_max_items, int64_t p_max_bytes);
 	static int get_queued_cpu_prewarm_count(uint64_t p_tag = 0);
@@ -230,7 +236,10 @@ public:
 	// Textures are sliced into render-thread callbacks bounded by
 	// p_chunk_size items, the request cap, and p_max_chunk_bytes (when > 0,
 	// otherwise kGpuPrewarmBytesPerCallback = 16 MiB). Whole textures are
-	// never split. Returns the DSContext stream tag, or 0 when DSContext is unavailable.
+	// never split. Paths are treated in priority order: when the resolved batch
+	// exceeds the texture cache budget, only the admitted prefix is queued and
+	// the rest are deferred to normal on-demand load (one summary warning per
+	// batch). Returns the DSContext stream tag, or 0 when DSContext is unavailable.
 	static uint64_t prewarm_gpu_async(const PackedStringArray &p_paths, int p_chunk_size = 16, bool p_prefer_gpu = true, int64_t p_max_chunk_bytes = 0);
 
 	// True for payloads the GPU path accepts: v2 footprint metadata,
@@ -630,6 +639,9 @@ private:
 	// Shared resolve+dedup core for prewarm_async/prewarm_gpu_async:
 	// boot-warmer index load, cache/engine dedup, payload resolve +
 	// validate. Fills r_payloads, r_skipped_cached, r_skipped_unresolvable.
+	// Callers pass r_payloads through
+	// truncate_prewarm_payloads_for_cache_budget() before enqueueing so the
+	// budgeted priority prefix is marked prewarmed.
 	static void collect_prewarm_payloads(const PackedStringArray &p_paths, std::vector<Payload> &r_payloads, int &r_skipped_cached, int &r_skipped_unresolvable);
 	static void process_gpu_chunk_on_render_thread();
 	static void free_gpu_orphans_on_render_thread();

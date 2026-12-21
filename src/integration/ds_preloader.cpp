@@ -1400,6 +1400,65 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 	return r_out.size() > 0;
 }
 
+static uint64_t estimate_payload_bytes(const DSPreloader::Payload &p_meta);
+
+// Mirrors DSTextureCache::store_texture()'s per-entry prewarm byte rule: the
+// headroom is max(next payload bytes, byte_cap / 4), and the protected set
+// (existing prewarm-origin plus non-evictable bytes) must fit below
+// hard_limit - next_bytes or the store's hard pass would evict an unconsumed
+// prewarm entry.
+static bool prewarm_payload_fits_byte_budget(uint64_t p_protected_bytes, uint64_t p_payload_bytes, uint64_t p_byte_cap) {
+	if (p_byte_cap == 0) {
+		return true;
+	}
+	const uint64_t headroom = std::max<uint64_t>(p_payload_bytes, p_byte_cap / 4ULL);
+	const uint64_t hard_limit = p_byte_cap > UINT64_MAX - headroom ? UINT64_MAX : p_byte_cap + headroom;
+	const uint64_t hard_target = hard_limit > p_payload_bytes ? hard_limit - p_payload_bytes : 0;
+	return p_protected_bytes <= hard_target;
+}
+
+// Truncates r_payloads to the budgeted prefix and marks only those admitted
+// paths as prewarmed. Payloads beyond the cache budget are deferred to normal
+// on-demand load when the scene mounts. Returns the deferred count (0 when
+// nothing was truncated).
+static size_t truncate_prewarm_payloads_for_cache_budget(DSTextureCache *p_cache, std::vector<DSPreloader::Payload> &r_payloads) {
+	if (p_cache == nullptr || r_payloads.empty()) {
+		return 0;
+	}
+	const DSTextureCache::PrewarmBudget budget = p_cache->get_prewarm_budget();
+	const size_t total = r_payloads.size();
+	size_t admitted = 0;
+	uint64_t protected_bytes = budget.protected_bytes;
+	while (admitted < total && static_cast<int64_t>(admitted) < static_cast<int64_t>(budget.max_new_entries)) {
+		const uint64_t bytes = estimate_payload_bytes(r_payloads[admitted]);
+		if (!prewarm_payload_fits_byte_budget(protected_bytes, bytes, budget.byte_cap)) {
+			break;
+		}
+		if (bytes > UINT64_MAX - protected_bytes) {
+			protected_bytes = UINT64_MAX;
+		} else {
+			protected_bytes += bytes;
+		}
+		++admitted;
+	}
+	for (size_t i = 0; i < admitted; ++i) {
+		ds_mark_texture_prewarmed(r_payloads[i].engine_path);
+		if (r_payloads[i].payload_key != r_payloads[i].engine_path) {
+			ds_mark_texture_prewarmed(r_payloads[i].payload_key);
+		}
+	}
+	if (admitted >= total) {
+		return 0;
+	}
+	const size_t deferred = total - admitted;
+	r_payloads.resize(admitted);
+	UtilityFunctions::push_warning("DSPreloader: deferred ", static_cast<int64_t>(deferred), " of ",
+			static_cast<int64_t>(total), " prewarm textures to on-demand load because the texture cache budget is full (",
+			static_cast<int64_t>(admitted), " admitted); raise dsgd_extension/texture_cache_max_entries / ",
+			"texture_cache_max_vram_mb or prewarm in smaller batches.");
+	return deferred;
+}
+
 void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std::vector<Payload> &r_payloads, int &r_skipped_cached, int &r_skipped_unresolvable) {
 	DSTextureCache *cache = DSTextureCache::get_singleton();
 	ResourceLoader *rl = ResourceLoader::get_singleton();
@@ -1472,10 +1531,6 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 				r_skipped_cached++;
 				continue;
 			}
-		}
-		ds_mark_texture_prewarmed(payload.engine_path);
-		if (payload.payload_key != payload.engine_path) {
-			ds_mark_texture_prewarmed(payload.payload_key);
 		}
 		r_payloads.push_back(payload);
 	}
@@ -1839,7 +1894,7 @@ void DSPreloader::warn_if_scene_prep_exceeds_cache_cap(const String &p_scene_pat
 			: String("'") + p_scene_path + String("'");
 	UtilityFunctions::push_warning("DSPreloader: scene prewarm for ", source,
 			" resolved ", path_count, " textures, more than texture_cache_max_entries (", cap,
-			"). The cache will evict entries during prewarm; raise dsgd_extension/texture_cache_max_entries or pass an explicit dependency list.");
+			"). Prewarm keeps a budgeted prefix within the cache budget (up to the bounded hard cap) and defers the rest to on-demand load; raise dsgd_extension/texture_cache_max_entries or pass an explicit dependency list.");
 }
 
 void DSPreloader::scene_prep_entry(void *p_userdata) {
@@ -2051,6 +2106,7 @@ uint64_t DSPreloader::prewarm_async(const PackedStringArray &p_paths) {
 	int skipped_cached = 0;
 	int skipped_unresolvable = 0;
 	collect_prewarm_payloads(p_paths, payloads, skipped_cached, skipped_unresolvable);
+	truncate_prewarm_payloads_for_cache_budget(prewarm_cache, payloads);
 
 	// Tag first with an empty list (total 0); each stream enqueue below bumps
 	// the tag total by exactly one, so total == tracked request count and
@@ -2169,6 +2225,7 @@ uint64_t DSPreloader::prewarm_cpu_paced_async(const PackedStringArray &p_paths) 
 	int skipped_cached = 0;
 	int skipped_unresolvable = 0;
 	collect_prewarm_payloads(p_paths, payloads, skipped_cached, skipped_unresolvable);
+	truncate_prewarm_payloads_for_cache_budget(prewarm_cache, payloads);
 
 	uint64_t tag = ctx->prewarm_async(PackedStringArray());
 	size_t total_units = 0;
@@ -2576,6 +2633,7 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 	int skipped_cached = 0;
 	int skipped_unresolvable = 0;
 	collect_prewarm_payloads(p_paths, payloads, skipped_cached, skipped_unresolvable);
+	truncate_prewarm_payloads_for_cache_budget(prewarm_cache, payloads);
 
 	// Evaluated once up front: render-side alloc re-validates per chunk, and
 	// anything ineligible (or late-unavailable GPU) stays on the memory path.
