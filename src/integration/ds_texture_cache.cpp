@@ -1431,7 +1431,10 @@ void DSTextureCache::_apply_max_vram_mb_locked(int64_t p_mb, std::vector<Ref<Tex
 	warned_vram_over_budget = false;
 
 	const uint64_t cap = static_cast<uint64_t>(max_vram_bytes);
-	_evict_to_byte_budget_locked(r_evicted, cap, false);
+	// Match store_texture(): the byte budget is a retention target for ordinary
+	// evictable entries, so unconsumed prewarm-origin entries stay protected
+	// until consumed or cleared.
+	_evict_to_byte_budget_locked(r_evicted, cap, true);
 	if (total_cached_bytes > cap) {
 		warned_vram_over_budget = true;
 		UtilityFunctions::push_warning("DSTextureCache: byte budget (",

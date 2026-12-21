@@ -1232,7 +1232,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	const bool gpu_codec_ok = p_compression_format == static_cast<int>(DSCompressionFormat::NONE) ||
 			p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE);
 	const GpuSourceGate source_gate = _check_gpu_source(p_file_path, p_use_sub_threads);
-	const bool can_attempt_gpu = gpu_active && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
+	const bool can_attempt_gpu = gpu_active && ds_ctx->get_prefer_gpu() && p_is_v2 && p_array_layers > 1 && !p_as_image_texture &&
 			source_gate.ok() && rd != nullptr && rs != nullptr && rs->is_on_render_thread() &&
 			rs->get_current_rendering_driver_name().to_lower() == "d3d12" && gpu_codec_ok;
 

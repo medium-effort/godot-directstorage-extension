@@ -1003,6 +1003,64 @@ GDEX_TEST_T(loader, prefer_gpu_false_records_prefer_gpu_disabled_on_worker_threa
 	GDEX_EXPECT_EQ(reason_count("worker_thread"), worker_before);
 }
 
+// When caller explicitly sets DSContext::set_prefer_gpu(false) while GPU
+// decompression is enabled, a render-thread layered load must skip the GPU
+// upload path (returning CPU Texture2DArray, not Texture2DArrayRD) and record
+// prefer_gpu_disabled without incrementing loader_gpu_loads.
+GDEX_TEST_T(loader, prefer_gpu_false_skips_gpu_for_layered_on_render_thread, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+	if (rs == nullptr || !rs->is_on_render_thread() ||
+			rs->get_current_rendering_driver_name().to_lower() != "d3d12" ||
+			!ds->is_d3d12_backend() || !ds->is_gpu_decompression_enabled() ||
+			rs->get_rendering_device() == nullptr) {
+		GDEX_SKIP("prefer_gpu render-thread layered case requires a live D3D12 RenderingDevice on the render thread.");
+	}
+
+	const bool prev_prefer_gpu = ds->get_prefer_gpu();
+	ds->set_prefer_gpu(false);
+	const char *dstex_path = "user://gdextest_loader_prefer_gpu_false_rt.dstex";
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	ctx.add_teardown([ds, prev_prefer_gpu, cache, dstex_path]() {
+		ds->set_prefer_gpu(prev_prefer_gpu);
+		cache->clear();
+		memdelete(cache);
+		remove_user_file(dstex_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_layered_loader_dstex(dstex_path));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	auto reason_count = [ds](const char *p_reason) -> int64_t {
+		const godot::Dictionary counts = ds->get_loader_stats()["loader_cpu_fallbacks"];
+		const godot::String key(p_reason);
+		return counts.has(key) ? static_cast<int64_t>(counts[key]) : static_cast<int64_t>(0);
+	};
+
+	const int64_t prefer_gpu_before = reason_count("prefer_gpu_disabled");
+	const int64_t gpu_loads_before = static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]);
+
+	const godot::Variant result = loader->_load(
+			godot::String(dstex_path), godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+
+	godot::Ref<godot::TextureLayered> layered(result);
+	GDEX_ASSERT_TRUE(layered.is_valid());
+	GDEX_EXPECT_FALSE(layered->is_class("Texture2DArrayRD"));
+	GDEX_EXPECT_EQ(reason_count("prefer_gpu_disabled"), prefer_gpu_before + 1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]), gpu_loads_before);
+}
+
 GDEX_TEST_T(loader, archived_layered_entry_loads_as_texture2darray, TAG_INTEGRATION) {
 	const char *dstex_path = "user://gdextest_loader_archived_layered.dstex";
 	const char *dspkg_path = "user://gdextest_loader_archived_layered.dspkg";

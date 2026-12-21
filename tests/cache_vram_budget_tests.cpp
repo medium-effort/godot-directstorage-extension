@@ -353,3 +353,47 @@ GDEX_TEST(cache_vram_budget, high_entry_count_mixed_sizes_and_prewarm_retention)
 	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(1600 * kMib));
 	GDEX_EXPECT_GT(cache->get_cached_bytes(), static_cast<int64_t>(1280 * kMib));
 }
+
+GDEX_TEST(cache_vram_budget, set_max_vram_mb_protects_unconsumed_prewarm_entries) {
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(64);
+	cache->set_max_vram_mb(0);
+	cache->clear();
+	cache->_reset_prewarm_eviction_stats_for_testing();
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const int64_t kEntryBytes = 4 * kMib;
+	GDEX_ASSERT_TRUE(cache->store("res://pw_budget_ord_0.png", make_test_texture(0.1f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), false,
+			static_cast<uint64_t>(kEntryBytes)));
+	GDEX_ASSERT_TRUE(cache->store("res://pw_budget_ord_1.png", make_test_texture(0.2f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), false,
+			static_cast<uint64_t>(kEntryBytes)));
+	GDEX_ASSERT_TRUE(cache->store("res://pw_budget_pw_0.png", make_test_texture(0.3f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true,
+			static_cast<uint64_t>(kEntryBytes)));
+	GDEX_ASSERT_TRUE(cache->store("res://pw_budget_pw_1.png", make_test_texture(0.4f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true,
+			static_cast<uint64_t>(kEntryBytes)));
+
+	cache->set_max_vram_mb(4);
+	GDEX_EXPECT_FALSE(cache->has_cached("res://pw_budget_ord_0.png"));
+	GDEX_EXPECT_FALSE(cache->has_cached("res://pw_budget_ord_1.png"));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://pw_budget_pw_0.png"));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://pw_budget_pw_1.png"));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(8 * kMib));
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+
+	// Consuming prewarm entries clears prewarm_origin, making them eligible for
+	// ordinary byte-cap eviction on the next budget update.
+	GDEX_ASSERT_TRUE(cache->get_cached("res://pw_budget_pw_0.png", godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	GDEX_ASSERT_TRUE(cache->get_cached("res://pw_budget_pw_1.png", godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
+	cache->set_max_vram_mb(4);
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(4 * kMib));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(1));
+}

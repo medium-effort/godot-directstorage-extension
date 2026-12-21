@@ -1400,8 +1400,6 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 	return r_out.size() > 0;
 }
 
-static uint64_t estimate_payload_bytes(const DSPreloader::Payload &p_meta);
-
 // Truncates r_payloads to the entry-capped prefix and marks only those admitted
 // paths as prewarmed. The retention VRAM byte budget is intentionally not an
 // active-scene admission limit: deferred textures still load into the same VRAM

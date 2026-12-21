@@ -56,6 +56,9 @@ static func set_prefer_gpu(prefer_gpu: bool) -> void:
 
 ## Returns the current session destination preference.
 static func get_prefer_gpu() -> bool:
+	var ctx: Object = Engine.get_singleton("DSContext") if Engine.has_singleton("DSContext") else null
+	if ctx != null and ctx.has_method("get_prefer_gpu"):
+		return bool(ctx.call("get_prefer_gpu"))
 	return _debug_prefer_gpu
 
 
@@ -515,7 +518,7 @@ static func load_threaded_request(
 	if _is_scene_path(path) and cache_mode == ResourceLoader.CACHE_MODE_REUSE and runtime != null:
 		if _active_scene_loads.has(path):
 			return OK
-		var scene_tag: int = int(runtime.call("start_scene_prewarm", path, PackedStringArray(), 16, _debug_prefer_gpu))
+		var scene_tag: int = int(runtime.call("start_scene_prewarm", path, PackedStringArray(), 16, get_prefer_gpu()))
 		if scene_tag > 0:
 			_active_scene_loads[path] = {
 				"scene_tag": scene_tag,
@@ -526,7 +529,7 @@ static func load_threaded_request(
 		if _active_texture_loads.has(path):
 			return OK
 		var tex_arr := PackedStringArray([path])
-		var tex_tag: int = PRELOADER_SCRIPT.prewarm_gpu_async(tex_arr, 16, _debug_prefer_gpu) if PRELOADER_SCRIPT.is_gpu_prewarm_available() else PRELOADER_SCRIPT.prewarm_async(tex_arr)
+		var tex_tag: int = PRELOADER_SCRIPT.prewarm_gpu_async(tex_arr, 16, get_prefer_gpu()) if PRELOADER_SCRIPT.is_gpu_prewarm_available() else PRELOADER_SCRIPT.prewarm_async(tex_arr)
 		if tex_tag > 0:
 			runtime.call("track_prewarm", tex_tag)
 			_active_texture_loads[path] = {
@@ -640,7 +643,7 @@ static func request_load(
 ) -> LOAD_TASK_SCRIPT:
 	var task: LOAD_TASK_SCRIPT = LOAD_TASK_SCRIPT.new(path)
 	var resolved_timeout: int = maxi(0, timeout_ms)
-	task._set_prefer_gpu(_debug_prefer_gpu)
+	task._set_prefer_gpu(get_prefer_gpu())
 	var tree: SceneTree = _get_scene_tree()
 	if tree == null:
 		var sync_res: Resource = ResourceLoader.load(path, type_hint, cache_mode)
@@ -761,7 +764,7 @@ static func prewarm(
 		task._complete(msg)
 		return task
 
-	var use_gpu: bool = _debug_prefer_gpu if prefer_gpu == null else bool(prefer_gpu)
+	var use_gpu: bool = get_prefer_gpu() if prefer_gpu == null else bool(prefer_gpu)
 	var tag: int = 0
 	if PRELOADER_SCRIPT.is_gpu_prewarm_available():
 		tag = PRELOADER_SCRIPT.prewarm_gpu_async(wanted, chunk_size, use_gpu, max_chunk_bytes)

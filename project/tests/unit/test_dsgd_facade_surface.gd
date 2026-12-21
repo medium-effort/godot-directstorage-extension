@@ -58,6 +58,20 @@ func test_prefer_gpu_public_api_and_debug_aliases_share_state() -> void:
 	assert_true(DSGD.get_debug_prefer_gpu(), "debug setter updates the debug getter")
 
 
+func test_prefer_gpu_reads_direct_dscontext_override() -> void:
+	if not Engine.has_singleton("DSContext"):
+		pass_test("DSContext singleton unavailable")
+		return
+	var ctx: Object = Engine.get_singleton("DSContext")
+	if not ctx.has_method("set_prefer_gpu") or not ctx.has_method("get_prefer_gpu"):
+		pass_test("DSContext prefer_gpu bindings unavailable")
+		return
+	ctx.call("set_prefer_gpu", false)
+	assert_false(DSGD.get_prefer_gpu(), "DSGD.get_prefer_gpu() reflects direct DSContext.set_prefer_gpu(false)")
+	ctx.call("set_prefer_gpu", true)
+	assert_true(DSGD.get_prefer_gpu(), "DSGD.get_prefer_gpu() reflects direct DSContext.set_prefer_gpu(true)")
+
+
 func test_request_load_records_public_prefer_gpu_choice() -> void:
 	DSGD.set_prefer_gpu(false)
 	var task: DSLoadTask = DSGD.request_load(MISSING_TEXTURE)
