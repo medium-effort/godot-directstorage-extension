@@ -25,6 +25,9 @@ Consequences for game code:
 
 The synchronous fallback path still exists for small or unsupported scenes. Game code must work on both paths, but the sliced path is the one that exposes ordering assumptions.
 
+> [!IMPORTANT]
+> **What `budget_usec` does not cover:** `DSGD.mount_scene_async()` does **not** prewarm textures (pass a prewarmed `PackedScene` or call `DSGD.load_and_mount_async()` instead), and `budget_usec` slices only node instantiation and attachment, not heavy `_ready()` cascades (especially inside atomic scripted subtrees) or first-frame shader/PSO compilation. To smooth mount-frame spikes on real worlds, pair slicing with `warm_pso = true` and/or `staged_reveal = true` and keep `_ready()` work light. See [Which API Should I Use?](dsgd-facade-guide.md#which-api-should-i-use).
+
 ## 2. Design Rules
 
 ### Start gameplay after the mount returns

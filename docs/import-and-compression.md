@@ -18,6 +18,9 @@ The 2D importer converts `.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, and `.dds` so
 
 Three presets are provided: **3D (Streaming)** (the default), **CPU / ImageTexture (2D, UI, Decals)** (uncompressed, no mipmaps, CPU-loaded), and **Project Default**, which follows `dsgd_extension/default_import_profile`. Existing `.import` files keep their stored values on reimport; the project setting only affects new imports. A pure 2D project should normally use Godot's own `Texture2D` importer instead of this addon.
 
+> [!NOTE]
+> **Godot 4.8 opt-in texture streaming:** Textures imported as `.dstex` cannot use Godot 4.8's opt-in texture streaming until `dsgd` adds mip-level streaming support. Keep textures on Godot's built-in `.ctex` importer if you need that feature today.
+
 ---
 
 ## 2. GDeflate Compression Level

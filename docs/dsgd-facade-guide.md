@@ -14,6 +14,16 @@ Because it replaces parts of Godot's built-in loading and scene-tree APIs (such 
 
 Every `DSGD.*` method preserves Godot's leading arguments, defaults, and return types where applicable, and **falls back automatically to standard Godot APIs** when the `/root/DSRuntime` autoload is absent or an asset, mode, or scene is small or unsupported.
 
+### Which API Should I Use?
+
+| Call Site | Texture Batching | Slices Mount | Use When |
+| :--- | :---: | :---: | :--- |
+| Plain `load()` / `ResourceLoader.load()` | No (1 texture at a time) | No | Zero-code-change baseline, small/rarely-loaded assets, or primarily shrinking VRAM-compressed texture footprint on disk. Do not expect cold-boot speedups on NVMe without batching. |
+| `DSGD.load_threaded_request()` / `_get_status()` / `_get()` | Yes (for `.tscn`/`.scn` & textures with `CACHE_MODE_REUSE`) | No | Existing code that already polls `ResourceLoader.load_threaded_*` and only wants a prefix swap. |
+| `DSGD.request_load()` / `DSGD.load_async()` | Yes (off-thread scene prep + boot/tail prewarm) | No | Loading a `PackedScene` or asset asynchronously when you want batched DirectStorage I/O, progress signals, cancellation, failure codes, or an opt-in `timeout_ms` before deciding when to mount it. |
+| `DSGD.mount_scene_async(parent, packed, options)` | No (does not prewarm) | Yes (instantiate, attach, optional reveal) | You **already hold a prewarmed `PackedScene`** and want frame-budgeted entry into the tree. `budget_usec` slices node instantiation/attachment only, not `_ready()` cascades or first-frame shader/PSO compilation. |
+| `DSGD.load_and_mount_async(parent, scene_path, options)` | Yes | Yes | Default single-call path for scene transitions: awaits batched texture prewarm via `request_load()`, then slices mounting via `mount_scene_async()`, leaving `parent` unchanged on failure. |
+
 ---
 
 ## 1. Godot Built-In API -> `DSGD` Mapping

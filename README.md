@@ -20,7 +20,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 - **GDeflate Texture Compression**: Uses Godot's import pipeline to encode `.png`, `.jpg`, `.jpeg`, `.webp`, `.tga`, and `.dds` textures into GDeflate-compressed `.dstex` payloads (instead of `.ctex`, leaving source files untouched) for a smaller footprint than uncompressed S3TC `.ctex` and fast GPU decompression. See the [Migration Guide](docs/migration-guide.md) and [Benchmarks](docs/benchmarks.md) for lossless `.ctex` tradeoffs.
 - **Automatic Export Packaging**: Packs `.dstex` assets into a single `textures.dspkg` archive for low-overhead DirectStorage offset streaming (with optional basic TOC encryption), and deploys DirectStorage DLLs and license notices beside exported binaries.
 - **Cross-Platform Software Fallback**: Runs the exact same `.dstex` and `.dspkg` assets on Linux, macOS, and non-D3D12 Windows via `SoftwareFallback` (multi-threaded CPU Zstd/GDeflate decompression).
-- **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes. Drop-in alone primarily delivers the exported footprint reduction (for VRAM-compressed textures) and storage-bandwidth relief; cold-boot and level-load speedups require batched prewarming (`DSGD.request_load()`, `DSGD.prewarm()`, or `DSPreloader`) rather than per-texture synchronous `load()` calls.
+- **Drop-in `ResourceLoader` Integration**: Hooks Godot's `load()` transparently via `DSResourceFormatLoader` so existing scenes and scripts load `.dstex` and `.dspkg` assets with no code changes.<sup><a href="#note-3">***</a></sup>
 - **Async Texture Prewarming**: Provides `DSTextureCache` and `DSPreloader` for tagged, stutter-free background texture streaming and VRAM budget management.
 - **Texture Migration Tool**: Includes an editor dialog (**Project > Tools > dsgd Tools... (DirectStorage) > Migrate textures to DirectStorage...**) to batch-convert existing project textures to `.dstex`.
 - **LightmapGI Layered Streaming**: A `DirectStorage Texture2DArray` importer converts baked lightmap atlases into layered 2D_ARRAY `.dstex` assets that stream through DirectStorage. Re-bakes can restore the importer automatically, and existing `.ctexarray` sidecars can be migrated while keeping their slice grid and UID.
@@ -38,6 +38,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 - **Pure 2D, pixel-art, or UI-heavy games**: Godot's built-in importer already supports Lossless/Lossy PNG and WebP `.ctex` compression (which is usually smaller for 2D art and can also be smaller than raw+GDeflate `.dstex` for medium lossless assets in 3D projects) and avoids `.dstex` GPU padding and compatibility caveats. Choose `VRAM Uncompressed` `.dstex` only when you need exact pixels plus the DirectStorage GPU prewarm path and have VRAM and package-size headroom, not for disk savings.
 - **Lightweight or low-asset 3D games**: If your project only ships tens of megabytes of textures, load times are already short enough that adding a separate `textures.dspkg` archive, D3D12 requirement, and runtime DLL deployment brings little practical gain. Even for disk size, GDeflate/Zstd mainly shrink large `VRAM Compressed` S3TC/BPTC or large uncompressed RGBA8 textures; savings on small textures are minimal.
 - **Geometry- or shader-bound scenes**: `dsgd` accelerates texture I/O and upload, not `.res` mesh loading, node instantiation, or PSO/shader compilation.
+- **Projects relying on Godot 4.8's opt-in texture streaming**: Textures imported as `.dstex` cannot use Godot 4.8's opt-in texture streaming until `dsgd` adds mip-level streaming support (see [Texture Import & Compression](docs/import-and-compression.md)).
 - **Non-D3D12, mobile, or web projects**: DirectStorage hardware DMA only runs on Windows D3D12 (x64); mobile and web are unsupported. Embed PCK exports are supported on desktop, but `textures.dspkg` must stay a standalone file beside the executable (embedding the archive inside the PCK disables DirectStorage DMA).
 
 ## Supported Platforms
@@ -110,7 +111,7 @@ The DirectStorage runtime DLLs are installed under `bin/x64/` or `bin/arm64/` to
 - [x] Windows on ARM support (build, CI, and a WARP backend-init smoke are in place; GPU decompression and hardware behavior on ARM64 remain untested)
 - [x] Support Embed PCK binary format (desktop; `textures.dspkg` stays a standalone file beside the executable; the pack scan reports `status=unverified` when the executable cannot be resolved)
 - [x] Zstd asset compression export for MacOS/Linux for faster CPU decompression
-- [ ] Support mip-level texture streaming (Godot 4.8.x)
+- [ ] Support mip-level texture streaming (Godot 4.8.x) - until then, `.dstex` textures cannot use Godot 4.8's opt-in texture streaming
 - [ ] Full on GPU Zstd decompression support (DirectStorage 1.4)
 
 ## Contributing
@@ -150,6 +151,7 @@ List of models used:
 - Gemini 3.8 Flash
 - Gemini 4 Argon
 - Gemini 4 Hydrogen
+- Gemini Helium
 - Gemini 4 Neon
 - Claude Opus 4.6
 - Claude Sonnet 4.6
@@ -159,7 +161,8 @@ List of models used:
 - Muse Spark 1.3 Contributor
 - Hy4 Flash
 - Deepseek V4.1 Flash 1017
-- Beam Free
+- Deepseek V4.1 Flash 1214
+- Beam Contributor
 - Kimi K3
 - GPT 5 Luna
 
@@ -173,3 +176,6 @@ List of models used:
 
 <a id="note-2"></a>
 \*\* Full DirectStorage DMA and GPU GDeflate decompression require Windows 10/11 (x64) with Godot's D3D12 renderer. The same sources and `.dspkg`/`.dstex` assets also run cross-platform on desktop (Linux, macOS, and non-D3D12 Windows) via the `SoftwareFallback` backend (multi-threaded CPU decompression). Export-time texture codec is selected per export with `dsgd_extension/export_texture_compression` (Keep Source, Recompress to GDeflate, Recompress to Zstd, Uncompressed), defaulting to Keep Source on Windows and Recompress to Zstd on Linux/macOS. Zstd is the fastest CPU-decoding option on non-DirectStorage targets; Windows exports keep source until a DirectStorage 1.4 runtime path exists.
+
+<a id="note-3"></a>
+\*\*\* Drop-in `ResourceLoader.load()` alone primarily delivers the exported footprint reduction (for VRAM-compressed textures) and storage-bandwidth relief; cold-boot and level-load speedups require batched prewarming (`DSGD.request_load()`, `DSGD.load_and_mount_async()`, `DSGD.prewarm()`, or `DSPreloader`) rather than per-texture synchronous `load()` calls. See [Which API Should I Use?](docs/dsgd-facade-guide.md#which-api-should-i-use).

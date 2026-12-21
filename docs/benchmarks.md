@@ -192,8 +192,8 @@ As a result, migrating Lossless textures to `VRAM Uncompressed` can increase net
 When evaluating `dsgd` on your own project:
 
 1. **Measure boot milestones separately**: record **pre-script**, **menu-ready**, and **playable** individually. Do not collapse them into one "boot time" when a splash screen or main menu overlaps loading.
-2. **Isolate each delta**: compare **renderer** (Vulkan vs. D3D12), **extension drop-in** (`.ctex` vs. `.dstex` with existing `load()`), and **batched prewarm / sliced mount** (`DSGD.request_load()` / `DSPreloader` / `DSGD.mount_scene_async()`) as separate measurements.
-3. **Separate metrics**: report **disk/package size**, **resident VRAM**, **wall-clock load time**, and **frame spikes** during mount/reveal independently rather than extrapolating one from another.
+2. **Isolate each delta**: compare **renderer** (Vulkan vs. D3D12), **extension drop-in** (`.ctex` vs. `.dstex` with existing `load()`), and **batched prewarm / sliced mount** (`DSGD.request_load()` / `DSGD.load_and_mount_async()` / `DSPreloader` / `DSGD.mount_scene_async()`) as separate measurements. On NVMe, drop-in `.dstex` alone is primarily a footprint and bandwidth-bound storage optimization rather than a cold-boot speedup.
+3. **Separate metrics**: report **disk/package size**, **resident VRAM**, **wall-clock load time**, and **frame spikes** during mount/reveal independently rather than extrapolating one from another. When evaluating `mount_scene_async()` spikes, test `warm_pso=true` and/or `staged_reveal=true` separately: `budget_usec` alone slices instantiation and attachment, not `_ready()` cascades or first-frame shader/PSO compilation.
 
 ---
 
