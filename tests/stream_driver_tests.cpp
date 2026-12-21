@@ -16,8 +16,10 @@
 #include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/memory.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 
 namespace {
@@ -1109,4 +1111,205 @@ GDEX_TEST_T(stream_driver, baseline_outlier_guard_and_slow_latch_via_tick, TAG_I
 	GDEX_EXPECT_NEAR(driver.get_baseline_ema_ms(), 0.05 * 8.0 + 0.95 * 26.4, 1e-9);
 	GDEX_EXPECT_TRUE(driver.get_slow_baseline_active());
 	driver.shutdown();
+}
+
+GDEX_TEST_T(stream_driver, join_stream_tasks_waits_for_in_flight_tick, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	const bool was_initialized = ds->is_initialized();
+	if (!was_initialized) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	auto bug_detected = std::make_shared<std::atomic<bool>>(false);
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+	ctx.add_teardown([ds, was_initialized, bug_detected]() {
+		if (bug_detected->load()) {
+			return;
+		}
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		if (was_initialized) {
+			if (!ds->is_initialized()) {
+				ds->initialize_ds();
+			}
+		} else if (ds->is_initialized()) {
+			ds->shutdown_ds();
+		}
+	});
+
+	const auto elapsed_ms = [](std::chrono::steady_clock::time_point p_start) -> int64_t {
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - p_start).count();
+	};
+
+	// Control leg: a sequential join_stream_tasks() on a live driver is fast
+	// and leaves the context initialized.
+	ds->tick_stream(0.016, false);
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(ds->get_stream_driver()));
+	const auto control_start = std::chrono::steady_clock::now();
+	const bool control_joined = ds->join_stream_tasks();
+	const int64_t control_ms = elapsed_ms(control_start);
+	GDEX_EXPECT_TRUE(control_joined);
+	GDEX_EXPECT_TRUE(ds->get_stream_driver() == nullptr);
+	GDEX_EXPECT_TRUE(ds->is_initialized());
+	GDEX_EXPECT_TRUE(control_ms < 1000);
+
+	// Reset and create a driver for the parked-tick race.
+	ds->shutdown_ds();
+	GDEX_ASSERT_TRUE(ds->initialize_ds());
+	ds->tick_stream(0.016, false);
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(ds->get_stream_driver()));
+
+	constexpr int64_t kReleaseDelayMs = 400;
+	constexpr int64_t kThresholdMs = 250;
+	godot::DSStreamDriver::_debug_arm_tick_gate_for_testing();
+	std::thread ticker([ds]() {
+		ds->tick_stream(0.016, false);
+	});
+	const bool gate_entered = godot::DSStreamDriver::_debug_wait_tick_gate_entered_for_testing(2000);
+	if (!gate_entered) {
+		godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+		ticker.join();
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		GDEX_EXPECT_TRUE(gate_entered);
+		return;
+	}
+
+	std::thread releaser([bug_detected, kReleaseDelayMs]() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(kReleaseDelayMs));
+		if (!bug_detected->load()) {
+			godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+		}
+	});
+
+	const auto race_start = std::chrono::steady_clock::now();
+	const bool joined = ds->join_stream_tasks();
+	const int64_t elapsed = elapsed_ms(race_start);
+	if (elapsed < kThresholdMs) {
+		bug_detected->store(true);
+	}
+
+	GDEX_EXPECT_TRUE(gate_entered);
+	GDEX_EXPECT_TRUE(elapsed >= kThresholdMs);
+	GDEX_EXPECT_TRUE(joined);
+	GDEX_EXPECT_TRUE(ds->get_stream_driver() == nullptr);
+	GDEX_EXPECT_TRUE(ds->is_initialized());
+
+	if (bug_detected->load()) {
+		ticker.detach();
+		releaser.detach();
+		return;
+	}
+	ticker.join();
+	releaser.join();
+	godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+	ds->shutdown_ds();
+	GDEX_ASSERT_TRUE(ds->initialize_ds());
+}
+
+GDEX_TEST_T(stream_driver, shutdown_ds_waits_for_in_flight_tick, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton absent.");
+	}
+	const bool was_initialized = ds->is_initialized();
+	if (!was_initialized) {
+		GDEX_ASSERT_TRUE(ds->initialize_ds());
+	}
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	cache->set_enabled(true);
+	auto bug_detected = std::make_shared<std::atomic<bool>>(false);
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+	ctx.add_teardown([ds, was_initialized, bug_detected]() {
+		if (bug_detected->load()) {
+			return;
+		}
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		if (was_initialized) {
+			if (!ds->is_initialized()) {
+				ds->initialize_ds();
+			}
+		} else if (ds->is_initialized()) {
+			ds->shutdown_ds();
+		}
+	});
+
+	const auto elapsed_ms = [](std::chrono::steady_clock::time_point p_start) -> int64_t {
+		return std::chrono::duration_cast<std::chrono::milliseconds>(
+				std::chrono::steady_clock::now() - p_start).count();
+	};
+
+	// Control leg: measure the fixture backend's healthy teardown cost.
+	ds->tick_stream(0.016, false);
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(ds->get_stream_driver()));
+	const auto control_start = std::chrono::steady_clock::now();
+	ds->shutdown_ds();
+	const int64_t control_ms = elapsed_ms(control_start);
+	GDEX_EXPECT_TRUE(ds->was_last_shutdown_clean());
+	GDEX_EXPECT_FALSE(ds->is_initialized());
+	GDEX_EXPECT_TRUE(ds->get_stream_driver() == nullptr);
+	GDEX_EXPECT_TRUE(control_ms < 5000);
+
+	// Reset and create a driver for the parked-tick race.
+	GDEX_ASSERT_TRUE(ds->initialize_ds());
+	ds->tick_stream(0.016, false);
+	GDEX_ASSERT_NOT_NULL(static_cast<void *>(ds->get_stream_driver()));
+
+	const int64_t release_delay_ms = std::clamp<int64_t>(control_ms * 8 + 500, 1500, 3000);
+	const int64_t threshold_ms = std::clamp<int64_t>(control_ms * 4 + 200, 800, 1500);
+
+	godot::DSStreamDriver::_debug_arm_tick_gate_for_testing();
+	std::thread ticker([ds]() {
+		ds->tick_stream(0.016, false);
+	});
+	const bool gate_entered = godot::DSStreamDriver::_debug_wait_tick_gate_entered_for_testing(2000);
+	if (!gate_entered) {
+		godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+		ticker.join();
+		godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+		GDEX_EXPECT_TRUE(gate_entered);
+		return;
+	}
+
+	std::thread releaser([bug_detected, release_delay_ms]() {
+		std::this_thread::sleep_for(std::chrono::milliseconds(release_delay_ms));
+		if (!bug_detected->load()) {
+			godot::DSStreamDriver::_debug_release_tick_gate_for_testing();
+		}
+	});
+
+	const auto race_start = std::chrono::steady_clock::now();
+	ds->shutdown_ds();
+	const int64_t elapsed = elapsed_ms(race_start);
+	if (elapsed < threshold_ms) {
+		bug_detected->store(true);
+	}
+
+	GDEX_EXPECT_TRUE(gate_entered);
+	GDEX_EXPECT_TRUE(elapsed >= threshold_ms);
+	GDEX_EXPECT_TRUE(elapsed < 5000);
+	GDEX_EXPECT_TRUE(ds->was_last_shutdown_clean());
+	GDEX_EXPECT_FALSE(ds->is_initialized());
+	GDEX_EXPECT_TRUE(ds->get_stream_driver() == nullptr);
+
+	if (bug_detected->load()) {
+		ticker.detach();
+		releaser.detach();
+		return;
+	}
+	ticker.join();
+	releaser.join();
+	godot::DSStreamDriver::_debug_clear_tick_gate_for_testing();
+	GDEX_ASSERT_TRUE(ds->initialize_ds());
 }

@@ -172,7 +172,8 @@ private:
 
 	PlatformBackend *active_backend = nullptr;
 	// Owned stream coordinator. Raw pointer keeps this header free of the
-	// complete DSStreamDriver type; shutdown_ds_locked() is the sole deleter.
+	// complete DSStreamDriver type; join_stream_tasks_locked() is the sole
+	// deleter and runs with stream_tick_mutex and init_mutex held.
 	DSStreamDriver *stream_driver = nullptr;
 	// Set when a stream task survived DSStreamDriver::shutdown()'s bounded join.
 	// Process-lifetime latch: a leaked worker can still reach DSContext and the
@@ -214,6 +215,9 @@ private:
 	// was_last_shutdown_clean() and one warning. Never cleared, never freed; DSContext
 	// is the only owner, and it is the only place that publishes a backend.
 	std::vector<PlatformBackend *> abandoned_backends;
+	// Serializes tick_stream() with driver deletion and with other ticks.
+	// Lock order: stream_tick_mutex -> init_mutex (never reversed).
+	mutable std::mutex stream_tick_mutex;
 	mutable std::mutex init_mutex;
 	mutable std::shared_mutex backend_lifecycle_mutex;
 	String initialization_path;
@@ -507,8 +511,9 @@ public:
 	bool is_batch_complete() const;
 	void set_stream_background_pacing(bool p_enabled);
 	bool is_stream_background_pacing() const;
-	// C++ stream coordinator. The driver is created on first use; shutdown_ds()
-	// joins every native task before it destroys the backend.
+	// C++ stream coordinator. The driver is created on first use; ticks are
+	// serialized, and shutdown_ds()/join_stream_tasks() wait for an in-flight
+	// tick before deleting the driver.
 	bool tick_stream(double p_delta, bool p_streaming_active);
 	DSStreamDriver *get_stream_driver() const { return stream_driver; }
 	Dictionary get_stream_slice_stats() const;

@@ -1322,6 +1322,7 @@ Dictionary DSContext::get_drive_info(const String &p_path) const {
 }
 
 Error DSContext::initialize_ds_for_path(const String &p_path) {
+	std::lock_guard<std::mutex> tick_lock(stream_tick_mutex);
 	std::lock_guard<std::mutex> lock(init_mutex);
 	if (p_path.strip_edges().is_empty()) {
 		UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Empty path supplied; falling back to res:// initialization.");
@@ -1638,15 +1639,19 @@ bool DSContext::initialize_ds_locked() {
 }
 
 void DSContext::shutdown_ds() {
+	std::lock_guard<std::mutex> tick_lock(stream_tick_mutex);
 	std::lock_guard<std::mutex> lock(init_mutex);
 	shutdown_ds_locked();
 }
 
 bool DSContext::join_stream_tasks() {
+	std::lock_guard<std::mutex> tick_lock(stream_tick_mutex);
 	std::lock_guard<std::mutex> lock(init_mutex);
 	return join_stream_tasks_locked();
 }
 
+// Caller holds stream_tick_mutex then init_mutex, so no tick_stream() call can
+// be using the driver and no new tick can observe the pointer while it is freed.
 bool DSContext::join_stream_tasks_locked() {
 	bool all_reaped = true;
 	if (stream_driver != nullptr) {
@@ -2375,6 +2380,10 @@ bool DSContext::is_stream_background_pacing() const {
 }
 
 bool DSContext::tick_stream(double p_delta, bool p_streaming_active) {
+	// Hold the tick guard across tick() so join_stream_tasks_locked() cannot
+	// delete the driver mid-tick. init_mutex is released before tick() starts
+	// so pacing setters and getters are not blocked for the whole slice.
+	std::lock_guard<std::mutex> tick_lock(stream_tick_mutex);
 	DSStreamDriver *driver = nullptr;
 	{
 		std::lock_guard<std::mutex> lock(init_mutex);
