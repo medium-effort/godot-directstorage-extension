@@ -236,22 +236,33 @@ static func verify_restore(victims: Array[Dictionary]) -> Array[Dictionary]:
 	return CORE.verify_migration(entries)
 
 
-static func seed_from_project(supported_extensions: PackedStringArray, excludes: Array = []) -> Dictionary:
-	var data := _blank()
+static func collect_seed_candidates(excludes: Array = []) -> Array[Dictionary]:
+	var candidates: Array[Dictionary] = []
 	for candidate in CORE.scan(excludes):
 		var entry := candidate as Dictionary
 		if str(entry.get("importer", "")) != IMPORTER_NAME:
 			continue
-		var source := str(entry.get("source", ""))
-		var uid := str(entry.get("uid", ""))
-		var params: Dictionary = entry.get("mapped_params", {})
-		if params.is_empty():
-			var config := CORE._load_import(source + ".import")
-			params = CORE._existing_ds_params(config)
-		record_entry(
-			data, source, uid,
-			FileAccess.get_md5(source),
-			IMPORTER_SCRIPT.FORMAT_VERSION,
-			params
-		)
+		candidates.append(entry)
+	return candidates
+
+
+static func record_seed_candidate(data: Dictionary, entry: Dictionary) -> void:
+	var source := str(entry.get("source", ""))
+	var uid := str(entry.get("uid", ""))
+	var params: Dictionary = entry.get("mapped_params", {})
+	if params.is_empty():
+		var config := CORE._load_import(source + ".import")
+		params = CORE._existing_ds_params(config)
+	record_entry(
+		data, source, uid,
+		FileAccess.get_md5(source),
+		IMPORTER_SCRIPT.FORMAT_VERSION,
+		params
+	)
+
+
+static func seed_from_project(supported_extensions: PackedStringArray, excludes: Array = []) -> Dictionary:
+	var data := _blank()
+	for entry in collect_seed_candidates(excludes):
+		record_seed_candidate(data, entry)
 	return data

@@ -27,10 +27,13 @@ const RUNTIME_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerato
 const MIGRATION_MENU_ITEM: String = "Migrate textures to DirectStorage..."
 const MIGRATION_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_migration_dialog.tscn"
 const REBUILD_MANIFEST_MENU_ITEM: String = "Rebuild DirectStorage import manifest..."
+const REBUILD_MANIFEST_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_rebuild_manifest_dialog.tscn"
 const RESTORE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_restore_dialog.tscn"
 const DIAGNOSTICS_MENU_ITEM: String = "Diagnostics..."
 const DIAGNOSTICS_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_dialog.tscn"
 const DIAGNOSTICS_PANEL_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_panel.tscn"
+const CHECK_UPDATES_MENU_ITEM: String = "Check for Updates..."
+const UPDATE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_update_dialog.tscn"
 const EDITOR_DOCK_LAYOUT_VERTICAL_FLOATING: int = 5
 const EDITOR_DOCK_SLOT_NONE: int = -1
 const EDITOR_DOCK_SLOT_RIGHT_UL: int = 4
@@ -40,9 +43,11 @@ const TOOLS_SUBMENU_RUNTIME_ID: int = 1
 const TOOLS_SUBMENU_MIGRATION_ID: int = 2
 const TOOLS_SUBMENU_REBUILD_MANIFEST_ID: int = 3
 const TOOLS_SUBMENU_DIAGNOSTICS_ID: int = 4
+const TOOLS_SUBMENU_CHECK_UPDATES_ID: int = 5
 const TRACK_IMPORTS_SETTING: String = "dsgd_extension/track_imports"
 const AUTO_RESTORE_SETTING: String = "dsgd_extension/auto_restore_imports_on_enable"
 const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd")
+const UPDATE_CHECKER_SCRIPT = preload("uid://bymj2q6myvs3")
 const MANIFEST = preload("uid://bpvs13oyasrxr")
 const IMPORT_PROFILE_SETTING: String = "dsgd_extension/default_import_profile"
 const AUTO_CONVERT_LIGHTMAP_SETTING: String = "dsgd_extension/auto_convert_baked_lightmaps"
@@ -71,6 +76,8 @@ var _verify_dialog: Window = null
 var _runtime_dialog: Window = null
 var _migration_dialog: Window = null
 var _diagnostics_dialog: Window = null
+var _update_dialog: AcceptDialog = null
+var _auto_update_checker: Node = null
 var _diagnostics_dock: Control = null
 var _diagnostics_panel: Control = null
 var _tools_submenu: PopupMenu = null
@@ -88,6 +95,7 @@ var _manifest_scan_connected: bool = false
 var _restoring: bool = false
 var _is_exiting: bool = false
 var _restore_dialog: Window = null
+var _rebuild_manifest_dialog: AcceptDialog = null
 
 
 ## Registers the autoload, import plugin, export plugin, and DirectStorage
@@ -202,6 +210,7 @@ func _enter_tree() -> void:
 
 	if Engine.is_editor_hint() and EditorInterface.get_editor_main_screen() != null:
 		_setup_diagnostics_dock()
+		_maybe_auto_check_updates.call_deferred()
 
 	_setup_import_manifest.call_deferred()
 
@@ -259,6 +268,16 @@ func _exit_tree() -> void:
 	if is_instance_valid(_restore_dialog):
 		_restore_dialog.queue_free()
 		_restore_dialog = null
+	if is_instance_valid(_update_dialog):
+		_update_dialog.queue_free()
+		_update_dialog = null
+	if is_instance_valid(_rebuild_manifest_dialog):
+		_rebuild_manifest_dialog.queue_free()
+		_rebuild_manifest_dialog = null
+	if is_instance_valid(_auto_update_checker):
+		_auto_update_checker.call("cancel")
+		_auto_update_checker.queue_free()
+		_auto_update_checker = null
 
 	if Engine.is_editor_hint() and EditorInterface.get_resource_filesystem() != null:
 		var fs := EditorInterface.get_resource_filesystem()
@@ -529,12 +548,21 @@ func _perform_restore(victims: Array[Dictionary]) -> void:
 func _on_rebuild_manifest_menu() -> void:
 	if _is_test_harness() or _is_exiting:
 		return
-	var data := MANIFEST.seed_from_project(_supported_extensions())
-	var err: int = MANIFEST.save_manifest(data)
-	if err != OK:
-		push_error(LOG_PREFIX + "Could not rebuild the import ledger (%s)." % error_string(err))
+	if is_instance_valid(_rebuild_manifest_dialog):
+		_rebuild_manifest_dialog.queue_free()
+		_rebuild_manifest_dialog = null
+	var dialog_scene := ResourceLoader.load(REBUILD_MANIFEST_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if dialog_scene == null:
+		push_error(LOG_PREFIX + "Rebuild manifest dialog missing at " + REBUILD_MANIFEST_DIALOG_SCENE_PATH)
 		return
-	print(LOG_PREFIX + "Import ledger rebuilt with %d asset(s)." % (data.get("entries", {}) as Dictionary).size())
+	_rebuild_manifest_dialog = dialog_scene.instantiate() as AcceptDialog
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		EditorInterface.popup_dialog_centered(_rebuild_manifest_dialog)
+		return
+	base.add_child(_rebuild_manifest_dialog)
+	if _rebuild_manifest_dialog.has_method("open"):
+		_rebuild_manifest_dialog.call("open")
 
 
 ## Carries export-preset options across the settings rename.
@@ -1143,6 +1171,7 @@ func _add_tools_submenu() -> void:
 	_tools_submenu.add_item(MIGRATION_MENU_ITEM, TOOLS_SUBMENU_MIGRATION_ID)
 	_tools_submenu.add_item(REBUILD_MANIFEST_MENU_ITEM, TOOLS_SUBMENU_REBUILD_MANIFEST_ID)
 	_tools_submenu.add_item(DIAGNOSTICS_MENU_ITEM, TOOLS_SUBMENU_DIAGNOSTICS_ID)
+	_tools_submenu.add_item(CHECK_UPDATES_MENU_ITEM, TOOLS_SUBMENU_CHECK_UPDATES_ID)
 	_tools_submenu.id_pressed.connect(_on_tools_submenu_pressed)
 	add_tool_submenu_item(TOOLS_SUBMENU_NAME, _tools_submenu)
 
@@ -1159,6 +1188,61 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_rebuild_manifest_menu()
 		TOOLS_SUBMENU_DIAGNOSTICS_ID:
 			_on_diagnostics_menu()
+		TOOLS_SUBMENU_CHECK_UPDATES_ID:
+			_on_check_updates_menu()
+
+
+## Opens the notify-only update checker AcceptDialog, rebuilt on every open so
+## a hot-reloaded script never meets a stale node tree.
+func _on_check_updates_menu() -> void:
+	if is_instance_valid(_update_dialog):
+		_update_dialog.queue_free()
+		_update_dialog = null
+	var dialog_scene := ResourceLoader.load(UPDATE_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if dialog_scene == null:
+		push_error(LOG_PREFIX + "Update checker dialog missing at " + UPDATE_DIALOG_SCENE_PATH)
+		return
+	_update_dialog = dialog_scene.instantiate() as AcceptDialog
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		EditorInterface.popup_dialog_centered(_update_dialog)
+		return
+	base.add_child(_update_dialog)
+	if _update_dialog.has_method("open"):
+		_update_dialog.call("open")
+
+
+## Opt-in (default off) background update check on editor startup. Writes a
+## single line to the Output panel when a newer unskipped version is found and
+## never opens a popup dialog.
+func _maybe_auto_check_updates() -> void:
+	if _is_exiting or _is_headless() or _is_test_harness():
+		return
+	var enabled: bool = UPDATE_CHECKER_SCRIPT.is_auto_check_enabled()
+	var last_check: int = UPDATE_CHECKER_SCRIPT.get_last_check_unix()
+	var now_unix: int = int(Time.get_unix_time_from_system())
+	if not UPDATE_CHECKER_SCRIPT.should_auto_check(enabled, last_check, now_unix):
+		return
+	if not is_instance_valid(_auto_update_checker):
+		_auto_update_checker = UPDATE_CHECKER_SCRIPT.new()
+		_auto_update_checker.check_completed.connect(_on_auto_update_check_completed)
+		add_child(_auto_update_checker)
+	_auto_update_checker.call("check_for_updates", false)
+
+
+func _on_auto_update_check_completed(result: Dictionary) -> void:
+	if _is_exiting or not bool(result.get("ok", false)):
+		return
+	if not bool(result.get("update_available", false)) or bool(result.get("skipped", false)):
+		return
+	var current := String(result.get("current_version", ""))
+	var latest := String(result.get("latest_version", ""))
+	var url := String(result.get("release_url", UPDATE_CHECKER_SCRIPT.ASSET_STORE_PAGE_URL))
+	var source := "Godot Asset Store" if String(result.get("source", "")) == "asset_store" else "GitHub Releases"
+	print(
+		LOG_PREFIX + "Update available (%s): v%s -> v%s. %s"
+		% [source, current, latest, url]
+	)
 
 
 ## LightmapGI writes a 2d_array_texture sidecar and then calls
