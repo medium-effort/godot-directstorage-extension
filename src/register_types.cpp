@@ -122,7 +122,8 @@ static void register_directstorage_project_settings() {
 	// 1280 MiB budget on 4-6 GB discrete GPUs when both auto_tune_for_low_vram_gpu
 	// and auto_tune_texture_cache_vram_budget are true. Explicit positive values
 	// are never auto-tuned; set auto_tune_texture_cache_vram_budget=false to keep
-	// 0 as disabled.
+	// 0 as disabled. This is the retention/eviction target; prewarm byte admission
+	// may use the bounded +25% prewarm headroom from ds_preloader.cpp.
 	register_setting(dsgd_settings::key("texture_cache_max_vram_mb"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,65536,1");
 	// Editor lightmap workflow switches. Registered natively so they are
 	// discoverable in Project Settings in every build, including exported and

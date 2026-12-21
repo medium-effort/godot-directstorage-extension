@@ -158,9 +158,13 @@ public:
 	// counts entries that fit within the soft max_entries cap enforced by normal
 	// loads without evicting an existing prewarm-origin or non-evictable entry
 	// (prewarm_hard_cap() remains a runtime safety cushion in store_texture()).
-	// byte_cap is 0 when the byte cap is disabled; otherwise protected_bytes is
-	// the sum of resident prewarm-origin and non-evictable entry bytes the batch
-	// must fit around (evictable ordinary entries are reclaimed by store_texture()).
+	// byte_cap is 0 when the retention byte cap is disabled; otherwise
+	// protected_bytes is the sum of resident prewarm-origin and non-evictable
+	// entry bytes the batch must fit around (evictable ordinary entries are
+	// reclaimed by store_texture()). DSPreloader applies the same bounded hard
+	// cushion as store_texture() (byte_cap + max(payload, byte_cap / 4)) to
+	// active byte admission while byte_cap remains the retention/eviction target
+	// for ordinary loads.
 	struct PrewarmBudget {
 		int max_new_entries = 0;
 		uint64_t protected_bytes = 0;

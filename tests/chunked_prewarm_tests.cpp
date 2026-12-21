@@ -589,11 +589,10 @@ GDEX_TEST_T(prewarm_budget, truncates_entry_cap_and_defers_tail, TAG_INTEGRATION
 	GDEX_EXPECT_EQ(loaded_tex->get_height(), 64);
 }
 
-// Byte admission enforces the soft byte_cap rather than store_texture()'s +25%
-// runtime headroom: a 1 MiB cap with 512 KiB payloads admits two entries
-// (1 MiB) with zero prewarm eviction and defers the remaining two, so a later
-// non-prewarm store does not inherit an over-budget cache.
-GDEX_TEST_T(prewarm_budget, byte_cap_truncates_to_soft_budget, TAG_INTEGRATION) {
+// Byte admission mirrors store_texture()'s per-entry headroom: a 1 MiB cap
+// with 512 KiB payloads admits three entries (1.5 MiB = cap + one-entry
+// headroom) without prewarm eviction and defers the fourth.
+GDEX_TEST_T(prewarm_budget, byte_cap_truncates_with_per_entry_headroom, TAG_INTEGRATION) {
 	godot::DSContext *ds = godot::DSContext::get_singleton();
 	if (ds == nullptr) {
 		GDEX_SKIP("DSContext singleton unavailable.");
@@ -644,10 +643,10 @@ GDEX_TEST_T(prewarm_budget, byte_cap_truncates_to_soft_budget, TAG_INTEGRATION) 
 	});
 
 	const godot::Vector2i admitted_progress = ds->get_prewarm_progress(tag);
-	GDEX_EXPECT_EQ(static_cast<int64_t>(admitted_progress.y), static_cast<int64_t>(2));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(admitted_progress.y), static_cast<int64_t>(3));
 	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[0]));
 	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[1]));
-	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(paths[2]));
+	GDEX_EXPECT_TRUE(godot::DSPreloader::was_texture_prewarmed(paths[2]));
 	GDEX_EXPECT_FALSE(godot::DSPreloader::was_texture_prewarmed(paths[3]));
 
 	if (!settle_prewarm(ds, cache, tag, os, time, 20000)) {
@@ -659,11 +658,11 @@ GDEX_TEST_T(prewarm_budget, byte_cap_truncates_to_soft_budget, TAG_INTEGRATION) 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
 #endif
-	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(2));
-	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(2ULL * kPayloadBytes));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(3));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(3ULL * kPayloadBytes));
 	GDEX_EXPECT_TRUE(cache->get_cached(paths[0], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
 	GDEX_EXPECT_TRUE(cache->get_cached(paths[1], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
-	GDEX_EXPECT_TRUE(cache->get_cached(paths[2], godot::DSTextureCache::CACHE_MODE_REUSE).is_null());
+	GDEX_EXPECT_TRUE(cache->get_cached(paths[2], godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
 	GDEX_EXPECT_TRUE(cache->get_cached(paths[3], godot::DSTextureCache::CACHE_MODE_REUSE).is_null());
 }
 

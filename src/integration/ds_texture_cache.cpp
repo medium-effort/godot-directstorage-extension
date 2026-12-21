@@ -677,7 +677,9 @@ DSTextureCache::PrewarmBudget DSTextureCache::get_prewarm_budget() const {
 	}
 	// Admit against the soft max_entries cap enforced by normal (non-prewarm)
 	// loads; prewarm_hard_cap() remains a runtime safety cushion inside
-	// store_texture(), not capacity that prewarm plans into.
+	// store_texture(), not capacity that prewarm plans into. Byte admission in
+	// DSPreloader uses store_texture()'s bounded hard cushion; max_vram_bytes
+	// remains the retention target for ordinary eviction.
 	const int64_t available_entries = soft_cap - protected_entries;
 	budget.max_new_entries = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(available_entries,
 			std::numeric_limits<int>::max())));
