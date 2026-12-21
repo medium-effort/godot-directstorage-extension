@@ -30,7 +30,7 @@ const SLICE_NESTING_DEPTH_LIMIT: int = 32
 static var _active_scene_loads: Dictionary = {}
 
 ## Active single-texture prewarms keyed by resource path:
-## path -> { "tex_tag": int, "runtime": Node, "type_hint": String, "cancelled": bool }
+## path -> { "tex_tag": int, "runtime": Node, "type_hint": String, "cancelled": bool, "tasks": Array }
 static var _active_texture_loads: Dictionary = {}
 
 ## Session preference controlling whether high-level loads and prewarms use
@@ -531,6 +531,7 @@ static func load_threaded_request(
 				"runtime": runtime,
 				"type_hint": type_hint,
 				"cancelled": false,
+				"tasks": [],
 			}
 			return OK
 	return ResourceLoader.load_threaded_request(path, type_hint, use_sub_threads, cache_mode)
@@ -610,6 +611,10 @@ static func cancel_load(path: String) -> void:
 		_active_texture_loads.erase(path)
 		var t_runtime: Node = t_entry.get("runtime", null)
 		var tex_tag: int = int(t_entry.get("tex_tag", 0))
+		var pending_tasks: Array = t_entry.get("tasks", [])
+		for pending_task in pending_tasks:
+			if pending_task != null:
+				pending_task.call("cancel")
 		if tex_tag > 0:
 			PRELOADER_SCRIPT.cancel_prewarm(tex_tag)
 		if t_runtime != null and is_instance_valid(t_runtime) and tex_tag > 0:
@@ -677,6 +682,9 @@ static func request_load(
 				return task
 			var t_bridge := _TexturePrewarmBridge.new()
 			t_bridge.start_listening(task, t_runtime, tex_tag, path, type_hint, _active_texture_loads, resolved_timeout)
+			var pending_tasks: Array = t_entry.get("tasks", [])
+			pending_tasks.append(task)
+			t_entry["tasks"] = pending_tasks
 			return task
 
 	_poll_vanilla_threaded_load(task, path, tree, resolved_timeout)
