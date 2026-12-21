@@ -636,6 +636,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		note_fallback(DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK);
 	} else if (!gpu_active) {
 		note_fallback(DSContext::LOADER_FALLBACK_GPU_DISABLED);
+	} else if (ds_ctx && !ds_ctx->get_prefer_gpu()) {
+		note_fallback(DSContext::LOADER_FALLBACK_PREFER_GPU_FALSE);
 	} else if (!p_is_v2) {
 		note_fallback(DSContext::LOADER_FALLBACK_LEGACY_V1);
 	} else if (p_use_sub_threads) {
@@ -1340,6 +1342,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			reason = DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK;
 		} else if (!gpu_active) {
 			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
+		} else if (!ds_ctx->get_prefer_gpu()) {
+			reason = DSContext::LOADER_FALLBACK_PREFER_GPU_FALSE;
 		} else if (!p_is_v2) {
 			reason = DSContext::LOADER_FALLBACK_LEGACY_V1;
 		} else if (source_gate.use_sub_threads) {

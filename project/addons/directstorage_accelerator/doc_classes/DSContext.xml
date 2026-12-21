@@ -170,6 +170,10 @@
 			<return type="int" />
 			<description>Returns the number of requests currently enqueued in [DSContext] awaiting synchronous ([method flush_batch]) or asynchronous ([method flush_batch_async]) submission.</description>
 		</method>
+		<method name="get_prefer_gpu" qualifiers="const">
+			<return type="bool" />
+			<description>Returns the session-scoped destination preference mirrored from [code]DSGD.set_prefer_gpu()[/code]. Defaults to [code]true[/code]. When [code]false[/code], [DSResourceFormatLoader] records CPU-path fallbacks as [code]"prefer_gpu_disabled"[/code] instead of thread-affinity reasons such as [code]"worker_thread"[/code].</description>
+		</method>
 		<method name="get_prewarm_progress" qualifiers="const">
 			<return type="Vector2i" />
 			<param index="0" name="tag" type="int" />
@@ -386,6 +390,11 @@
 			<return type="void" />
 			<param index="0" name="force" type="bool" />
 			<description>Sets whether [method initialize_ds] skips Win32Backend and uses SoftwareFallback (CPU GDeflate via libdeflate) even on a DirectStorage-capable Windows D3D12 host. Available in release builds. Calling this method latches a runtime override that wins over the [code]dsgd_extension/force_software_fallback[/code] ProjectSettings value on the next initialization; use [method reset_runtime_overrides] to restore ProjectSettings precedence.</description>
+		</method>
+		<method name="set_prefer_gpu">
+			<return type="void" />
+			<param index="0" name="prefer_gpu" type="bool" />
+			<description>Records the session-scoped destination preference from [code]DSGD.set_prefer_gpu()[/code] so [DSResourceFormatLoader] can classify CPU-path fallbacks under [code]"prefer_gpu_disabled"[/code] rather than misleading thread-affinity reasons when GPU decompression is otherwise enabled.</description>
 		</method>
 		<method name="set_prewarm_total">
 			<return type="void" />

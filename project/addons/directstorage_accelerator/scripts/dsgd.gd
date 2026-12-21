@@ -49,6 +49,9 @@ static var _debug_prefer_gpu: bool = true
 ## changing drop-in call sites.
 static func set_prefer_gpu(prefer_gpu: bool) -> void:
 	_debug_prefer_gpu = prefer_gpu
+	var ctx: Object = Engine.get_singleton("DSContext") if Engine.has_singleton("DSContext") else null
+	if ctx != null and ctx.has_method("set_prefer_gpu"):
+		ctx.call("set_prefer_gpu", prefer_gpu)
 
 
 ## Returns the current session destination preference.

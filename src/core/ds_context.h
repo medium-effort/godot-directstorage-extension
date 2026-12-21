@@ -56,6 +56,7 @@ public:
 		LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN,
 		LOADER_FALLBACK_EMBEDDED_IN_PCK,
 		LOADER_FALLBACK_GPU_DISABLED,
+		LOADER_FALLBACK_PREFER_GPU_FALSE,
 		LOADER_FALLBACK_LEGACY_V1,
 		LOADER_FALLBACK_SUB_THREADS,
 		LOADER_FALLBACK_WORKER_THREAD,
@@ -81,6 +82,7 @@ private:
 	// active, so teardown must not free device resources. Atomic like its
 	// neighbours: the teardown getter takes no lock.
 	std::atomic<bool> last_shutdown_clean{ true };
+	std::atomic<bool> prefer_gpu{ true };
 
 	// Load-outcome counters, written by DSResourceFormatLoader::_load_texture_payload
 	// on whichever thread performs the load (main, worker, render).
@@ -411,6 +413,8 @@ public:
 	String get_active_backend_name() const;
 	bool is_gpu_decompression_available() const;
 	bool is_gpu_decompression_enabled() const;
+	void set_prefer_gpu(bool p_prefer_gpu);
+	bool get_prefer_gpu() const;
 	int get_gpu_decompression_support_tier() const;
 	String get_gpu_decompression_queue_type() const;
 	bool is_gpu_decompression_optimized() const;

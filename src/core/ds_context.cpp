@@ -640,6 +640,14 @@ bool DSContext::is_gpu_decompression_enabled() const {
 			is_gpu_decompression_available() && !disable_gpu_decompression.load();
 }
 
+void DSContext::set_prefer_gpu(bool p_prefer_gpu) {
+	prefer_gpu.store(p_prefer_gpu, std::memory_order_release);
+}
+
+bool DSContext::get_prefer_gpu() const {
+	return prefer_gpu.load(std::memory_order_acquire);
+}
+
 int DSContext::get_gpu_decompression_support_tier() const {
 #ifdef _WIN32
 	if (!is_d3d12_backend()) {
@@ -777,6 +785,7 @@ static const char *ds_loader_fallback_name(int p_reason) {
 		"image_texture_opt_in",
 		"embedded_in_pck",
 		"gpu_disabled",
+		"prefer_gpu_disabled",
 		"legacy_v1",
 		"sub_threads",
 		"worker_thread",
@@ -2850,6 +2859,8 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_active_backend_name"), &DSContext::get_active_backend_name);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_available"), &DSContext::is_gpu_decompression_available);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_enabled"), &DSContext::is_gpu_decompression_enabled);
+	ClassDB::bind_method(D_METHOD("set_prefer_gpu", "prefer_gpu"), &DSContext::set_prefer_gpu);
+	ClassDB::bind_method(D_METHOD("get_prefer_gpu"), &DSContext::get_prefer_gpu);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_support_tier"), &DSContext::get_gpu_decompression_support_tier);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_queue_type"), &DSContext::get_gpu_decompression_queue_type);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_optimized"), &DSContext::is_gpu_decompression_optimized);

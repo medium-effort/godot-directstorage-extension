@@ -487,3 +487,70 @@ GDEX_TEST(cache_budget, prewarm_budget_counts_protected_entries_and_bytes) {
 	GDEX_EXPECT_EQ(budget.protected_bytes, static_cast<uint64_t>(0));
 	GDEX_EXPECT_EQ(budget.byte_cap, static_cast<uint64_t>(0));
 }
+
+// Deferred on-demand (non-prewarm) loads that overshoot the soft byte_cap
+// within the +25% cushion must not evict unconsumed prewarm-origin entries
+// ahead of the loader cursor. Past the bounded hard limit, eviction resumes
+// so VRAM stays capped.
+GDEX_TEST(cache_budget, deferred_on_demand_loads_do_not_cascade_evict_prewarm_entries) {
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(64);
+	cache->set_max_vram_mb(10); // soft cap = 10 MiB, hard limit = 12.5 MiB for 1 MiB entries
+	cache->clear();
+	cache->_reset_prewarm_eviction_stats_for_testing();
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t kMib = 1024ULL * 1024ULL;
+	const int kPrewarmCount = 10;
+	for (int i = 0; i < kPrewarmCount; ++i) {
+		const godot::String path = "res://cache_cascade_pw_" + godot::String::num_int64(i);
+		GDEX_ASSERT_TRUE(cache->store(path, make_test_texture(0.1f + 0.01f * i),
+				godot::DSTextureCache::CACHE_MODE_REUSE, "", true, kMib));
+	}
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(kPrewarmCount));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(kPrewarmCount * kMib));
+
+	// Simulate deferred tail textures loaded on-demand (p_prewarm = false)
+	// before the prewarmed entries are consumed. The soft pass evicts ordinary
+	// entries first and never touches unconsumed prewarm-origin entries within
+	// the +25% cushion: deferred_0 pushes total to 11 MiB; deferred_1 reclaims
+	// ordinary deferred_0 and stays at 11 MiB with zero prewarm evictions.
+	for (int i = 0; i < 2; ++i) {
+		const godot::String path = "res://cache_cascade_deferred_" + godot::String::num_int64(i);
+		GDEX_ASSERT_TRUE(cache->store(path, make_test_texture(0.5f + 0.01f * i),
+				godot::DSTextureCache::CACHE_MODE_REUSE, "", false, kMib));
+	}
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->_get_prewarm_eviction_count_for_testing()), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(kPrewarmCount + 1));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>((kPrewarmCount + 1) * kMib));
+	GDEX_EXPECT_FALSE(cache->has_cached("res://cache_cascade_deferred_0"));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://cache_cascade_deferred_1"));
+	// Probe with has_cached() so prewarm_origin stays intact for the hard-cap check below.
+	for (int i = 0; i < kPrewarmCount; ++i) {
+		const godot::String path = "res://cache_cascade_pw_" + godot::String::num_int64(i);
+		GDEX_EXPECT_TRUE(cache->has_cached(path));
+	}
+
+	// When protected prewarm entries already overshoot byte_cap (e.g. 12 MiB in
+	// a 10 MiB cap), an on-demand insert that crosses hard_limit (12.5 MiB)
+	// resumes eviction so VRAM stays bounded.
+	cache->clear();
+	cache->_reset_prewarm_eviction_stats_for_testing();
+	for (int i = 0; i < 12; ++i) {
+		const godot::String path = "res://cache_cascade_over_" + godot::String::num_int64(i);
+		GDEX_ASSERT_TRUE(cache->store(path, make_test_texture(0.2f + 0.01f * i),
+				godot::DSTextureCache::CACHE_MODE_REUSE, "", true, kMib));
+	}
+	GDEX_ASSERT_TRUE(cache->store("res://cache_cascade_over_trigger", make_test_texture(0.9f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, "", false, kMib));
+	const int64_t hard_limit = static_cast<int64_t>(10 * kMib + (10 * kMib) / 4);
+	GDEX_EXPECT_LE(cache->get_cached_bytes(), hard_limit);
+	GDEX_EXPECT_GE(static_cast<int64_t>(cache->_get_prewarm_eviction_count_for_testing()), static_cast<int64_t>(1));
+	GDEX_EXPECT_FALSE(cache->has_cached("res://cache_cascade_over_0"));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://cache_cascade_over_trigger"));
+}
