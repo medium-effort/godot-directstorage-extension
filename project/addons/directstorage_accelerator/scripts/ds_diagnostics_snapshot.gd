@@ -410,7 +410,7 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 	if profiler != null:
 		_add(lines, "DSProfiler cached_texture_bytes: %s" % _fmt_bytes(int(_call(profiler, "get_cached_texture_bytes", 0))))
 	_add(lines, "note: the byte budget uses the same unheld LRU rule as max_entries")
-	_add(lines, "note: startup auto-tune caps max_entries and derives a 1280 MiB byte budget on 4-6 GB discrete GPUs when texture_cache_max_vram_mb=0; explicit or runtime values win")
+	_add(lines, "note: the byte budget is a retention target for ordinary evictable entries; active prewarm and held entries may exceed it")
 
 	_section(lines, "4. Queues and pacing")
 	if ctx != null:

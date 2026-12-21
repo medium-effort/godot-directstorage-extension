@@ -890,8 +890,10 @@ static func get_residency() -> Dictionary:
 	return out
 
 
-## Sets the runtime texture-cache byte budget in MiB. [code]0[/code] disables the
-## byte cap. This is session-scoped: the persistent form is the
+## Sets the runtime texture-cache byte retention budget in MiB. [code]0[/code] disables the
+## byte cap. This is a retention target for ordinary evictable cache entries;
+## active-scene prewarm and held entries may temporarily exceed it. This is
+## session-scoped: the persistent form is the
 ## [code]dsgd_extension/texture_cache_max_vram_mb[/code] project setting, which is
 ## read only at startup during module initialization. Mutating that project
 ## setting at runtime after module init does not reconfigure the existing cache;

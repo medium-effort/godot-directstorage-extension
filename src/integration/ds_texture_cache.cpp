@@ -659,7 +659,6 @@ DSTextureCache::PrewarmBudget DSTextureCache::get_prewarm_budget() const {
 	PrewarmBudget budget;
 	const int64_t soft_cap = std::max<int64_t>(0, static_cast<int64_t>(max_entries));
 	int64_t protected_entries = 0;
-	uint64_t protected_bytes = 0;
 	for (const KeyValue<String, CacheEntry> &kv : cache_map) {
 		const CacheEntry &entry = kv.value;
 		// Protect unconsumed prewarm entries plus entries that cannot be evicted
@@ -668,25 +667,16 @@ DSTextureCache::PrewarmBudget DSTextureCache::get_prewarm_budget() const {
 		// batch budget.
 		if (entry.prewarm_origin || !_is_entry_evictable_locked(kv.key, entry.texture)) {
 			++protected_entries;
-			if (entry.estimated_bytes > UINT64_MAX - protected_bytes) {
-				protected_bytes = UINT64_MAX;
-			} else {
-				protected_bytes += entry.estimated_bytes;
-			}
 		}
 	}
 	// Admit against the soft max_entries cap enforced by normal (non-prewarm)
 	// loads; prewarm_hard_cap() remains a runtime safety cushion inside
-	// store_texture(), not capacity that prewarm plans into. Byte admission in
-	// DSPreloader uses store_texture()'s bounded hard cushion; max_vram_bytes
-	// remains the retention target for ordinary eviction.
+	// store_texture(), not capacity that prewarm plans into. The retention VRAM
+	// byte budget is deliberately not an admission limit: active-scene prewarm
+	// must not defer textures to worker-thread CPU loads that still consume VRAM.
 	const int64_t available_entries = soft_cap - protected_entries;
 	budget.max_new_entries = static_cast<int>(std::max<int64_t>(0, std::min<int64_t>(available_entries,
 			std::numeric_limits<int>::max())));
-	if (max_vram_bytes > 0) {
-		budget.byte_cap = static_cast<uint64_t>(max_vram_bytes);
-		budget.protected_bytes = protected_bytes;
-	}
 	return budget;
 }
 
@@ -970,8 +960,9 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 				lru_list.move_to_front(entry.lru_element);
 			}
 			// Never evict the entry just replaced; a larger replacement simply
-			// goes temporarily over budget with a one-shot warning.
-			if (byte_cap_enabled && total_cached_bytes > byte_cap) {
+			// goes temporarily over budget with a one-shot warning on ordinary
+			// stores. Active prewarm over the retention target is expected.
+			if (byte_cap_enabled && total_cached_bytes > byte_cap && !p_prewarm) {
 				warn_vram_over_budget();
 			}
 		} else {
@@ -1023,22 +1014,19 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 			}
 
 			// Make room before inserting so the new entry is never selected as
-			// a victim. Protect unconsumed prewarm-origin entries during the
-			// soft pass for both prewarm and on-demand stores so deferred
-			// loads cannot cascade-evict a waiting batch ahead of the loader
-			// cursor; fall back to evicting them only past the bounded hard
-			// limit (byte_cap + max(bytes, byte_cap / 4)).
+			// a victim. The retention byte budget targets ordinary evictable
+			// entries only: skip unconsumed prewarm-origin entries for both
+			// prewarm and on-demand stores, and never evict a prewarm batch just
+			// because it crosses the retention target. Deferring a prewarm
+			// texture would only force an on-demand CPU load that still consumes
+			// VRAM and loses the render-thread GPU path. Held or unconsumed
+			// entries can leave the cache temporarily over budget; ordinary
+			// stores warn once when no evictable entry can meet the target.
 			if (byte_cap_enabled) {
 				const uint64_t target = bytes >= byte_cap ? 0 : byte_cap - bytes;
 				_evict_to_byte_budget_locked(evicted, target, true);
-				if (total_cached_bytes > target) {
-					const uint64_t headroom = std::max<uint64_t>(bytes, byte_cap / 4ULL);
-					const uint64_t hard_limit = byte_cap > UINT64_MAX - headroom ? UINT64_MAX : byte_cap + headroom;
-					const uint64_t hard_target = hard_limit > bytes ? hard_limit - bytes : 0;
-					_evict_to_byte_budget_locked(evicted, hard_target, false);
-					if (total_cached_bytes > hard_target) {
-						warn_vram_over_budget();
-					}
+				if (!p_prewarm && total_cached_bytes > target) {
+					warn_vram_over_budget();
 				}
 			}
 

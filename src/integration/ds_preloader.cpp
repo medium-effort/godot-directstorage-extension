@@ -1402,48 +1402,20 @@ bool DSPreloader::expand_requests(const Payload &p_payload, uint64_t p_tag, Vect
 
 static uint64_t estimate_payload_bytes(const DSPreloader::Payload &p_meta);
 
-// Admits prewarm payloads against the same bounded hard cushion used by
-// store_texture()'s prewarm hard pass: headroom is max(next payload bytes,
-// byte_cap / 4), and the protected set (existing prewarm-origin plus
-// non-evictable bytes) must fit below hard_limit - next_bytes so an unconsumed
-// prewarm entry is not evicted. The soft byte_cap remains the retention target
-// for ordinary loads; unconsumed prewarm entries are protected during that soft
-// pass by store_texture(), so active-scene prewarm can use the cushion without
-// cascading into on-demand loads.
-static bool prewarm_payload_fits_byte_budget(uint64_t p_protected_bytes, uint64_t p_payload_bytes, uint64_t p_byte_cap) {
-	if (p_byte_cap == 0) {
-		return true;
-	}
-	const uint64_t headroom = std::max<uint64_t>(p_payload_bytes, p_byte_cap / 4ULL);
-	const uint64_t hard_limit = p_byte_cap > UINT64_MAX - headroom ? UINT64_MAX : p_byte_cap + headroom;
-	const uint64_t hard_target = hard_limit > p_payload_bytes ? hard_limit - p_payload_bytes : 0;
-	return p_protected_bytes <= hard_target;
-}
-
-// Truncates r_payloads to the budgeted prefix and marks only those admitted
-// paths as prewarmed. Payloads beyond the cache budget are deferred to normal
-// on-demand load when the scene mounts. Returns the deferred count (0 when
-// nothing was truncated).
+// Truncates r_payloads to the entry-capped prefix and marks only those admitted
+// paths as prewarmed. The retention VRAM byte budget is intentionally not an
+// active-scene admission limit: deferred textures still load into the same VRAM
+// on-demand and lose the render-thread GPU path. Payloads beyond the entry cap
+// are deferred to normal on-demand load when the scene mounts. Returns the
+// deferred count (0 when nothing was truncated).
 static size_t truncate_prewarm_payloads_for_cache_budget(DSTextureCache *p_cache, std::vector<DSPreloader::Payload> &r_payloads) {
 	if (p_cache == nullptr || r_payloads.empty()) {
 		return 0;
 	}
 	const DSTextureCache::PrewarmBudget budget = p_cache->get_prewarm_budget();
 	const size_t total = r_payloads.size();
-	size_t admitted = 0;
-	uint64_t protected_bytes = budget.protected_bytes;
-	while (admitted < total && static_cast<int64_t>(admitted) < static_cast<int64_t>(budget.max_new_entries)) {
-		const uint64_t bytes = estimate_payload_bytes(r_payloads[admitted]);
-		if (!prewarm_payload_fits_byte_budget(protected_bytes, bytes, budget.byte_cap)) {
-			break;
-		}
-		if (bytes > UINT64_MAX - protected_bytes) {
-			protected_bytes = UINT64_MAX;
-		} else {
-			protected_bytes += bytes;
-		}
-		++admitted;
-	}
+	const size_t admitted = static_cast<size_t>(
+			std::max<int64_t>(0, std::min<int64_t>(static_cast<int64_t>(total), static_cast<int64_t>(budget.max_new_entries))));
 	for (size_t i = 0; i < admitted; ++i) {
 		ds_mark_texture_prewarmed(r_payloads[i].engine_path);
 		if (r_payloads[i].payload_key != r_payloads[i].engine_path) {
@@ -1456,9 +1428,8 @@ static size_t truncate_prewarm_payloads_for_cache_budget(DSTextureCache *p_cache
 	const size_t deferred = total - admitted;
 	r_payloads.resize(admitted);
 	UtilityFunctions::push_warning("DSPreloader: deferred ", static_cast<int64_t>(deferred), " of ",
-			static_cast<int64_t>(total), " prewarm textures to on-demand load because the texture cache budget is full (",
-			static_cast<int64_t>(admitted), " admitted); raise dsgd_extension/texture_cache_max_entries / ",
-			"texture_cache_max_vram_mb or prewarm in smaller batches.");
+			static_cast<int64_t>(total), " prewarm textures to on-demand load because the texture cache entry budget is full (",
+			static_cast<int64_t>(admitted), " admitted); raise dsgd_extension/texture_cache_max_entries or prewarm in smaller batches.");
 	return deferred;
 }
 

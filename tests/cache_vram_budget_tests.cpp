@@ -15,8 +15,6 @@
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/variant/color.hpp>
 
-#include <algorithm>
-
 namespace {
 
 godot::Ref<godot::Texture2D> make_test_texture(float p_red) {
@@ -323,7 +321,9 @@ GDEX_TEST(cache_vram_budget, high_entry_count_mixed_sizes_and_prewarm_retention)
 	GDEX_EXPECT_LT(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(280));
 	GDEX_EXPECT_TRUE(cache->get_cached("res://mixed_ordinary_279.png").is_valid());
 
-	// Unconsumed prewarm entries are protected up to byte_cap + max(entry, byte_cap / 4).
+	// Unconsumed prewarm entries are not evicted by the retention byte cap:
+	// 110 x 16 MiB (1760 MiB) exceeds the 1280 MiB target but stays resident
+	// with zero prewarm evictions while the batch waits for consumption.
 	cache->clear();
 	cache->_reset_prewarm_eviction_stats_for_testing();
 	const int kPrewarmCount = 110;
@@ -333,14 +333,11 @@ GDEX_TEST(cache_vram_budget, high_entry_count_mixed_sizes_and_prewarm_retention)
 				godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true,
 				static_cast<uint64_t>(large_bytes)), true);
 	}
-	const int64_t headroom = std::max<int64_t>(large_bytes, 1280 * kMib / 4);
-	GDEX_EXPECT_GT(cache->get_cached_bytes(), static_cast<int64_t>(1280 * kMib));
-	GDEX_EXPECT_LE(cache->get_cached_bytes(), static_cast<int64_t>(1280 * kMib + headroom));
-	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(1280 * kMib + headroom));
-	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(100));
-	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(kPrewarmCount - 100));
-	GDEX_EXPECT_TRUE(cache->get_cached("res://prewarm_wait_0.png").is_null());
-	GDEX_EXPECT_TRUE(cache->get_cached("res://prewarm_wait_109.png").is_valid());
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(kPrewarmCount * large_bytes));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_cached_count()), static_cast<int64_t>(kPrewarmCount));
+	GDEX_EXPECT_EQ(cache->_get_prewarm_eviction_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://prewarm_wait_0.png"));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://prewarm_wait_109.png"));
 
 	// Externally held entries are never evicted by byte-budget pressure.
 	cache->clear();
