@@ -618,7 +618,7 @@ jobs:
           xcrun atos -o "$DYLIB" -arch arm64 $OFFSETS || echo "atos failed (dylib may be stripped)"
 
       - name: Upload test results
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: gdextest-results-${{ matrix.os }}
@@ -741,7 +741,7 @@ jobs:
           ./.github/scripts/verify_warp_smoke.ps1 -StagingProofPath build/gdextest/project/warp_staging.txt -ResultsPath build/gdextest/project/d3d12_windowed.json -SummaryPath $env:GITHUB_STEP_SUMMARY
 
       - name: Upload WARP smoke artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && matrix.os == 'windows-11-arm'
         with:
           name: warp-smoke-windows-11-arm
