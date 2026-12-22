@@ -1451,19 +1451,20 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 		// Dedup against both resident stores before touching the queue, so
 		// cached hits never pay enqueue + submit + completion for bytes
 		// that are already resident. Probe order (measured):
-		// DSTextureCache::get_cached FIRST (local mutex + hash lookup),
-		// ResourceLoader::has_cached SECOND (engine call). On an all-miss
-		// set both probes pay ~1 usec combined regardless of order, so the
-		// order is decided by the hit path: cache-first short-circuits
-		// before the engine call, and a texture-cache hit implies engine
-		// residency anyway (store() takes over the path), making the
-		// engine probe redundant on hit. No lock-nesting change;
-		// take_over_path stays outside the cache lock.
+		// DSTextureCache::has_cached FIRST (read-only local mutex + hash
+		// lookup), ResourceLoader::has_cached SECOND (engine call). On an
+		// all-miss set both probes pay ~1 usec combined regardless of order,
+		// so the order is decided by the hit path: cache-first short-circuits
+		// before the engine call. Both probes are read-only: unlike
+		// get_cached_texture(), has_cached() never touches LRU order or
+		// clears prewarm_origin, so a second overlapping prewarm batch that
+		// dedups against an unconsumed first batch keeps the first batch's
+		// protection intact. No lock-nesting change; take_over_path stays
+		// outside the cache lock.
 		if (cache) {
-			// Base-texture accessor: a prewarmed layered texture is a
-			// Texture2DArrayRD and invisible to the 2D-only get_cached().
-			Ref<Texture> hit = cache->get_cached_texture(path, DSTextureCache::CACHE_MODE_REUSE);
-			if (hit.is_valid()) {
+			// Base-texture view: has_cached resolves aliases for layered
+			// Texture2DArrayRD entries too, without consuming them.
+			if (cache->has_cached(path)) {
 				r_skipped_cached++;
 				continue;
 			}
@@ -1495,14 +1496,13 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 		}
 		// Payload bytes already cached under the remapped key (e.g. a sync
 		// _load stored the .dstex key but the engine path alias is missing):
-		// alias the engine path without spending a stream request.
-		if (cache && payload.payload_key != payload.engine_path) {
-			Ref<Texture> payload_hit = cache->get_cached_texture(payload.payload_key, DSTextureCache::CACHE_MODE_REUSE);
-			if (payload_hit.is_valid()) {
-				cache->add_alias(payload.payload_key, payload.engine_path);
-				r_skipped_cached++;
-				continue;
-			}
+		// alias the engine path without spending a stream request. Use the
+		// read-only probe so dedup never consumes another batch's
+		// prewarm_origin protection.
+		if (cache && payload.payload_key != payload.engine_path && cache->has_cached(payload.payload_key)) {
+			cache->add_alias(payload.payload_key, payload.engine_path);
+			r_skipped_cached++;
+			continue;
 		}
 		r_payloads.push_back(payload);
 	}

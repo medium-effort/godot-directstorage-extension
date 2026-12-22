@@ -268,7 +268,8 @@ public:
 	// Build textures for terminal requests and store them.
 	// p_tag == 0 consumes pending entries for ALL tags, otherwise only the
 	// given tag. Returns the number of textures stored into DSTextureCache
-	// (+ engine ResourceCache residency via take_over_path) by this call.
+	// (engine ResourceCache residency happens on the first ResourceLoader
+	// consumption; prewarm stores stay out of it until then, #0424).
 	// Intended to be called from the main thread each frame while a prewarm
 	// is in flight (the batch manager calls it from its per-frame hook).
 	// When p_max_items > 0, at most p_max_items textures are processed in this call.

@@ -132,6 +132,9 @@ public:
 	// succeeded (#0126).
 	// p_prewarm marks entries stored by a prewarm batch; evicting one before
 	// its batch finishes is counted/warned once (C++-only, not a new binding).
+	// Prewarm entries are not taken over into engine ResourceCache until their
+	// first ResourceLoader consumption (#0424), so that load clears
+	// prewarm_origin through get_cached_texture().
 	bool store(const String &p_path, const Ref<Texture2D> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false, uint64_t p_estimated_bytes = 0);
 	// Base-texture variant for layered textures. C++ callers only (not bound).
 	bool store_texture(const String &p_path, const Ref<Texture> &p_texture, int p_cache_mode = CACHE_MODE_REUSE, const String &p_alias_path = String(), bool p_prewarm = false, uint64_t p_estimated_bytes = 0);

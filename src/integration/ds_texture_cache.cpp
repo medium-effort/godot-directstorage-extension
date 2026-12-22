@@ -71,8 +71,10 @@ static uint64_t ds_texture_cache_estimate_texture_bytes(const Ref<Texture> &p_te
 
 // Evict-path GPU resource ownership.
 //
-// store() makes cached textures engine-resident via take_over_path(), and the
-// GPU-backed entries own a RenderingDevice texture RID created by
+// Ordinary store() calls make cached textures engine-resident via
+// take_over_path(); prewarm entries are kept out of engine ResourceCache until
+// the loader consumes them so prewarm_origin clears on that first load
+// (#0424). The GPU-backed entries own a RenderingDevice texture RID created by
 // texture_create(). The texture object itself is a non-owning view: dropping
 // the last Ref does NOT free the device texture, so every cache-side
 // owner-loss (evict / clear / capacity replace / disable / shutdown) must hand
@@ -1048,17 +1050,29 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 			_bind_alias_locked(p_path, p_alias_path);
 		}
 
-		// Engine ResourceCache residency (#14): make the stored texture
-		// visible to ResourceLoader.load(p_path, ..., CACHE_MODE_REUSE) so
-		// later scene binds are pointer-identical with zero disk re-read.
-		// take_over_path() registers the resource under p_path in the
-		// engine cache (replacing any stale entry). REUSE only fills a hole
-		// (never evicts a foreign resident); REPLACE always takes over.
-		// Done OUTSIDE cache_mutex below: take_over_path takes the engine
-		// ResourceCache lock, and the engine itself calls into loaders while
-		// holding load mutexes, so nesting engine locks inside ours risks
-		// inversion. A local Ref keeps the texture alive across unlock.
-		if (!p_path.is_empty() && (p_cache_mode == CACHE_MODE_REPLACE || p_cache_mode == CACHE_MODE_REUSE)) {
+		// Engine ResourceCache residency (#14) for ordinary stores: make the
+		// stored texture visible to ResourceLoader.load(p_path, ...,
+		// CACHE_MODE_REUSE) so later scene binds are pointer-identical with
+		// zero disk re-read. take_over_path() registers the resource under
+		// p_path in the engine cache (replacing any stale entry). REUSE only
+		// fills a hole (never evicts a foreign resident); REPLACE always
+		// takes over. Done OUTSIDE cache_mutex below: take_over_path takes
+		// the engine ResourceCache lock, and the engine itself calls into
+		// loaders while holding load mutexes, so nesting engine locks inside
+		// ours risks inversion. A local Ref keeps the texture alive across
+		// unlock.
+		//
+		// Prewarm entries deliberately stay OUT of engine ResourceCache until
+		// their first ResourceLoader consumption (#0424): get_cached_texture()
+		// is the only consumption signal that clears prewarm_origin, and a
+		// ResourceCache hit bypasses DSResourceFormatLoader::_load() entirely.
+		// Registering them here would leave consumed textures permanently
+		// protected from retention eviction and prewarm admission. Without
+		// take_over_path(), the first load invokes our loader's REUSE cache-hit
+		// branch (which clears prewarm_origin and returns this same texture),
+		// and the engine registers the path on that returned resource.
+		if (!p_prewarm && !p_path.is_empty() &&
+				(p_cache_mode == CACHE_MODE_REPLACE || p_cache_mode == CACHE_MODE_REUSE)) {
 			resident = p_texture;
 			if (p_cache_mode == CACHE_MODE_REPLACE) {
 				make_resident = true;

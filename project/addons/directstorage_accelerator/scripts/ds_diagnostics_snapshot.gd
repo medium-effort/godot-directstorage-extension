@@ -443,7 +443,7 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "loader_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_cache_hits: %s" % str(report.get("loader_cache_hits", 0)))
 			_add(lines, "loader_double_loads: %s" % str(report.get("loader_double_loads", 0)))
-			_add(lines, "loader_prewarm_origin_served: unavailable (Godot ResourceCache hits bypass loader callbacks; use loader_hits and loader_double_loads)")
+			_add(lines, "loader_prewarm_origin_served: unavailable (first prewarm consumption increments loader_hits through the loader cache-hit path; later ResourceCache hits bypass loader callbacks; use loader_hits and loader_double_loads)")
 			_add(lines, "loader_cpu_fallbacks: %s" % str(report.get("loader_cpu_fallbacks", {})))
 			var fallbacks: Variant = report.get("loader_cpu_fallbacks", {})
 			if fallbacks is Dictionary:

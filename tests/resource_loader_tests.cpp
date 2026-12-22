@@ -26,6 +26,7 @@
 #include <godot_cpp/classes/texture2drd.hpp>
 #include <godot_cpp/classes/texture_layered.hpp>
 #include <godot_cpp/variant/array.hpp>
+#include <godot_cpp/variant/color.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -1129,6 +1130,67 @@ GDEX_TEST_T(loader, layered_cache_mode_reuse_returns_same_ref, TAG_INTEGRATION) 
 	GDEX_EXPECT_FALSE(cache->get_cached(res_path, godot::DSTextureCache::CACHE_MODE_REUSE).is_valid());
 
 	remove_user_file(dstex_path);
+}
+
+// #0424: a prewarmed entry is normally consumed through Godot's ResourceLoader
+// path, not only by a direct DSTextureCache::get_cached() call. The prewarm
+// store must leave it out of engine ResourceCache so the first CACHE_MODE_REUSE
+// load goes through DSResourceFormatLoader::_load() -> get_cached_texture() and
+// clears prewarm_origin; otherwise the entry stays pinned against retention
+// byte eviction and future prewarm admission forever.
+GDEX_TEST_T(loader, prewarmed_texture_consumed_through_resource_loader_clears_protection, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_loader_0424_prewarm_consume.dstex";
+	if (!write_npot_v3_dstex(dstex_path)) {
+		GDEX_ABORT_TEST("fixture DSTex write failed");
+	}
+	ctx.add_teardown([dstex_path]() { remove_user_file(dstex_path); });
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(2);
+	cache->set_max_vram_mb(1);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+
+	auto make_texture = [](float p_red) -> godot::Ref<godot::Texture2D> {
+		godot::Ref<godot::Image> img = godot::Image::create_empty(4, 4, false, godot::Image::FORMAT_RGBA8);
+		img->fill(godot::Color(p_red, 0.2f, 0.4f, 1.0f));
+		return godot::ImageTexture::create_from_image(img);
+	};
+
+	const uint64_t entry_bytes = 768ULL * 1024ULL;
+	godot::Ref<godot::Texture2D> prewarm_tex = make_texture(0.1f);
+	const godot::Texture2D *prewarm_ptr = prewarm_tex.ptr();
+	GDEX_ASSERT_TRUE(cache->store(godot::String(dstex_path), prewarm_tex,
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true, entry_bytes));
+	prewarm_tex.unref();
+
+	godot::ResourceLoader *rl = godot::ResourceLoader::get_singleton();
+	GDEX_ASSERT_TRUE(rl != nullptr);
+	// Prewarm entries must not pre-register the engine path; otherwise the next
+	// load bypasses our loader and never clears prewarm_origin.
+	GDEX_EXPECT_FALSE(rl->has_cached(godot::String(dstex_path)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(1));
+
+	{
+		godot::Ref<godot::Texture2D> loaded = rl->load(godot::String(dstex_path), "Texture2D",
+				godot::ResourceLoader::CACHE_MODE_REUSE);
+		GDEX_ASSERT_TRUE(loaded.is_valid());
+		GDEX_EXPECT_TRUE(loaded.ptr() == prewarm_ptr);
+	}
+	GDEX_EXPECT_TRUE(rl->has_cached(godot::String(dstex_path)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(2));
+
+	// The consumed entry is ordinary now: byte-cap retention can reclaim it.
+	GDEX_ASSERT_TRUE(cache->store("res://gdextest_loader_0424_ordinary", make_texture(0.2f),
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), false, 512ULL * 1024ULL));
+	GDEX_EXPECT_FALSE(cache->has_cached(godot::String(dstex_path)));
+	GDEX_EXPECT_TRUE(cache->has_cached("res://gdextest_loader_0424_ordinary"));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(512ULL * 1024ULL));
 }
 
 // --- Load-outcome counters: GPU vs cache vs CPU fallback --------------------------

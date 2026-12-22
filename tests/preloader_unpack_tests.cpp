@@ -72,6 +72,18 @@ struct PreloaderUnpackTest {
 		return DSPreloader::expand_requests(p_payload, p_tag, r_out);
 	}
 
+	// Prewarm dedup probe seam. collect_prewarm_payloads() is private; tests
+	// need to observe that a dedup probe stays read-only for cached prewarm
+	// entries (does not clear prewarm_origin).
+	static int collect_prewarm_payloads(const PackedStringArray &p_paths, int &r_skipped_cached,
+			int &r_skipped_unresolvable) {
+		std::vector<DSPreloader::Payload> payloads;
+		r_skipped_cached = 0;
+		r_skipped_unresolvable = 0;
+		DSPreloader::collect_prewarm_payloads(p_paths, payloads, r_skipped_cached, r_skipped_unresolvable);
+		return static_cast<int>(payloads.size());
+	}
+
 	// Injects one already-terminal CPU prewarm entry straight into the pending
 	// table. This is the only way to drive poll_completed() with a non-empty
 	// table without a backend, disk I/O or a real stream: the friend access
@@ -664,6 +676,37 @@ GDEX_TEST_T(preloader_budget, poll_slice_honors_max_items, TAG_UNIT) {
 	GDEX_EXPECT_EQ(cache->get_cached_count(), 2);
 	GDEX_EXPECT_TRUE(cache->get_cached("user://gdextest_budget_a.png").is_valid());
 	GDEX_EXPECT_TRUE(cache->get_cached("user://gdextest_budget_b.png").is_valid());
+}
+
+// An overlapping prewarm dedup probe against an unconsumed cached entry must
+// not clear prewarm_origin: collect_prewarm_payloads() is a residency check,
+// not a consumption. get_cached_texture() would clear the protection and let
+// the waiting batch be evicted by retention pressure / shrink later batches.
+GDEX_TEST_T(preloader_budget, collect_dedup_preserves_cached_prewarm_origin, TAG_UNIT) {
+	godot::DSTextureCache *cache = make_budget_cache(ctx, true);
+	cache->set_max_entries(2);
+	cache->set_max_vram_mb(0);
+
+	godot::Ref<godot::Image> img = godot::Image::create_empty(4, 4, false, godot::Image::FORMAT_RGBA8);
+	img->fill(godot::Color(0.25f, 0.5f, 0.75f, 1.0f));
+	godot::Ref<godot::Texture2D> tex = godot::ImageTexture::create_from_image(img);
+	const godot::String path("res://gdextest_collect_dedup_prewarm.png");
+	GDEX_ASSERT_TRUE(cache->store(path, tex, godot::DSTextureCache::CACHE_MODE_REUSE,
+			godot::String(), true, 1024ULL));
+	tex.unref();
+
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(1));
+
+	godot::PackedStringArray paths;
+	paths.push_back(path);
+	int skipped_cached = 0;
+	int skipped_unresolvable = 0;
+	const int collected = godot::PreloaderUnpackTest::collect_prewarm_payloads(
+			paths, skipped_cached, skipped_unresolvable);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(collected), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(skipped_cached), static_cast<int64_t>(1));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(skipped_unresolvable), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(1));
 }
 
 // The discriminating case for the store count: with the cache DISABLED every
