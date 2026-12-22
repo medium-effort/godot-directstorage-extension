@@ -392,7 +392,9 @@ GDEX_TEST(preloader_gpu, eligibility_accepts_npot) {
 GDEX_TEST(preloader_gpu, eligibility_accepts_chunked) {
 	// Chunked payloads upload through per-chunk row-range GPU requests, so a
 	// sane chunk table is eligible in both codecs (GDeflate and NONE raw row
-	// slices); a corrupt table stays on the memory path.
+	// slices); a corrupt table stays on the memory path. Chunked Zstd depends
+	// on the live backend tier and is exercised deterministically by
+	// zstd_gpu_tier_gating below.
 	godot::DSPreloader::Payload base;
 	base.engine_path = "res://test_gpu_chunked.png";
 	base.width = 1024;
@@ -431,13 +433,6 @@ GDEX_TEST(preloader_gpu, eligibility_accepts_chunked) {
 	godot::DSPreloader::Payload none = base;
 	none.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::NONE);
 	GDEX_EXPECT_TRUE(godot::DSPreloader::is_gpu_prewarm_eligible(none));
-
-	// Zstd is GPU-eligible only when the live backend reports a GPU-capable tier.
-	// Headless/FallbackBackend reports tier 0, so the default expectation stays
-	// false; zstd_gpu_tier_gating exercises the tier capability explicitly.
-	godot::DSPreloader::Payload zstd = base;
-	zstd.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
-	GDEX_EXPECT_FALSE(godot::DSPreloader::is_gpu_prewarm_eligible(zstd));
 
 	// Ragged table (uncompressed sizes out of sync with offsets).
 	godot::DSPreloader::Payload ragged = base;
