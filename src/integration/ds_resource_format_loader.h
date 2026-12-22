@@ -21,6 +21,7 @@
 
 #include <functional>
 #include <mutex>
+#include <vector>
 
 namespace godot {
 
@@ -57,6 +58,11 @@ private:
 	// accessors below). Mutable because _load_texture_payload is const.
 	mutable RID debug_last_failed_gpu_rid;
 	mutable bool debug_last_failed_gpu_rid_in_flight = false;
+	// Opt-in capture of decoded layered CPU buffers for headless pixel checks:
+	// Texture2DArray::get_layer_data() returns null under the dummy renderer.
+	// Disabled by default so normal loads do not retain extra copies.
+	mutable bool debug_capture_layered_bytes = false;
+	mutable std::vector<PackedByteArray> debug_last_layered_bytes;
 	// Test-only parking hook, called immediately before each archive I/O site so a
 	// test can park a worker there and ask another thread whether archive_mutex is
 	// free. The invariant it proves: no kernel I/O runs under the lock that lookups
@@ -195,6 +201,8 @@ public:
 	// and whether the backend still reported it in flight at that instant.
 	RID _debug_last_failed_gpu_rid_for_testing() const;
 	bool _debug_last_failed_gpu_rid_was_in_flight_for_testing() const;
+	void _debug_set_layered_capture_for_testing(bool p_enabled) const;
+	PackedByteArray _debug_layered_bytes_for_testing(int p_layer) const;
 
 	// Which archive I/O site the parking hook reports.
 	enum ArchiveIoSite {
