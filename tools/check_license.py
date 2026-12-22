@@ -17,6 +17,10 @@ MIT_GD_NAMES = {
     "ds_preloader.gd",
     "ds_batch_manager.gd",
     "ds_dspkg_static.gd",
+    "dsgd.gd",
+    "ds_load_task.gd",
+    "ds_mount_options.gd",
+    "ds_prewarm_task.gd",
 }
 
 
@@ -89,7 +93,7 @@ def main() -> int:
         if "SPDX-License-Identifier: MPL-2.0" not in head:
             errors.append(f"Missing MPL-2.0 SPDX header: {path.relative_to(ROOT)}")
 
-    # 5. Addon GDScripts (13 MPL-2.0, 4 MIT)
+    # 5. Addon GDScripts (25 MPL-2.0, 8 MIT)
     gd_mpl_checked = 0
     gd_mit_checked = 0
     for path in sorted(ADDON_DIR.rglob("*.gd")):
