@@ -4,7 +4,7 @@
 ## dsgd
 ### Unofficial DirectStorage Binding for Godot 4
 
-#### Up to:<br/>2.8x faster cold boots · 5.2x faster texture streaming · 1.8x smaller 3D texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
+#### Up to:<br/>2.8x faster cold boots · 2.6x faster texture streaming · 1.9x smaller 3D texture footprint<sup><a href="#note-1">*</a></sup><br/>in Windows 10/11<sup><a href="#note-2">**</a></sup>
 </div>
 <br/>
 
@@ -30,7 +30,7 @@ To quote from [Microsoft's readme](https://github.com/microsoft/DirectStorage) a
 `dsgd` is built primarily for **texture-heavy 3D desktop games** targeting Windows (D3D12) where loading or streaming hundreds of megabytes (or gigabytes) of VRAM textures is a measurable bottleneck.
 
 **Best fit:**
-- **Texture-heavy 3D games (PBR, high-res stylized, or large worlds)**: Projects shipping large S3TC/BPTC (`VRAM Compressed`) texture libraries that want faster cold boots, faster level swaps, and ~1.8x smaller exported texture footprints against uncompressed S3TC `.ctex` on the measured 3D datasets without switching to Basis Universal.
+- **Texture-heavy 3D games (PBR, high-res stylized, or large worlds)**: Projects shipping large S3TC/BPTC (`VRAM Compressed`) texture libraries that want faster cold boots, faster level swaps, and up to 1.9x smaller exported texture footprints against uncompressed S3TC `.ctex` on the measured 3D datasets without switching to Basis Universal.
 - **Open-world and seamless zone-streaming games**: Games that stream textures during active gameplay and need paced background GPU uploads (`DSPreloader` + `DSTextureCache`) with much lower CPU overhead than multi-threaded CPU decompression.
 - **Cross-platform desktop games with a primary Windows D3D12 target**: Projects that want DirectStorage hardware acceleration on Windows while keeping the exact same asset pipeline running on Linux and macOS via `SoftwareFallback`.
 
@@ -67,7 +67,7 @@ Requires **Godot 4.7** (tested on Godot 4.7.2).
 - [DSGD Facade Guide](docs/dsgd-facade-guide.md) - Advanced / all-in `DSGD.*` API replacing Godot's `load_threaded_*`, async scene loading, `add_child()`, and cache residency controls
 - [Scene Mounting & Progressive Attach](docs/scene-mounting-and-progressive-attach.md) - Designing game scenes for frame-budgeted mounting, deferred-call ordering, `current_scene` handoff, and safe shell teardown
 - [Diagnostics, Profiling & Benchmarking](docs/diagnostics-and-profiling.md) - `DSProfiler`, `DSContext` capability/loader diagnostics, `DSRuntime` slice telemetry, and mode-switching
-- [Benchmarks & Performance Analysis](docs/benchmarks.md) - Full cold-boot, background-streaming, and footprint breakdown for `arena_v2` and `bistro`
+- [Benchmarks & Performance Analysis](docs/benchmarks.md) - Full cold-boot, background-streaming, and footprint breakdown for `arena_v3`, `arena_v4`, `bistro_v2`, and `dogwalk`
 - [Addon Reference](project/addons/directstorage_accelerator/README.md) - `.dstex` import settings, `dsgd_extension/*` Project Settings, export preset options, and the LightmapGI layered-texture workflow
 - [Layered Format Reference](docs/for_developers/format-versions.md#layered-texture-layout) - v3 `.dstex` and v5 `.dspkg` layered subresource layout for developers
 - [Exporting Your Project](docs/exporting-guide.md) - Standard export walkthrough, shipped files across Windows/Linux/macOS, and common export options
@@ -172,7 +172,7 @@ List of models used:
 ---
 
 <a id="note-1"></a>
-\* Based on median 5-iteration benchmarks (`arena_v2` and `bistro_v2` presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (FILE_FLAG_NO_BUFFERING) on Windows 11. Texture footprint compares .dspkg (GDeflate) against uncompressed S3TC .ctex payloads. Benchmark was done on dsgd v1.1.0 (commit `5096a86`). See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
+\* Based on median 5-iteration benchmarks (`arena_v3`, `arena_v4`, `bistro_v2`, and `dogwalk` presets, exported release, 1080p) on an Intel Core i3-12100F, GTX 1050 Ti (D3D12, GPU GDeflate), and NVMe SSD with cold OS file cache (`FILE_FLAG_NO_BUFFERING`) on Windows 11. Cold-boot speedup (`2.8x`) compares total load time against Stock Vanilla; texture-streaming speedup (`2.6x`) compares `Ph 2` logical throughput against 16-thread Tuned Vanilla (excluding `.tscn`/`.res` bind). Texture footprint compares `.dspkg` (GDeflate) against uncompressed S3TC `.ctex` payloads (`1.76x-1.91x` on `main`). Benchmark was done on dsgd v1.2.0 (commit `d36b56a`, DirectStorage runtime `1.3.0`, `api_line=highlevel`). See [Benchmarks & Performance Analysis](docs/benchmarks.md) for full tables and methodology.
 
 <a id="note-2"></a>
 \*\* Full DirectStorage DMA and GPU GDeflate decompression require Windows 10/11 (x64) with Godot's D3D12 renderer. The same sources and `.dspkg`/`.dstex` assets also run cross-platform on desktop (Linux, macOS, and non-D3D12 Windows) via the `SoftwareFallback` backend (multi-threaded CPU decompression). Export-time texture codec is selected per export with `dsgd_extension/export_texture_compression` (Keep Source, Recompress to GDeflate, Recompress to Zstd, Uncompressed), defaulting to Keep Source on Windows and Recompress to Zstd on Linux/macOS. Zstd is the fastest CPU-decoding option on non-DirectStorage targets; Windows exports keep source until a DirectStorage 1.4 runtime path exists.
