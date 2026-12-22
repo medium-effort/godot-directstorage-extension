@@ -558,3 +558,72 @@ GDEX_TEST_T(fallback_backend, repeated_initialize_shutdown_has_no_lost_wakeup, T
         GDEX_EXPECT_TRUE(backend.is_batch_complete());
     }
 }
+
+GDEX_TEST_T(fallback_zstd, single_validate_frame_per_request, TAG_UNIT) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+    (void)ctx;
+    GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#elif !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("validate_frame call counter is DEBUG/DEV only.");
+#else
+    godot::PackedByteArray original;
+    original.resize(512);
+    for (int64_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<uint8_t>((i * 37 + 13) & 0xFF);
+    }
+    godot::PackedByteArray compressed;
+    GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+                           original.ptr(), static_cast<size_t>(original.size()), 3, compressed)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_ASSERT_TRUE(compressed.size() > 0);
+
+    const char *kValidPath = "user://gdextest_fallback_zstd_single_validate.bin";
+    const char *kTrailingPath = "user://gdextest_fallback_zstd_trailing.bin";
+    ctx.add_teardown([kValidPath, kTrailingPath]() {
+        remove_file(kValidPath);
+        remove_file(kTrailingPath);
+    });
+    GDEX_ASSERT_TRUE(write_bytes(kValidPath, compressed));
+
+    godot::PackedByteArray trailing = compressed;
+    trailing.push_back(0xAA);
+    GDEX_ASSERT_TRUE(write_bytes(kTrailingPath, trailing));
+
+    godot::FallbackBackend backend;
+
+    // Valid frame: validate_frame() must run exactly once (no second pass inside decompress()).
+    godot::zstd_codec::debug_reset_validate_frame_call_count();
+    godot::Ref<godot::DSRequest> req;
+    req.instantiate();
+    req->set_file_path(godot::String(kValidPath));
+    req->set_offset(0);
+    req->set_size(static_cast<int64_t>(compressed.size()));
+    req->set_uncompressed_size(static_cast<int64_t>(original.size()));
+    req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+    GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_TRUE(req->get_destination_buffer_ref() == original);
+    GDEX_EXPECT_EQ(godot::zstd_codec::debug_get_validate_frame_call_count(), static_cast<uint64_t>(1));
+
+    // Trailing byte: still fail-closed and rejected before allocating destination.
+    godot::zstd_codec::debug_reset_validate_frame_call_count();
+    godot::Ref<godot::DSRequest> bad_req;
+    bad_req.instantiate();
+    bad_req->set_file_path(godot::String(kTrailingPath));
+    bad_req->set_offset(0);
+    bad_req->set_size(static_cast<int64_t>(trailing.size()));
+    bad_req->set_uncompressed_size(static_cast<int64_t>(original.size()));
+    bad_req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+    GDEX_ASSERT_TRUE(backend.enqueue_request(bad_req));
+    backend.submit_batch();
+
+    GDEX_EXPECT_EQ(static_cast<int64_t>(bad_req->get_status()),
+            static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
+    GDEX_EXPECT_EQ(bad_req->get_destination_buffer_ref().size(), static_cast<int64_t>(0));
+    GDEX_EXPECT_EQ(godot::zstd_codec::debug_get_validate_frame_call_count(), static_cast<uint64_t>(1));
+#endif
+}

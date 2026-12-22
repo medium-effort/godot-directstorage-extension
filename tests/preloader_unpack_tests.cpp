@@ -90,6 +90,16 @@ struct PreloaderUnpackTest {
 		return DSPreloader::prevalidate_zstd_payload(p_payload, p_file);
 	}
 
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	static uint64_t get_zstd_prevalidate_call_count() {
+		return DSPreloader::_debug_get_zstd_prevalidate_call_count_for_testing();
+	}
+
+	static void reset_zstd_prevalidate_call_count() {
+		DSPreloader::_debug_reset_zstd_prevalidate_call_count_for_testing();
+	}
+#endif
+
 	static bool should_skip_unsupported_codec(const DSPreloader::Payload &p_payload, const DSContext *p_ctx) {
 		return DSPreloader::prewarm_should_skip_unsupported_codec(p_payload, p_ctx);
 	}
@@ -1979,5 +1989,62 @@ GDEX_TEST_T(preloader_gpu, zstd_prewarm_gate_closed_skips_payload, TAG_INTEGRATI
 	if (gpu_tag != 0) {
 		ds->cancel_prewarm(gpu_tag);
 	}
+#endif
+}
+
+GDEX_TEST_T(preloader_validation, collect_skips_disk_zstd_prevalidate_off_win32_gpu, TAG_UNIT) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#elif !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("zstd prevalidate call counter is DEBUG/DEV only.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds != nullptr && ds->is_d3d12_backend() && ds->is_zstd_request_path_allowed()) {
+		(void)ctx;
+		GDEX_SKIP("Win32 D3D12 GPU Zstd is active; disk prevalidation is intentionally enabled there.");
+	}
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String force_key("dsgd_extension/force_archive_resolution");
+	const godot::String name_key("dsgd_extension/archive_name");
+	const bool had_force = ps->has_setting(force_key);
+	const godot::Variant prev_force = had_force ? ps->get_setting(force_key) : godot::Variant();
+	const bool had_name = ps->has_setting(name_key);
+	const godot::Variant prev_name = had_name ? ps->get_setting(name_key) : godot::Variant();
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name]() {
+		reinit_ds_for_archive_rename();
+		godot::DSPreloader::shutdown();
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateArchive));
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateSource));
+		if (ps != nullptr) {
+			if (had_force) {
+				ps->set_setting("dsgd_extension/force_archive_resolution", prev_force);
+			} else {
+				ps->clear("dsgd_extension/force_archive_resolution");
+			}
+			if (had_name) {
+				ps->set_setting("dsgd_extension/archive_name", prev_name);
+			} else {
+				ps->clear("dsgd_extension/archive_name");
+			}
+		}
+	});
+	GDEX_ASSERT_TRUE(build_zstd_prewarm_gate_archive());
+	ps->set_setting(force_key, true);
+	ps->set_setting(name_key, godot::String(kZstdGateArchiveName));
+	godot::DSPreloader::shutdown();
+
+	godot::PreloaderUnpackTest::reset_zstd_prevalidate_call_count();
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(kZstdGateEntry));
+	int skipped_cached = 0;
+	int skipped_unresolvable = 0;
+	const int collected = godot::PreloaderUnpackTest::collect_prewarm_payloads(
+			paths, skipped_cached, skipped_unresolvable);
+	GDEX_EXPECT_EQ(collected, 1);
+	GDEX_EXPECT_EQ(skipped_unresolvable, 0);
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(0));
 #endif
 }

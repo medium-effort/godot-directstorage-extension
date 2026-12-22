@@ -515,7 +515,7 @@ bool FallbackBackend::process_request(Ref<DSRequest> p_request, WorkerScratch *p
 			owns_context = true;
 		}
 		String zstd_error;
-		const Error result = zstd_codec::decompress(context, raw_bytes.ptr(), static_cast<size_t>(raw_bytes.size()),
+		const Error result = zstd_codec::decompress_validated(context, raw_bytes.ptr(), static_cast<size_t>(raw_bytes.size()),
 				dest.ptrw(), static_cast<size_t>(dest.size()), static_cast<uint64_t>(uncompressed_size), &zstd_error);
 		if (owns_context) {
 			zstd_codec::free_decode_context(context);

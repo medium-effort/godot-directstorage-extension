@@ -11,11 +11,26 @@
 #include "zstd.h" // thirdparty/zstd, on the SCons CPPPATH
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 
 namespace godot {
 
 namespace zstd_codec {
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+namespace {
+std::atomic<uint64_t> s_validate_frame_call_count{ 0 };
+} // namespace
+
+uint64_t debug_get_validate_frame_call_count() {
+	return s_validate_frame_call_count.load(std::memory_order_relaxed);
+}
+
+void debug_reset_validate_frame_call_count() {
+	s_validate_frame_call_count.store(0, std::memory_order_relaxed);
+}
+#endif
 
 struct DecodeContext {
 	ZSTD_DCtx *dctx = nullptr;
@@ -56,6 +71,9 @@ void free_decode_context(DecodeContext *p_context) {
 }
 
 Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_size, String *r_error) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_validate_frame_call_count.fetch_add(1, std::memory_order_relaxed);
+#endif
 	if (p_data == nullptr || p_size < 5) {
 		return fail(r_error, "Zstd: payload is too short for a frame header.");
 	}
@@ -235,12 +253,8 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 	return OK;
 }
 
-Error decompress(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_size,
+Error decompress_validated(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_size,
 		uint8_t *p_dst, size_t p_dst_capacity, uint64_t p_expected_size, String *r_error) {
-	Error validation = validate_frame(p_src, p_src_size, p_expected_size, r_error);
-	if (validation != OK) {
-		return validation;
-	}
 	if (p_context == nullptr || p_context->dctx == nullptr || p_dst == nullptr) {
 		return fail(r_error, "Zstd: no decode context or destination buffer.");
 	}
@@ -258,6 +272,15 @@ Error decompress(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_si
 		return fail(r_error, "Zstd: decoded byte count does not match the declared size.");
 	}
 	return OK;
+}
+
+Error decompress(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_size,
+		uint8_t *p_dst, size_t p_dst_capacity, uint64_t p_expected_size, String *r_error) {
+	Error validation = validate_frame(p_src, p_src_size, p_expected_size, r_error);
+	if (validation != OK) {
+		return validation;
+	}
+	return decompress_validated(p_context, p_src, p_src_size, p_dst, p_dst_capacity, p_expected_size, r_error);
 }
 
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)

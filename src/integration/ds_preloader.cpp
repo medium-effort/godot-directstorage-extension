@@ -178,6 +178,7 @@ static PrewarmResolution get_prewarm_resolution(String &r_mode_name) {
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 static std::atomic<int> s_last_poll_inline_builds{ 0 };
+static std::atomic<uint64_t> s_zstd_prevalidate_calls{ 0 };
 static std::atomic<int> s_last_poll_offloads{ 0 };
 static std::mutex s_reaped_build_task_ids_mutex;
 static std::vector<int64_t> s_reaped_build_task_ids;
@@ -1320,6 +1321,9 @@ bool DSPreloader::prevalidate_gdeflate_payload(const Payload &p_payload, Ref<Fil
 }
 
 bool DSPreloader::prevalidate_zstd_payload(const Payload &p_payload, Ref<FileAccess> &p_file) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_zstd_prevalidate_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
 	if (p_payload.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
 		return true;
 	}
@@ -1533,6 +1537,14 @@ static size_t truncate_prewarm_payloads_for_cache_budget(DSTextureCache *p_cache
 void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std::vector<Payload> &r_payloads, int &r_skipped_cached, int &r_skipped_unresolvable) {
 	DSTextureCache *cache = DSTextureCache::get_singleton();
 	ResourceLoader *rl = ResourceLoader::get_singleton();
+	DSContext *ctx = DSContext::get_singleton();
+	// Only Win32 DirectStorage GPU Zstd needs disk-side block-header
+	// prevalidation before enqueueing. On FallbackBackend (or when the Win32
+	// GPU Zstd gate is closed), process_request() reads the frame into memory
+	// and validates it before allocating dest, so walking block headers on
+	// disk here is redundant I/O.
+	const bool zstd_gpu_prevalidate = ctx != nullptr && ctx->is_initialized() &&
+			ctx->is_d3d12_backend() && ctx->is_zstd_request_path_allowed();
 
 	HashMap<String, bool> seen;
 	r_payloads.reserve((size_t)p_paths.size());
@@ -1593,16 +1605,18 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 				payload.gdeflate_prevalidated = true;
 			}
 		} else if (payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
-			if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
-				validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
-				validation_path = payload.file_path;
+			if (zstd_gpu_prevalidate) {
+				if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
+					validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
+					validation_path = payload.file_path;
+				}
+				if (validation_file.is_null() || !validation_file->is_open() ||
+						!prevalidate_zstd_payload(payload, validation_file)) {
+					r_skipped_unresolvable++;
+					continue;
+				}
+				payload.zstd_prevalidated = true;
 			}
-			if (validation_file.is_null() || !validation_file->is_open() ||
-					!prevalidate_zstd_payload(payload, validation_file)) {
-				r_skipped_unresolvable++;
-				continue;
-			}
-			payload.zstd_prevalidated = true;
 		}
 		// Payload bytes already cached under the remapped key (e.g. a sync
 		// _load stored the .dstex key but the engine path alias is missing):
@@ -3769,6 +3783,14 @@ Ref<Texture> DSPreloader::build_texture(const Payload &p_meta, const std::vector
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+uint64_t DSPreloader::_debug_get_zstd_prevalidate_call_count_for_testing() {
+	return s_zstd_prevalidate_calls.load(std::memory_order_relaxed);
+}
+
+void DSPreloader::_debug_reset_zstd_prevalidate_call_count_for_testing() {
+	s_zstd_prevalidate_calls.store(0, std::memory_order_relaxed);
+}
+
 void DSPreloader::_reset_poll_dispatch_counters_for_testing() {
 	s_last_poll_inline_builds.store(0);
 	s_last_poll_offloads.store(0);

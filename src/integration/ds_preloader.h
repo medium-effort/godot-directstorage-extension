@@ -395,6 +395,10 @@ public:
 	// can assert the guard fires once per over-cap job. Never bound.
 	static int _debug_get_scene_prep_cap_warning_count_for_testing();
 	static void _debug_reset_scene_prep_cap_warning_count_for_testing();
+	// Test-only: count of disk-side prevalidate_zstd_payload() calls, so a
+	// suite can assert FallbackBackend CPU prewarm skips block-header walks.
+	static uint64_t _debug_get_zstd_prevalidate_call_count_for_testing();
+	static void _debug_reset_zstd_prevalidate_call_count_for_testing();
 	// Test-only: force the cap the warning guard compares against, so the test
 	// does not depend on a live DSTextureCache singleton (other suites delete
 	// it). A negative value restores the singleton lookup. Never bound.

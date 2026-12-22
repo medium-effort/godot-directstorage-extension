@@ -48,10 +48,24 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 		uint64_t p_compressed_size, uint64_t p_expected_size, String *r_error = nullptr);
 
-// Decodes one validated frame into p_dst. p_dst must have at least
-// p_expected_size writable bytes. The declared size bounds the write.
+// Decodes one frame into p_dst after verifying the single-frame contract.
+// p_dst must have at least p_expected_size writable bytes. The declared size
+// bounds the write. This is the default fail-closed entry point.
 Error decompress(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_size,
 		uint8_t *p_dst, size_t p_dst_capacity, uint64_t p_expected_size, String *r_error = nullptr);
+
+// Decodes one frame into p_dst assuming the caller has ALREADY called
+// validate_frame() on the exact same (p_src, p_src_size, p_expected_size)
+// tuple (for example FallbackBackend::process_request(), which validates
+// before allocating the destination buffer). Performs context/null/capacity
+// checks and bounds ZSTD_decompressDCtx() by p_expected_size.
+Error decompress_validated(DecodeContext *p_context, const uint8_t *p_src, size_t p_src_size,
+		uint8_t *p_dst, size_t p_dst_capacity, uint64_t p_expected_size, String *r_error = nullptr);
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+uint64_t debug_get_validate_frame_call_count();
+void debug_reset_validate_frame_call_count();
+#endif
 
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 // Produces one frame with an explicit content size, no dictionary and no
