@@ -648,7 +648,7 @@ jobs:
         run: echo "### gdextest (C++ Native Tests)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish gdextest report (GitHub Annotations)
-        uses: dorny/test-reporter@314489e487ddee6222e16a61677dfb5c5a530b52 # v3.2.0
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
         if: always() && hashFiles('test-results.xml') != ''
         with:
           name: gdextest (${{ matrix.os }})
@@ -665,7 +665,7 @@ jobs:
         run: echo "### GUT (GDScript Unit Tests, Godot 4.7.2)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GUT report (GitHub Annotations)
-        uses: dorny/test-reporter@314489e487ddee6222e16a61677dfb5c5a530b52 # v3.2.0
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
         if: always() && hashFiles('project/gut-4.7.2-results.xml') != ''
         with:
           name: GUT (${{ matrix.os }}, Godot 4.7.2)
@@ -682,7 +682,7 @@ jobs:
         run: echo "### GUT (Godot 4.8, forward-compat probe)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish GUT 4.8 report (GitHub Annotations)
-        uses: dorny/test-reporter@314489e487ddee6222e16a61677dfb5c5a530b52 # v3.2.0
+        uses: dorny/test-reporter@d1b5dff021aa968b288b02285a8bf47471c5928a # v3.2.0
         if: always() && hashFiles('project/gut-4.8-results.xml') != ''
         with:
           name: GUT (${{ matrix.os }}, Godot 4.8)
