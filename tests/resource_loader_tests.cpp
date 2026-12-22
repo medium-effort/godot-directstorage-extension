@@ -1193,6 +1193,50 @@ GDEX_TEST_T(loader, prewarmed_texture_consumed_through_resource_loader_clears_pr
 	GDEX_EXPECT_EQ(cache->get_cached_bytes(), static_cast<int64_t>(512ULL * 1024ULL));
 }
 
+// Residual #0424 race: a prewarm completion that arrives after an on-demand
+// load already registered the path in Godot's ResourceCache must not overwrite
+// the live cache entry with a prewarm_origin entry. ResourceCache would keep
+// serving the on-demand resource and the new origin would stay pinned.
+GDEX_TEST_T(loader, prewarm_store_refuses_engine_resident_path, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_loader_0424_prewarm_after_load.dstex";
+	if (!write_npot_v3_dstex(dstex_path)) {
+		GDEX_ABORT_TEST("fixture DSTex write failed");
+	}
+	ctx.add_teardown([dstex_path]() { remove_user_file(dstex_path); });
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->set_max_entries(2);
+	cache->set_max_vram_mb(0);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		cache->clear();
+		memdelete(cache);
+	});
+
+	godot::ResourceLoader *rl = godot::ResourceLoader::get_singleton();
+	GDEX_ASSERT_TRUE(rl != nullptr);
+	{
+		godot::Ref<godot::Texture2D> loaded = rl->load(godot::String(dstex_path), "Texture2D",
+				godot::ResourceLoader::CACHE_MODE_REUSE);
+		GDEX_ASSERT_TRUE(loaded.is_valid());
+	}
+	GDEX_EXPECT_TRUE(rl->has_cached(godot::String(dstex_path)));
+	const int64_t bytes_before = cache->get_cached_bytes();
+	GDEX_ASSERT_TRUE(bytes_before > 0);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(2));
+
+	godot::Ref<godot::Image> img = godot::Image::create_empty(4, 4, false, godot::Image::FORMAT_RGBA8);
+	img->fill(godot::Color(0.9f, 0.1f, 0.3f, 1.0f));
+	godot::Ref<godot::Texture2D> duplicate = godot::ImageTexture::create_from_image(img);
+	GDEX_EXPECT_FALSE(cache->store(godot::String(dstex_path), duplicate,
+			godot::DSTextureCache::CACHE_MODE_REUSE, godot::String(), true,
+			static_cast<uint64_t>(bytes_before) + 4096ULL));
+	GDEX_EXPECT_EQ(cache->get_cached_bytes(), bytes_before);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(cache->get_prewarm_budget().max_new_entries), static_cast<int64_t>(2));
+}
+
 // --- Load-outcome counters: GPU vs cache vs CPU fallback --------------------------
 
 GDEX_TEST_T(loader, load_outcome_counters_track_each_load, TAG_INTEGRATION) {

@@ -920,6 +920,33 @@ bool DSTextureCache::store_texture(const String &p_path, const Ref<Texture> &p_t
 			return false;
 		}
 
+		// A prewarm completion racing an on-demand load (or any path already
+		// registered in Godot's ResourceCache) must not overwrite that path
+		// with a prewarm_origin entry: ResourceCache would keep serving the
+		// existing resource and never clear the new entry's origin (#0424).
+		// Refuse the duplicate and let the caller release its texture; the
+		// store contract already treats false as the caller keeping ownership.
+		if (p_prewarm) {
+			ResourceLoader *rl = ResourceLoader::get_singleton();
+			auto path_claimed = [&](const String &p_candidate) -> bool {
+				if (p_candidate.is_empty()) {
+					return false;
+				}
+				if (in_flight_takeovers.has(p_candidate)) {
+					return true;
+				}
+				if (rl != nullptr && rl->has_cached(p_candidate)) {
+					return true;
+				}
+				const String canonical = _resolve_canonical_locked(p_candidate);
+				return !canonical.is_empty() && cache_map.has(canonical) && !cache_map[canonical].prewarm_origin;
+			};
+			if (path_claimed(p_path) ||
+					(!p_alias_path.is_empty() && p_alias_path != p_path && path_claimed(p_alias_path))) {
+				return false;
+			}
+		}
+
 		const bool byte_cap_enabled = max_vram_bytes > 0;
 		const uint64_t byte_cap = byte_cap_enabled ? static_cast<uint64_t>(max_vram_bytes) : 0;
 		auto warn_vram_over_budget = [&]() {
