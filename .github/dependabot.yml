@@ -1,7 +1,11 @@
-# Keep pinned GitHub Actions on their latest releases.
+# Keep pinned GitHub Actions on their latest releases in a single grouped PR.
 version: 2
 updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "monthly"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
