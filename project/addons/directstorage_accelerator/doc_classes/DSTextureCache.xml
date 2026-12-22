@@ -203,24 +203,24 @@
 		<method name="get_scene_prewarm_boot_info">
 			<return type="Dictionary" />
 			<param index="0" name="scene_path" type="String" />
-			<description>Returns the resolved prewarm split for [param scene_path] as [code]{paths, boot_count, source}[/code], or an empty dictionary when no sequence metadata applies. Paths are filtered the same way as the native resolver.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Returns the resolved prewarm split for [param scene_path] as [code]{paths, boot_count, source}[/code], or an empty dictionary when no sequence metadata applies. Paths are filtered the same way as the native resolver.</description>
 		</method>
 		<method name="begin_prewarm_capture">
 			<return type="void" />
 			<param index="0" name="frames" type="int" default="2" />
-			<description>Arms the opt-in loader first-touch capture for [param frames] frames, resetting any previous capture state.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Arms the opt-in loader first-touch capture for [param frames] frames, resetting any previous capture state.</description>
 		</method>
 		<method name="advance_prewarm_capture_frame">
 			<return type="void" />
-			<description>Advances the active capture to the next frame window; stops the capture after the configured frame count.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Advances the active capture to the next frame window; stops the capture after the configured frame count.</description>
 		</method>
 		<method name="is_prewarm_capture_active">
 			<return type="bool" />
-			<description>Returns whether a prewarm capture window is currently recording loader texture touches.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Returns whether a prewarm capture window is currently recording loader texture touches.</description>
 		</method>
 		<method name="take_prewarm_capture">
 			<return type="Dictionary" />
-			<description>Stops the capture and returns [code]{paths, first_frames, frames, active}[/code], clearing the recorder state.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Stops the capture and returns [code]{paths, first_frames, frames, active}[/code], clearing the recorder state.</description>
 		</method>
 	</methods>
 	<members>

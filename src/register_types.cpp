@@ -134,11 +134,29 @@ static void register_directstorage_project_settings() {
 	// Single-layer lightmaps load on the CPU path; skipping disk compression
 	// avoids the dominant load cost at the price of a larger .dstex.
 	register_setting(dsgd_settings::key("skip_compression_on_single_layer_lightmap"), Variant::BOOL, false, PROPERTY_HINT_NONE, "");
-	// Prewarm sequence resolution and boot-prefix metadata controls.
-	register_setting(dsgd_settings::key("prewarm_resolution"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,sequence,index,crawl");
-	register_setting(dsgd_settings::key("prewarm_boot_source"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,capture,heuristic,manual,off");
-	register_setting(dsgd_settings::key("prewarm_boot_max_textures"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,1024,1");
-	register_setting(dsgd_settings::key("prewarm_boot_set"), Variant::DICTIONARY, Dictionary(), PROPERTY_HINT_NONE, "");
+	// Internal / experimental prewarm sequence and boot-prefix controls (deferred to 1.3).
+	// Hidden from Project Settings UI even under Advanced Settings; still readable via
+	// ProjectSettings.get_setting() for experiments and tests.
+	auto register_internal_setting = [ps](const StringName &p_name, Variant::Type p_type, const Variant &p_default, PropertyHint p_hint, const String &p_hint_string) {
+		if (!ps->has_setting(p_name)) {
+			ps->set_setting(p_name, p_default);
+		}
+
+		ps->set_initial_value(p_name, p_default);
+
+		Dictionary property_info;
+		property_info["name"] = p_name;
+		property_info["type"] = static_cast<int>(p_type);
+		property_info["hint"] = static_cast<int>(p_hint);
+		property_info["hint_string"] = p_hint_string;
+		property_info["usage"] = static_cast<int>(PROPERTY_USAGE_NO_EDITOR);
+		ps->add_property_info(property_info);
+		ps->set_as_basic(p_name, false);
+	};
+	register_internal_setting(dsgd_settings::key("prewarm_resolution"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,sequence,index,crawl");
+	register_internal_setting(dsgd_settings::key("prewarm_boot_source"), Variant::STRING, String("off"), PROPERTY_HINT_ENUM, "auto,capture,heuristic,manual,off");
+	register_internal_setting(dsgd_settings::key("prewarm_boot_max_textures"), Variant::INT, 0, PROPERTY_HINT_RANGE, "0,1024,1");
+	register_internal_setting(dsgd_settings::key("prewarm_boot_set"), Variant::DICTIONARY, Dictionary(), PROPERTY_HINT_NONE, "");
 }
 
 void initialize_directstorage_accelerator_module(ModuleInitializationLevel p_level) {

@@ -507,7 +507,7 @@ static func resolve_scene_prewarm_dependencies(scene_path: String, extra_scan_di
 	return collect_scene_textures(scene_path, extra_scan_dirs)
 
 
-## Returns the resolved per-scene sequence split: [code]{paths, boot_count, source}[/code].
+## [b]Experimental (deferred to 1.3):[/b] Returns the resolved per-scene sequence split: [code]{paths, boot_count, source}[/code].
 ## Empty when the extension has no sequence metadata for the scene.
 static func get_scene_prewarm_boot_info(scene_path: String) -> Dictionary:
 	if scene_path.is_empty() or not ClassDB.class_exists("DSTextureCache"):
@@ -519,7 +519,7 @@ static func get_scene_prewarm_boot_info(scene_path: String) -> Dictionary:
 	return info if info is Dictionary else {}
 
 
-## Arms the opt-in first-touch loader capture for [param frames] frames.
+## [b]Experimental (deferred to 1.3):[/b] Arms the opt-in first-touch loader capture for [param frames] frames.
 static func start_prewarm_boot_capture(frames: int = 2) -> bool:
 	if not ClassDB.class_exists("DSTextureCache"):
 		return false
@@ -545,7 +545,7 @@ static func tick_prewarm_boot_capture() -> void:
 	_capture_cache.call("advance_prewarm_capture_frame")
 
 
-## Stops the capture, returns [code]{paths, first_frames, frames}[/code], and
+## [b]Experimental (deferred to 1.3):[/b] Stops the capture, returns [code]{paths, first_frames, frames}[/code], and
 ## merges the scene entry into [param manifest_path] when [param scene_path] is set.
 static func take_prewarm_boot_capture(scene_path: String = "", manifest_path: String = PREWARM_BOOT_MANIFEST_PATH) -> Dictionary:
 	if not ClassDB.class_exists("DSTextureCache"):

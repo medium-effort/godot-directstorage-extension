@@ -272,7 +272,7 @@ func _get_export_options(platform: EditorExportPlatform) -> Array[Dictionary]:
 				"type": TYPE_STRING,
 				"hint": PROPERTY_HINT_FILE,
 				"hint_string": "*.json",
-				"usage": PROPERTY_USAGE_DEFAULT
+				"usage": PROPERTY_USAGE_NONE
 			},
 			"default_value": "",
 		},
@@ -1613,7 +1613,7 @@ func _populate_scene_dependencies() -> void:
 		return
 	var boot_set_value: Variant = ProjectSettings.get_setting("dsgd_extension/prewarm_boot_set", {})
 	var boot_set: Dictionary = boot_set_value if boot_set_value is Dictionary else {}
-	var boot_source: String = String(ProjectSettings.get_setting("dsgd_extension/prewarm_boot_source", "auto")).strip_edges().to_lower()
+	var boot_source: String = String(ProjectSettings.get_setting("dsgd_extension/prewarm_boot_source", "off")).strip_edges().to_lower()
 	var manifest_scenes: Dictionary = _load_prewarm_boot_manifest(boot_source)
 	var can_sequence: bool = _dspkg.has_method("set_prewarm_sequence")
 	var indexed_count: int = 0

@@ -261,22 +261,6 @@ During export, [`ds_export_plugin.gd`](../project/addons/directstorage_accelerat
 
 At runtime, `DSRuntime` discovers the archive (`dsgd_extension/archive_name`, `res://`, or `OS.get_executable_path().get_base_dir()`) with a 64-bit archive id pairing check, and `DSResourceFormatLoader` intercepts standard `ResourceLoader.load()` and `load_threaded_request()` calls transparently. For the full export decision table, fail-closed rules, and archive layout contract, see [Export & Archive Behaviour](for_developers/export-and-archive-behaviour.md).
 
-### Prewarm Sequences and Boot Splits
-
-Exported archives can carry an optional per-scene prewarm sequence in the v5 header: an ordered texture list plus a `boot_count` split. The runtime selects which metadata tier to use with `dsgd_extension/prewarm_resolution` (`auto`, `sequence`, `index`, or `crawl`; `auto` tries sequence, then index, then crawl). `DSTextureCache.get_last_prewarm_source()` and `DSDiagnosticsSnapshot` report the tier that actually ran, and `DSTextureCache.get_scene_prewarm_boot_info(scene_path)` returns the resolved `{paths, boot_count, source}` split.
-
-When a scene has a non-zero `boot_count` smaller than its dependency count, `DSRuntime.start_scene_prewarm()` prewarms only the boot prefix before starting the threaded scene load, then streams the tail in the background without blocking `scene_prewarm_finished`. `boot_count == 0` keeps the existing wait-for-all behavior.
-
-Boot sets are produced at export from three sources, in order of precedence:
-
-1. **Manual override:** `dsgd_extension/prewarm_boot_set`, a dictionary of scene path to texture paths.
-2. **Captured manifest:** the export preset option `dsgd_extension/prewarm_boot_manifest` (a `res://*.json` path), or the local derived cache `res://.godot/dsgd/prewarm_boot.json` when no option is set.
-3. **Heuristic:** when `dsgd_extension/prewarm_boot_source` is `auto` or `heuristic`, the exporter walks the scene state at export and ranks visible node textures by depth and direct property references. Cap the prefix with `dsgd_extension/prewarm_boot_max_textures` (0 = unlimited).
-
-`dsgd_extension/prewarm_boot_source` accepts `auto`, `capture`, `heuristic`, `manual`, or `off` (default `auto`). Sequences are written only when a boot prefix resolves; scenes without one do not duplicate the dependency index.
-
-To capture a scene's loader first-touch order, arm `DSPreloader.start_prewarm_boot_capture(frames)` before loading/mounting, then call `DSPreloader.take_prewarm_boot_capture(scene_path)` to return the capture and merge it into `res://.godot/dsgd/prewarm_boot.json`. Copy that file to a tracked `res://` path to share or commit it, then point the export preset's `prewarm_boot_manifest` option at it.
-
 ---
 
 ## Related Documents

@@ -194,21 +194,21 @@
 			<param index="0" name="scene_path" type="String" />
 			<param index="1" name="ordered_paths" type="PackedStringArray" />
 			<param index="2" name="boot_count" type="int" />
-			<description>Records an optional ordered prewarm sequence for [param scene_path]. The first [param boot_count] paths are the boot set; the rest are the stream set in the supplied order. [method finalize] maps the paths to TOC indices and stores them in the v5 header extension table. Paths not present in the archive are dropped and the boot count is clamped. Returns [constant OK] on success, [constant ERR_UNCONFIGURED] when not building, or [constant ERR_INVALID_PARAMETER] if [param scene_path] is empty.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Records an optional ordered prewarm sequence for [param scene_path]. The first [param boot_count] paths are the boot set; the rest are the stream set in the supplied order. [method finalize] maps the paths to TOC indices and stores them in the v5 header extension table. Paths not present in the archive are dropped and the boot count is clamped. Returns [constant OK] on success, [constant ERR_UNCONFIGURED] when not building, or [constant ERR_INVALID_PARAMETER] if [param scene_path] is empty.</description>
 		</method>
 		<method name="has_prewarm_sequences" qualifiers="const">
 			<return type="bool" />
-			<description>Returns [code]true[/code] if the currently opened archive contains at least one prewarm sequence.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Returns [code]true[/code] if the currently opened archive contains at least one prewarm sequence.</description>
 		</method>
 		<method name="has_prewarm_sequence" qualifiers="const">
 			<return type="bool" />
 			<param index="0" name="scene_path" type="String" />
-			<description>Returns [code]true[/code] if the opened archive contains a prewarm sequence for [param scene_path].</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Returns [code]true[/code] if the opened archive contains a prewarm sequence for [param scene_path].</description>
 		</method>
 		<method name="get_prewarm_sequence" qualifiers="const">
 			<return type="Dictionary" />
 			<param index="0" name="scene_path" type="String" />
-			<description>Returns the prewarm sequence for [param scene_path] with [code]paths[/code] in request order and [code]boot_count[/code] as the boot/stream split. Returns an empty [Dictionary] when no sequence exists.</description>
+			<description>[b]Experimental (deferred to 1.3):[/b] Returns the prewarm sequence for [param scene_path] with [code]paths[/code] in request order and [code]boot_count[/code] as the boot/stream split. Returns an empty [Dictionary] when no sequence exists.</description>
 		</method>
 	</methods>
 </class>
