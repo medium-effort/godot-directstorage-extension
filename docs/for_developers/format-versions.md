@@ -51,6 +51,7 @@ Because `ds_importer.gd` defaults to `compression/chunk_size_kb = 8192`, texture
 - Any entry whose output compression format is not `DSCompressionFormat::GDEFLATE` (e.g., `NONE` or `ZSTD`).
 - Any layered texture entry (`depth_or_layers > 1`), which promotes the archive to v5, sets `DSPKG_CAP_LAYERED_TEXTURE`, and emits `DS_TLV_TAG_TEXTURE_LAYERED`.
 - Prebuilt scene-dependency index (`DSPkg::set_scene_dependencies()`), which writes a v5 header extension table (`DSPKG_FLAG_EXTENSION_TABLE | DSPKG_CAP_SCENE_DEPS` and `DS_TLV_TAG_SCENE_DEPS = 0x0007`).
+- Optional/experimental (deferred to 1.3) per-scene prewarm sequences (`DSPkg::set_prewarm_sequence()`), stored in the v5 header extension table as `DS_TLV_TAG_PREWARM_SEQUENCE = 0x0008` (no capability bit required, so older readers skip it cleanly).
 
 Because `ds_export_plugin.gd` registers dual-key aliases (`res://...` and `res://.godot/imported/...`) sharing payload offsets, standard Godot exports emit **v5** archives; single-key archives without chunking, `NONE` codecs, or NPOT TLVs stay **v4** byte-identical.
 

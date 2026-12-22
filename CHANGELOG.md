@@ -10,6 +10,41 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-22
+
+### Added
+
+- `DSGD` high-level facade (`DSGD`, `DSLoadTask`, `DSMountOptions`, `DSPrewarmTask`) covering async scene loading, progressive scene mounting, typed loads, public `prefer_gpu` toggles, prewarming, cache residency controls, and capability snapshots.
+- Three-phase `DSSceneSlicer` for frame-budgeted scene attachment (including `free_previous_scene`, `current_scene` retargeting, and opt-in `slice_scripted_containers`) and offscreen `DSPsoWarmer` shader/PSO warmup integrated into `DSGD` scene mounts.
+- Prewarm batch budget truncation against soft cache limits.
+- Native scene-dependency resolution using the v5 `.dspkg` scene-dependency index by default, with offloaded discovery during scene preparation.
+- Texture migration enhancements: automatic normal-map detection, coverage reporting, lossy-format warnings, up-to-date texture actions, and embedded glTF container filtering.
+- In-editor update checker dialog and manifest rebuild progress dialog (`ds_update_checker.gd`, `ds_update_dialog.tscn`, `ds_rebuild_manifest_dialog.tscn`).
+- Read-only VRAM budget and cache residency probes, recent loader GPU load tracing, startup initialization timing diagnostics, prewarm attribution/timings/task errors, and a 4-6 GB texture-cache auto-tier.
+- Tooling:
+  - Added GitHub release-notes generator from `CHANGELOG.md` (`tools/release_notes.py` and `tools/test_release_notes.py`), workflow pin verification (`tools/test_workflow_pins.py`), disk preflight (`tools/run_disk_preflight.py`), and staging verification (`tools/verify_staging.py`).
+  - Added Godot 4.8 GUT CI probe with per-version JUnit names, improved CI failure summaries and setup-log uploads, and pinned third-party GitHub Actions to immutable commit SHAs.
+  - Added summarized GUT output by default with verbose opt-in and quiet import suppression, plus `build_addon_versions.py` install mirroring and `optimize=speed_trace` default for `dev_build` targets.
+
+### Changed
+
+- Widened slow-scene baseline headroom, scaled GPU pump strides and pacing thresholds against slow-scene baselines, and streamlined boot logs.
+- Routed main-checkout SCons object files to `build/obj` and tolerated offline sync drives.
+
+### Fixed
+
+- Defaulted Zstd `.dspkg` repack to non-chunked output and re-chunked chunked sources during Zstd repack.
+- Rejected Zstd dictionary frames using the correct descriptor bits.
+- Protected active prewarm entries from byte-cap eviction, decoupled active prewarm from retention byte caps, refused prewarm stores for already engine-resident paths, cleared prewarm protection on `ResourceLoader` consumption, and aligned admission budgets to soft cache limits with bounded headroom.
+- Kept explicit staging and queue overrides across auto-tune reinit and treated non-positive values as defaults.
+- Serialized stream ticks against driver deletion, staged pacing and slice requests on the tick thread, prevented cooldown livelock during slow background prewarm, clamped native pacing config values to `DSRuntime` bounds, parked the backend if stream task join times out, and published scene-prep task IDs before job visibility.
+- Recorded profiler metrics when `poll_batch_status` retires a batch.
+- Identified the primary `DSRuntime` by node identity and repaired `.dstex` sidecars reimported before importer registration.
+- Export: resolved `uid://` dependency paths from `get_dependencies` and indexed textures reached through script `preload()` references.
+- Tooling:
+  - Fixed Windows/Linux CI archive extraction, submodule retries, DLL-locked verify copy staging, and architecture-specific `gdextest` runtime DLL staging.
+  - Failed fast when the Godot `user://` drive is full or when the editor library is missing in verification scripts.
+
 ## [1.1.0] - 2026-12-09
 
 ### Added
@@ -65,7 +100,8 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 - Initial release of the Godot 4 GDExtension binding for Microsoft DirectStorage, with GPU texture decompression, a software fallback, and export-time archive bundling.
 
-[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/medium-effort/godot-directstorage-extension/releases/tag/v1.0.0
