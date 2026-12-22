@@ -1935,6 +1935,25 @@ void Win32Backend::poll_batch_status() {
 		for (const BatchReport &report : reports) {
 			report_batch_outcome(report);
 		}
+		// Match completion_thread_func(): record profiler metrics for every retired
+		// batch, including clean batches not pushed into reports.
+		DSErrorHandler *err_handler = DSErrorHandler::get_singleton();
+		DSProfiler *profiler = DSProfiler::get_singleton();
+		if (profiler) {
+			uint64_t end_time = Time::get_singleton() ? Time::get_singleton()->get_ticks_usec() : 0;
+			for (const BatchMetadata &batch : completed_batches) {
+				uint64_t duration_us = (end_time > batch.start_time) ? (end_time - batch.start_time) : 1;
+				ds_profiler_set_batch_metrics_timed(
+						batch.compressed_bytes,
+						batch.uncompressed_bytes,
+						batch.request_count,
+						-1,
+						(err_handler && err_handler->get_error_sequence() != batch.error_sequence) ? 1 : 0,
+						static_cast<int64_t>(batch.start_time),
+						static_cast<int64_t>(end_time));
+				profiler->record_workload(batch.compressed_bytes, duration_us);
+			}
+		}
 	}
 #endif
 }
