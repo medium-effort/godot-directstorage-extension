@@ -399,6 +399,9 @@ public:
 	// suite can assert FallbackBackend CPU prewarm skips block-header walks.
 	static uint64_t _debug_get_zstd_prevalidate_call_count_for_testing();
 	static void _debug_reset_zstd_prevalidate_call_count_for_testing();
+	// Test-only: assembled natural layer bytes from the chunked layered path.
+	static Array _debug_build_chunked_layers_for_testing(const Payload &p_meta,
+			const Vector<Ref<DSRequest>> &p_requests);
 	// Test-only: force the cap the warning guard compares against, so the test
 	// does not depend on a live DSTextureCache singleton (other suites delete
 	// it). A negative value restores the singleton lookup. Never bound.
@@ -661,6 +664,7 @@ private:
 	static bool expand_requests(const Payload &p_payload, uint64_t p_tag, Vector<Ref<DSRequest>> &r_out);
 
 	static Ref<Texture> build_texture(const Payload &p_meta, const std::vector<PackedByteArray> &p_buffers);
+	static Ref<Texture> build_chunked_texture(const Payload &p_meta, const Vector<Ref<DSRequest>> &p_requests);
 
 	// GPU chunk pipeline (all render-thread-affine RD work happens in
 	// process_gpu_chunk_on_render_thread; pump/attach/orphan helpers run

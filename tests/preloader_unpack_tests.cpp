@@ -14,6 +14,7 @@
 #include <godot_cpp/classes/image_texture.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
 #include <godot_cpp/classes/texture2d.hpp>
+#include <godot_cpp/classes/texture_layered.hpp>
 #include <godot_cpp/core/memory.hpp>
 
 #include <godot_cpp/classes/dir_access.hpp>
@@ -27,10 +28,12 @@
 #include <godot_cpp/variant/vector2i.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 namespace godot {
@@ -72,6 +75,41 @@ struct PreloaderUnpackTest {
 	// the friend already exists, so the NONE-codec plumbing needs no new seam.
 	static bool expand(const DSPreloader::Payload &p_payload, uint64_t p_tag, Vector<Ref<DSRequest>> &r_out) {
 		return DSPreloader::expand_requests(p_payload, p_tag, r_out);
+	}
+
+	// Chunked CPU completion seam: direct assembly + completion stay private.
+	static Ref<Texture> build_chunked_texture(const DSPreloader::Payload &p_meta,
+			const Vector<Ref<DSRequest>> &p_requests) {
+		return DSPreloader::build_chunked_texture(p_meta, p_requests);
+	}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	// Returns the assembled natural layer buffers from a chunked layered build.
+	static Array build_chunked_layers_for_testing(const DSPreloader::Payload &p_meta,
+			const Vector<Ref<DSRequest>> &p_requests) {
+		return DSPreloader::_debug_build_chunked_layers_for_testing(p_meta, p_requests);
+	}
+#endif
+
+	static void complete_chunked_cpu_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
+			const Vector<Ref<DSRequest>> &p_requests, DSTextureCache *p_cache, int &r_stored,
+			uint64_t &r_entry_bytes) {
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = p_meta;
+		tracked.is_gpu = false;
+		tracked.requests = p_requests;
+		DSPreloader::complete_cpu_entry(tracked, p_cache, r_stored, r_entry_bytes);
+	}
+
+	static int64_t inject_terminal_chunked_cpu_entry(uint64_t p_tag, const DSPreloader::Payload &p_meta,
+			const Vector<Ref<DSRequest>> &p_requests) {
+		DSPreloader::Tracked tracked;
+		tracked.tag = p_tag;
+		tracked.meta = p_meta;
+		tracked.is_gpu = false;
+		tracked.requests = p_requests;
+		return publish(tracked);
 	}
 
 	// Prewarm dedup probe seam. collect_prewarm_payloads() is private; tests
@@ -2047,4 +2085,341 @@ GDEX_TEST_T(preloader_validation, collect_skips_disk_zstd_prevalidate_off_win32_
 	GDEX_EXPECT_EQ(skipped_unresolvable, 0);
 	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(0));
 #endif
+}
+
+namespace {
+
+godot::PackedByteArray make_chunk_pattern(int64_t p_size, uint8_t p_seed) {
+	godot::PackedByteArray data;
+	data.resize(p_size);
+	uint8_t *dst = data.ptrw();
+	for (int64_t i = 0; i < p_size; ++i) {
+		dst[i] = static_cast<uint8_t>((i * 37 + p_seed * 53 + 11) & 0xFF);
+	}
+	return data;
+}
+
+godot::Ref<godot::DSRequest> make_completed_chunk_request(const godot::PackedByteArray &p_data,
+		godot::DSRequest::Status p_status = godot::DSRequest::STATUS_COMPLETED) {
+	godot::Ref<godot::DSRequest> request;
+	request.instantiate();
+	request->set_status(p_status);
+	if (p_status == godot::DSRequest::STATUS_COMPLETED || p_data.size() > 0) {
+		request->get_destination_buffer_ref() = p_data;
+	}
+	return request;
+}
+
+godot::Vector<godot::Ref<godot::DSRequest>> clone_chunk_requests(
+		const godot::Vector<godot::Ref<godot::DSRequest>> &p_requests) {
+	godot::Vector<godot::Ref<godot::DSRequest>> out;
+	for (int i = 0; i < p_requests.size(); ++i) {
+		out.push_back(make_completed_chunk_request(p_requests[i]->get_destination_buffer(),
+				p_requests[i]->get_status()));
+	}
+	return out;
+}
+
+godot::PackedByteArray pad_natural_rows(const godot::PackedByteArray &p_natural,
+		const godot::DSTexMipLayout &p_layout, uint8_t p_pad) {
+	godot::PackedByteArray footprint;
+	footprint.resize(static_cast<int64_t>(p_layout.footprint_size));
+	memset(footprint.ptrw(), p_pad, static_cast<size_t>(footprint.size()));
+	for (uint64_t r = 0; r < p_layout.row_count; ++r) {
+		memcpy(footprint.ptrw() + r * p_layout.row_pitch,
+				p_natural.ptr() + r * p_layout.source_row_bytes,
+				static_cast<size_t>(p_layout.source_row_bytes));
+	}
+	return footprint;
+}
+
+godot::PackedByteArray slice_footprint_rows(const godot::PackedByteArray &p_footprint,
+		const godot::DSTexMipLayout &p_layout, int p_start_row, int p_row_count) {
+	const int64_t bytes = static_cast<int64_t>(p_layout.row_pitch) * p_row_count;
+	godot::PackedByteArray chunk;
+	chunk.resize(bytes);
+	memcpy(chunk.ptrw(), p_footprint.ptr() + static_cast<int64_t>(p_layout.row_pitch) * p_start_row,
+			static_cast<size_t>(bytes));
+	return chunk;
+}
+
+godot::DSPreloader::Payload make_chunked_payload(const char *p_path, uint32_t p_width, uint32_t p_height,
+		uint32_t p_mips, godot::Image::Format p_format, bool p_layered = false, uint32_t p_layers = 1) {
+	godot::DSPreloader::Payload meta;
+	meta.engine_path = godot::String(p_path);
+	meta.payload_key = meta.engine_path;
+	meta.width = p_width;
+	meta.height = p_height;
+	meta.mip_count = p_mips;
+	meta.pixel_format = godot::DSTex::godot_format_to_rd_format(p_format);
+	meta.is_v2 = true;
+	meta.chunked = true;
+	meta.layered = p_layered;
+	meta.array_layers = p_layers;
+	meta.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	return meta;
+}
+
+} // namespace
+
+GDEX_TEST_T(preloader_chunked, mixed_mips_pixel_exact_against_footprint_reference, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"res://test_chunked_mixed.png", 8, 8, 4, godot::Image::FORMAT_RGBA8);
+	const godot::DSTexMipLayout layouts[4] = {
+		godot::DSTex::get_mip_layout(8, 8, godot::Image::FORMAT_RGBA8),
+		godot::DSTex::get_mip_layout(4, 4, godot::Image::FORMAT_RGBA8),
+		godot::DSTex::get_mip_layout(2, 2, godot::Image::FORMAT_RGBA8),
+		godot::DSTex::get_mip_layout(1, 1, godot::Image::FORMAT_RGBA8),
+	};
+	godot::PackedByteArray expected;
+	godot::PackedByteArray footprints[4];
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	for (int mip = 0; mip < 4; ++mip) {
+		GDEX_ASSERT_TRUE(layouts[mip].footprint_size > 0 && layouts[mip].footprint_size != layouts[mip].source_size);
+		const godot::PackedByteArray natural = make_chunk_pattern(
+				static_cast<int64_t>(layouts[mip].source_size), static_cast<uint8_t>(mip + 1));
+		footprints[mip] = pad_natural_rows(natural, layouts[mip], static_cast<uint8_t>(0xE0 + mip));
+		expected.append_array(natural);
+		meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprints[mip].size()));
+	}
+	// Mixed chunk counts: mip 0 has 2 chunks, the smaller mips are single-chunk.
+	meta.mip_chunk_counts.push_back(2);
+	meta.mip_chunk_counts.push_back(1);
+	meta.mip_chunk_counts.push_back(1);
+	meta.mip_chunk_counts.push_back(1);
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprints[0], layouts[0], 0, 4)));
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprints[0], layouts[0], 4, 4)));
+	for (int mip = 1; mip < 4; ++mip) {
+		requests.push_back(make_completed_chunk_request(footprints[mip]));
+	}
+
+	godot::Ref<godot::Texture> tex = godot::PreloaderUnpackTest::build_chunked_texture(meta, requests);
+	GDEX_ASSERT_TRUE(tex.is_valid());
+	godot::Ref<godot::Texture2D> texture = tex;
+	godot::Ref<godot::ImageTexture> image_tex = texture;
+	GDEX_ASSERT_TRUE(image_tex.is_valid());
+	godot::Ref<godot::Image> image = image_tex->get_image();
+	GDEX_ASSERT_TRUE(image.is_valid());
+
+	GDEX_EXPECT_EQ(image->get_data().size(), expected.size());
+	GDEX_EXPECT_TRUE(image->get_data() == expected);
+
+	// Non-chunked reference path (full footprint buffers) must produce the same pixels.
+	std::vector<godot::PackedByteArray> reference_buffers;
+	for (int mip = 0; mip < 4; ++mip) {
+		reference_buffers.push_back(footprints[mip]);
+	}
+	godot::Ref<godot::Texture2D> reference = godot::PreloaderUnpackTest::build_texture(meta, reference_buffers);
+	GDEX_ASSERT_TRUE(reference.is_valid());
+	godot::Ref<godot::ImageTexture> reference_tex = reference;
+	GDEX_ASSERT_TRUE(reference_tex.is_valid());
+	GDEX_EXPECT_TRUE(reference_tex->get_image()->get_data() == image->get_data());
+}
+
+GDEX_TEST_T(preloader_chunked, block_compressed_rows_unpad_exact, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"res://test_chunked_bc1.png", 100, 8, 1, godot::Image::FORMAT_DXT1);
+	const godot::DSTexMipLayout layout = godot::DSTex::get_mip_layout(100, 8, godot::Image::FORMAT_DXT1);
+	GDEX_ASSERT_TRUE(layout.footprint_size > layout.source_size);
+	const godot::PackedByteArray natural = make_chunk_pattern(static_cast<int64_t>(layout.source_size), 3);
+	const godot::PackedByteArray footprint = pad_natural_rows(natural, layout, 0xD0);
+	meta.mip_chunk_counts.push_back(2);
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprint.size()));
+
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 0, 1)));
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 1, 1)));
+
+	godot::Ref<godot::Texture> tex = godot::PreloaderUnpackTest::build_chunked_texture(meta, requests);
+	GDEX_ASSERT_TRUE(tex.is_valid());
+	godot::Ref<godot::Texture2D> texture = tex;
+	godot::Ref<godot::ImageTexture> image_tex = texture;
+	GDEX_ASSERT_TRUE(image_tex.is_valid());
+	godot::Ref<godot::Image> image = image_tex->get_image();
+	GDEX_ASSERT_TRUE(image.is_valid());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(image->get_format()), static_cast<int64_t>(godot::Image::FORMAT_DXT1));
+	GDEX_EXPECT_TRUE(image->get_data() == natural);
+}
+
+GDEX_TEST_T(preloader_chunked, partial_chain_uses_base_mip_without_mipmaps, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"res://test_chunked_partial.png", 64, 64, 2, godot::Image::FORMAT_RGBA8);
+	const godot::DSTexMipLayout layout0 = godot::DSTex::get_mip_layout(64, 64, godot::Image::FORMAT_RGBA8);
+	const godot::DSTexMipLayout layout1 = godot::DSTex::get_mip_layout(32, 32, godot::Image::FORMAT_RGBA8);
+	const godot::PackedByteArray natural0 = make_chunk_pattern(static_cast<int64_t>(layout0.source_size), 4);
+	const godot::PackedByteArray natural1 = make_chunk_pattern(static_cast<int64_t>(layout1.source_size), 5);
+	const godot::PackedByteArray footprint0 = pad_natural_rows(natural0, layout0, 0xC0);
+	const godot::PackedByteArray footprint1 = pad_natural_rows(natural1, layout1, 0xC1);
+	meta.mip_chunk_counts.push_back(2);
+	meta.mip_chunk_counts.push_back(1);
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprint0.size()));
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprint1.size()));
+
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint0, layout0, 0, 32)));
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint0, layout0, 32, 32)));
+	requests.push_back(make_completed_chunk_request(footprint1));
+
+	godot::Ref<godot::Texture> tex = godot::PreloaderUnpackTest::build_chunked_texture(meta, requests);
+	GDEX_ASSERT_TRUE(tex.is_valid());
+	godot::Ref<godot::Texture2D> texture = tex;
+	godot::Ref<godot::ImageTexture> image_tex = texture;
+	GDEX_ASSERT_TRUE(image_tex.is_valid());
+	godot::Ref<godot::Image> image = image_tex->get_image();
+	GDEX_ASSERT_TRUE(image.is_valid());
+	GDEX_EXPECT_FALSE(image->has_mipmaps());
+	GDEX_EXPECT_EQ(image->get_data().size(), natural0.size());
+	GDEX_EXPECT_TRUE(image->get_data() == natural0);
+}
+
+GDEX_TEST_T(preloader_chunked, layered_chunked_payload_round_trip, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"res://test_chunked_layered.png", 4, 4, 3, godot::Image::FORMAT_RGBA8, true, 2);
+	const godot::DSTexMipLayout layouts[3] = {
+		godot::DSTex::get_mip_layout(4, 4, godot::Image::FORMAT_RGBA8),
+		godot::DSTex::get_mip_layout(2, 2, godot::Image::FORMAT_RGBA8),
+		godot::DSTex::get_mip_layout(1, 1, godot::Image::FORMAT_RGBA8),
+	};
+	godot::PackedByteArray expected_layers[2];
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	for (int layer = 0; layer < 2; ++layer) {
+		godot::PackedByteArray footprints[3];
+		for (int mip = 0; mip < 3; ++mip) {
+			const godot::PackedByteArray natural = make_chunk_pattern(
+					static_cast<int64_t>(layouts[mip].source_size), static_cast<uint8_t>(10 + layer * 4 + mip));
+			footprints[mip] = pad_natural_rows(natural, layouts[mip], static_cast<uint8_t>(0xB0 + layer * 4 + mip));
+			expected_layers[layer].append_array(natural);
+		}
+		// Per-layer chunk counts: mip 0 has 2 chunks, the other two are single-chunk.
+		requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprints[0], layouts[0], 0, 2)));
+		requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprints[0], layouts[0], 2, 2)));
+		requests.push_back(make_completed_chunk_request(footprints[1]));
+		requests.push_back(make_completed_chunk_request(footprints[2]));
+		for (int mip = 0; mip < 3; ++mip) {
+			meta.mip_chunk_counts.push_back(mip == 0 ? 2 : 1);
+			meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprints[mip].size()));
+		}
+	}
+
+	godot::Ref<godot::Texture> tex = godot::PreloaderUnpackTest::build_chunked_texture(meta, requests);
+	GDEX_ASSERT_TRUE(tex.is_valid());
+	godot::Ref<godot::TextureLayered> layered = tex;
+	GDEX_ASSERT_TRUE(layered.is_valid());
+	GDEX_EXPECT_EQ(layered->get_layers(), 2);
+	GDEX_EXPECT_EQ(layered->get_width(), 4);
+	GDEX_EXPECT_EQ(layered->get_height(), 4);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	const godot::Array layer_bytes = godot::PreloaderUnpackTest::build_chunked_layers_for_testing(meta, requests);
+	GDEX_ASSERT_EQ(layer_bytes.size(), 2);
+	for (int layer = 0; layer < 2; ++layer) {
+		const godot::PackedByteArray layer_data = layer_bytes[layer];
+		GDEX_EXPECT_TRUE(layer_data == expected_layers[layer]);
+	}
+#endif
+	for (int layer = 0; layer < 2; ++layer) {
+		godot::Ref<godot::Image> image = layered->get_layer_data(layer);
+		if (image.is_valid()) {
+			GDEX_EXPECT_TRUE(image->get_data() == expected_layers[layer]);
+		}
+	}
+}
+
+GDEX_TEST_T(preloader_chunked, malformed_requests_drop_cleanly, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"res://test_chunked_invalid.png", 64, 64, 1, godot::Image::FORMAT_RGBA8);
+	const godot::DSTexMipLayout layout = godot::DSTex::get_mip_layout(64, 64, godot::Image::FORMAT_RGBA8);
+	const godot::PackedByteArray footprint = pad_natural_rows(
+			make_chunk_pattern(static_cast<int64_t>(layout.source_size), 6), layout, 0xA0);
+	meta.mip_chunk_counts.push_back(4);
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprint.size()));
+
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	for (int c = 0; c < 4; ++c) {
+		requests.push_back(make_completed_chunk_request(
+				slice_footprint_rows(footprint, layout, c * 16, 16)));
+	}
+	GDEX_EXPECT_TRUE(godot::PreloaderUnpackTest::build_chunked_texture(meta, requests).is_valid());
+
+	godot::Vector<godot::Ref<godot::DSRequest>> missing;
+	for (int c = 0; c < 3; ++c) {
+		missing.push_back(make_completed_chunk_request(
+				slice_footprint_rows(footprint, layout, c * 16, 16)));
+	}
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, missing).is_valid());
+
+	godot::Vector<godot::Ref<godot::DSRequest>> failed = clone_chunk_requests(requests);
+	failed[1]->set_status(godot::DSRequest::STATUS_FAILED);
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, failed).is_valid());
+
+	godot::Vector<godot::Ref<godot::DSRequest>> wrong_size = clone_chunk_requests(requests);
+	wrong_size[0]->get_destination_buffer_ref().resize(4090);
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, wrong_size).is_valid());
+
+	godot::Vector<godot::Ref<godot::DSRequest>> short_total = clone_chunk_requests(requests);
+	short_total[2]->get_destination_buffer_ref().resize(static_cast<int64_t>(layout.row_pitch) * 12);
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, short_total).is_valid());
+
+	godot::DSPreloader::Payload oversized_meta = meta;
+	oversized_meta.mip_uncompressed_sizes[0] = static_cast<int32_t>(
+			static_cast<int64_t>(layout.footprint_size) + static_cast<int64_t>(layout.row_pitch) * 4);
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(oversized_meta, requests).is_valid());
+
+	godot::Vector<godot::Ref<godot::DSRequest>> extra = clone_chunk_requests(requests);
+	extra.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 0, 16)));
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, extra).is_valid());
+}
+
+GDEX_TEST_T(preloader_chunked, offloaded_completion_matches_inline, TAG_UNIT) {
+	godot::DSPreloader::Payload meta = make_chunked_payload(
+			"user://gdextest_chunked_offload.png", 64, 64, 1, godot::Image::FORMAT_RGBA8);
+	const godot::DSTexMipLayout layout = godot::DSTex::get_mip_layout(64, 64, godot::Image::FORMAT_RGBA8);
+	const godot::PackedByteArray natural = make_chunk_pattern(static_cast<int64_t>(layout.source_size), 8);
+	const godot::PackedByteArray footprint = pad_natural_rows(natural, layout, 0x90);
+	meta.mip_chunk_counts.push_back(2);
+	meta.mip_uncompressed_sizes.push_back(static_cast<int32_t>(footprint.size()));
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 0, 32)));
+	requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 32, 32)));
+
+	godot::DSPreloader::shutdown();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	const uint64_t tag = 0x7FFF01C4ULL;
+	int stored = 0;
+	uint64_t entry_bytes = 0;
+	godot::PreloaderUnpackTest::complete_chunked_cpu_entry(tag, meta, requests, cache, stored, entry_bytes);
+	GDEX_EXPECT_EQ(stored, 1);
+	GDEX_EXPECT_EQ(entry_bytes, static_cast<uint64_t>(footprint.size()));
+	godot::Ref<godot::Texture2D> inline_texture = cache->get_cached(meta.engine_path,
+			godot::DSTextureCache::CACHE_MODE_REUSE);
+	GDEX_ASSERT_TRUE(inline_texture.is_valid());
+	godot::Ref<godot::ImageTexture> inline_image_tex = inline_texture;
+	GDEX_ASSERT_TRUE(inline_image_tex.is_valid());
+	GDEX_EXPECT_TRUE(inline_image_tex->get_image()->get_data() == natural);
+
+	cache->clear();
+	godot::DSPreloader::shutdown();
+	godot::PreloaderUnpackTest::inject_terminal_chunked_cpu_entry(tag, meta, requests);
+	godot::DSPreloader::_reset_poll_dispatch_counters_for_testing();
+	cache->poll_completed(tag, 0, 1);
+	GDEX_EXPECT_GE(godot::DSPreloader::_get_last_poll_offloads_for_testing(), 1);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (cache->get_unbuilt_prewarm_count(tag) > 0 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	GDEX_ASSERT_EQ(cache->get_unbuilt_prewarm_count(tag), 0);
+	godot::Ref<godot::Texture2D> offloaded_texture = cache->get_cached(meta.engine_path,
+			godot::DSTextureCache::CACHE_MODE_REUSE);
+	GDEX_ASSERT_TRUE(offloaded_texture.is_valid());
+	godot::Ref<godot::ImageTexture> offloaded_image_tex = offloaded_texture;
+	GDEX_ASSERT_TRUE(offloaded_image_tex.is_valid());
+	GDEX_EXPECT_TRUE(offloaded_image_tex->get_image()->get_data() == natural);
 }

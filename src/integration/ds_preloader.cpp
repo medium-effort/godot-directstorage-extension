@@ -3448,69 +3448,29 @@ void DSPreloader::unblock_pending_paths_locked(const Tracked &p_entry) {
 void DSPreloader::complete_cpu_entry(const Tracked &p_entry, DSTextureCache *p_cache, int &r_stored, uint64_t &r_entry_bytes) {
 	r_stored = 0;
 	r_entry_bytes = 0;
-	std::vector<PackedByteArray> buffers;
 	if (p_entry.meta.chunked) {
-		int64_t request_cursor = 0;
-		const uint32_t subresource_total = p_entry.meta.mip_count * p_entry.meta.array_layers;
-		for (uint32_t mip = 0; mip < subresource_total; ++mip) {
-			const int32_t count = p_entry.meta.mip_chunk_counts.size() > static_cast<int64_t>(mip)
-					? p_entry.meta.mip_chunk_counts[mip]
-					: 1;
-			if (count <= 1) {
-				if (request_cursor >= p_entry.requests.size() ||
-						p_entry.requests[request_cursor].is_null() ||
-						p_entry.requests[request_cursor]->get_status() != DSRequest::STATUS_COMPLETED) {
-					UtilityFunctions::print_verbose("DSPreloader: Prewarm texture '", p_entry.meta.engine_path, "' did not complete; dropping (sync load remains available).");
-					return;
-				}
-				buffers.push_back(p_entry.requests[request_cursor]->get_destination_buffer());
-				++request_cursor;
-				continue;
-			}
-			PackedByteArray footprint;
-			footprint.resize(static_cast<int64_t>(p_entry.meta.mip_uncompressed_sizes[mip]));
-			uint64_t written = 0;
-			for (int32_t c = 0; c < count; ++c, ++request_cursor) {
-				if (request_cursor >= p_entry.requests.size() ||
-						p_entry.requests[request_cursor].is_null() ||
-						p_entry.requests[request_cursor]->get_status() != DSRequest::STATUS_COMPLETED) {
-					const int64_t status = (request_cursor < p_entry.requests.size() && p_entry.requests[request_cursor].is_valid())
-							? static_cast<int64_t>(p_entry.requests[request_cursor]->get_status())
-							: -1;
-					const godot::String why = (request_cursor < p_entry.requests.size() && p_entry.requests[request_cursor].is_valid())
-							? p_entry.requests[request_cursor]->get_error_message()
-							: godot::String("missing request");
-					UtilityFunctions::push_warning("DSPreloader: chunked prewarm request did not complete (status ", status,
-							", '", why, "') for '", p_entry.meta.engine_path, "'; dropping (sync load remains available).");
-					return;
-				}
-				const PackedByteArray chunk = p_entry.requests[request_cursor]->get_destination_buffer();
-				if (chunk.size() <= 0 ||
-						written + static_cast<uint64_t>(chunk.size()) > static_cast<uint64_t>(footprint.size())) {
-					UtilityFunctions::push_warning("DSPreloader: Chunk buffer does not fit mip ", (int64_t)mip, " for '", p_entry.meta.engine_path, "'; dropping prewarmed texture.");
-					return;
-				}
-				memcpy(footprint.ptrw() + written, chunk.ptr(), static_cast<size_t>(chunk.size()));
-				written += static_cast<uint64_t>(chunk.size());
-			}
-			if (written != static_cast<uint64_t>(footprint.size())) {
-				UtilityFunctions::push_warning("DSPreloader: Chunk reassembly size mismatch for '", p_entry.meta.engine_path, "'; dropping prewarmed texture.");
-				return;
-			}
-			buffers.push_back(footprint);
-		}
-		if (request_cursor != p_entry.requests.size()) {
-			UtilityFunctions::push_warning("DSPreloader: Unconsumed prewarm requests for '", p_entry.meta.engine_path, "'; dropping prewarmed texture.");
+		Ref<Texture> chunked_tex = build_chunked_texture(p_entry.meta, p_entry.requests);
+		if (!chunked_tex.is_valid()) {
 			return;
 		}
-	} else {
-		for (int r = 0; r < p_entry.requests.size(); ++r) {
-			if (p_entry.requests[r].is_null() || p_entry.requests[r]->get_status() != DSRequest::STATUS_COMPLETED) {
-				UtilityFunctions::print_verbose("DSPreloader: Prewarm texture '", p_entry.meta.engine_path, "' did not complete; dropping (sync load remains available).");
-				return;
-			}
-			buffers.push_back(p_entry.requests[r]->get_destination_buffer());
+		const String chunked_alias = (p_entry.meta.payload_key != p_entry.meta.engine_path) ? p_entry.meta.payload_key : String();
+		const uint64_t chunked_bytes = estimate_payload_bytes(p_entry.meta);
+		if (p_cache->store_texture(p_entry.meta.engine_path, chunked_tex, DSTextureCache::CACHE_MODE_REUSE, chunked_alias, true,
+					chunked_bytes)) {
+			r_stored = 1;
+		} else {
+			UtilityFunctions::print_verbose("DSPreloader: cache refused prewarmed texture '", p_entry.meta.engine_path, "'; not counted as stored.");
 		}
+		r_entry_bytes = chunked_bytes;
+		return;
+	}
+	std::vector<PackedByteArray> buffers;
+	for (int r = 0; r < p_entry.requests.size(); ++r) {
+		if (p_entry.requests[r].is_null() || p_entry.requests[r]->get_status() != DSRequest::STATUS_COMPLETED) {
+			UtilityFunctions::print_verbose("DSPreloader: Prewarm texture '", p_entry.meta.engine_path, "' did not complete; dropping (sync load remains available).");
+			return;
+		}
+		buffers.push_back(p_entry.requests[r]->get_destination_buffer());
 	}
 	Ref<Texture> tex = build_texture(p_entry.meta, buffers);
 	if (!tex.is_valid()) {
@@ -3618,6 +3578,281 @@ Array DSPreloader::_debug_plan_gpu_chunk_slices_for_testing(const PackedInt32Arr
 		result.push_back(entry);
 	}
 	return result;
+}
+#endif
+
+static Ref<Texture> finish_2d_texture(const DSPreloader::Payload &p_meta, int p_img_fmt,
+		const PackedByteArray &p_natural_data, const std::vector<DSTexMipLayout> &p_layouts) {
+	// Graceful Base Fallback: partial chains slice mip 0, no mipmaps + warning.
+	bool use_mipmaps = p_meta.mip_count > 1;
+	PackedByteArray image_data;
+	const uint32_t full_chain = dsgd_texture_pipeline::full_mip_chain_count(p_meta.width, p_meta.height);
+	if (use_mipmaps && p_meta.mip_count < full_chain) {
+		int64_t base_size = 0;
+		if (p_meta.is_v2 && !p_layouts.empty()) {
+			base_size = static_cast<int64_t>(p_layouts[0].source_size);
+		} else {
+			const DSTexMipLayout base_layout = DSTex::get_mip_layout(p_meta.width, p_meta.height, p_img_fmt);
+			base_size = static_cast<int64_t>(base_layout.source_size);
+		}
+		if (base_size > 0 && p_natural_data.size() >= base_size) {
+			image_data.resize(base_size);
+			memcpy(image_data.ptrw(), p_natural_data.ptr(), static_cast<size_t>(base_size));
+			use_mipmaps = false;
+			UtilityFunctions::push_warning("DSPreloader: Partial mip chain (", p_meta.mip_count, " of ", full_chain, ") for '", p_meta.engine_path, "'; using base mip without mipmaps.");
+		} else {
+			UtilityFunctions::push_error("DSPreloader: Partial mip chain with bad base size for '", p_meta.engine_path, "'.");
+		}
+	} else {
+		image_data = p_natural_data;
+	}
+	Ref<Image> image;
+	if (image_data.size() > 0) {
+		image = Image::create_from_data((int)p_meta.width, (int)p_meta.height, use_mipmaps, (Image::Format)p_img_fmt, image_data);
+	}
+	if (image.is_valid() && !image->is_empty()) {
+		Ref<ImageTexture> img_tex = dsgd_texture_pipeline::create_image_texture_safe(image);
+		// NPOT display size via the engine-blessed path: get_width() reports
+		// the logical size and the RS override covers render-side queries.
+		if (img_tex.is_valid() && p_meta.logical_width > 0 && p_meta.logical_height > 0 &&
+				p_meta.logical_width <= p_meta.width && p_meta.logical_height <= p_meta.height &&
+				(p_meta.logical_width != p_meta.width || p_meta.logical_height != p_meta.height)) {
+			img_tex->set_size_override(Vector2i((int32_t)p_meta.logical_width, (int32_t)p_meta.logical_height));
+		}
+		Ref<Texture> tex = img_tex;
+		return tex;
+	}
+	return Ref<Texture>();
+}
+
+static Ref<Texture> build_chunked_texture_impl(const DSPreloader::Payload &p_meta,
+		const Vector<Ref<DSRequest>> &p_requests, std::vector<PackedByteArray> *r_layer_data) {
+	if (p_meta.width == 0 || p_meta.height == 0 || p_meta.mip_count == 0 || p_requests.is_empty()) {
+		return Ref<Texture>();
+	}
+	const int img_fmt = DSTex::rd_format_to_godot_format((int)p_meta.pixel_format);
+	if (img_fmt == Image::FORMAT_MAX || !DSTex::is_format_supported(img_fmt)) {
+		return Ref<Texture>();
+	}
+	if (!p_meta.is_v2 || p_meta.array_layers == 0) {
+		UtilityFunctions::push_warning("DSPreloader: Invalid chunked payload metadata for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+		return Ref<Texture>();
+	}
+	const bool layered = p_meta.layered || p_meta.array_layers > 1;
+	const uint32_t layer_count = layered ? p_meta.array_layers : 1;
+
+	std::vector<DSTexMipLayout> layouts;
+	layouts.reserve(p_meta.mip_count);
+	int64_t natural_per_layer = 0;
+	uint32_t cur_w = p_meta.width;
+	uint32_t cur_h = p_meta.height;
+	for (uint32_t mip = 0; mip < p_meta.mip_count; ++mip) {
+		const DSTexMipLayout layout = DSTex::get_mip_layout(cur_w, cur_h, img_fmt);
+		if (layout.footprint_size == 0 || layout.source_size == 0) {
+			UtilityFunctions::push_warning("DSPreloader: Invalid chunked mip layout for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return Ref<Texture>();
+		}
+		if (natural_per_layer > INT64_MAX - static_cast<int64_t>(layout.source_size)) {
+			UtilityFunctions::push_warning("DSPreloader: Chunked texture natural size overflow for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return Ref<Texture>();
+		}
+		natural_per_layer += static_cast<int64_t>(layout.source_size);
+		layouts.push_back(layout);
+		cur_w = std::max<uint32_t>(1, cur_w / 2);
+		cur_h = std::max<uint32_t>(1, cur_h / 2);
+	}
+
+	int64_t request_cursor = 0;
+	auto consume_subresource = [&](uint32_t p_sub, uint32_t p_layer, const DSTexMipLayout &p_layout,
+			uint8_t *p_dst, bool p_write) -> bool {
+		const int32_t count = p_meta.mip_chunk_counts.size() > static_cast<int64_t>(p_sub)
+				? p_meta.mip_chunk_counts[p_sub]
+				: 1;
+		if (count <= 1) {
+			if (request_cursor >= p_requests.size() || p_requests[request_cursor].is_null() ||
+					p_requests[request_cursor]->get_status() != DSRequest::STATUS_COMPLETED) {
+				UtilityFunctions::print_verbose("DSPreloader: Prewarm texture '", p_meta.engine_path, "' did not complete; dropping (sync load remains available).");
+				return false;
+			}
+			const PackedByteArray chunk = p_requests[request_cursor]->get_destination_buffer();
+			++request_cursor;
+			const uint64_t row_pitch = static_cast<uint64_t>(p_layout.row_pitch);
+			const uint64_t source_row_bytes = static_cast<uint64_t>(p_layout.source_row_bytes);
+			const uint64_t row_count = static_cast<uint64_t>(p_layout.row_count);
+			if (layered) {
+				if (p_layout.footprint_size <= 0 || chunk.size() != static_cast<int64_t>(p_layout.footprint_size) ||
+						row_pitch == 0 || source_row_bytes == 0 || source_row_bytes > row_pitch ||
+						row_count == 0 || row_count > static_cast<uint64_t>(chunk.size()) / row_pitch ||
+						row_count > static_cast<uint64_t>(p_layout.source_size) / source_row_bytes) {
+					UtilityFunctions::push_warning("DSPreloader: Failed to decode layer ", (int64_t)p_layer, " of '", p_meta.engine_path, "'.");
+					return false;
+				}
+				if (p_write) {
+					for (uint64_t r = 0; r < row_count; ++r) {
+						memcpy(p_dst + r * source_row_bytes, chunk.ptr() + r * row_pitch, static_cast<size_t>(source_row_bytes));
+					}
+				}
+				return true;
+			}
+			if (chunk.size() == 0) {
+				UtilityFunctions::push_warning("DSPreloader: Empty completed payload for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+				return false;
+			}
+			if (row_pitch > 0 && source_row_bytes > 0 && source_row_bytes <= row_pitch &&
+					chunk.size() == static_cast<int64_t>(p_layout.footprint_size) &&
+					row_count > 0 && row_count <= static_cast<uint64_t>(chunk.size()) / row_pitch &&
+					row_count <= static_cast<uint64_t>(p_layout.source_size) / source_row_bytes) {
+				if (p_write) {
+					for (uint64_t r = 0; r < row_count; ++r) {
+						memcpy(p_dst + r * source_row_bytes, chunk.ptr() + r * row_pitch, static_cast<size_t>(source_row_bytes));
+					}
+				}
+			} else if (p_write) {
+				const size_t copy_bytes = std::min(static_cast<size_t>(chunk.size()), static_cast<size_t>(p_layout.source_size));
+				if (copy_bytes > 0) {
+					memcpy(p_dst, chunk.ptr(), copy_bytes);
+				}
+			}
+			return true;
+		}
+		if (p_sub >= static_cast<uint32_t>(p_meta.mip_uncompressed_sizes.size()) ||
+				p_meta.mip_uncompressed_sizes[p_sub] <= 0) {
+			UtilityFunctions::push_warning("DSPreloader: Invalid chunked mip size for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return false;
+		}
+		const uint64_t expected = static_cast<uint64_t>(p_meta.mip_uncompressed_sizes[p_sub]);
+		const uint64_t footprint = static_cast<uint64_t>(p_layout.footprint_size);
+		const uint64_t row_pitch = static_cast<uint64_t>(p_layout.row_pitch);
+		const uint64_t source_row_bytes = static_cast<uint64_t>(p_layout.source_row_bytes);
+		const uint64_t row_count = static_cast<uint64_t>(p_layout.row_count);
+		if (row_pitch == 0 || source_row_bytes == 0 || source_row_bytes > row_pitch || row_count == 0 ||
+				row_count > footprint / row_pitch ||
+				row_count > static_cast<uint64_t>(p_layout.source_size) / source_row_bytes) {
+			UtilityFunctions::push_warning("DSPreloader: Invalid chunked mip layout for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return false;
+		}
+		const uint64_t max_bytes = std::min(expected, footprint);
+		uint64_t written = 0;
+		uint64_t rows_written = 0;
+		for (int32_t c = 0; c < count; ++c) {
+			if (request_cursor >= p_requests.size() || p_requests[request_cursor].is_null() ||
+					p_requests[request_cursor]->get_status() != DSRequest::STATUS_COMPLETED) {
+				const int64_t status = (request_cursor < p_requests.size() && p_requests[request_cursor].is_valid())
+						? static_cast<int64_t>(p_requests[request_cursor]->get_status())
+						: -1;
+				const godot::String why = (request_cursor < p_requests.size() && p_requests[request_cursor].is_valid())
+						? p_requests[request_cursor]->get_error_message()
+						: godot::String("missing request");
+				UtilityFunctions::push_warning("DSPreloader: chunked prewarm request did not complete (status ", status,
+						", '", why, "') for '", p_meta.engine_path, "'; dropping (sync load remains available).");
+				return false;
+			}
+			const PackedByteArray chunk = p_requests[request_cursor]->get_destination_buffer();
+			if (chunk.size() <= 0 || (static_cast<uint64_t>(chunk.size()) % row_pitch) != 0) {
+				UtilityFunctions::push_warning("DSPreloader: Chunk buffer does not fit mip ", (int64_t)p_sub, " for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+				return false;
+			}
+			const uint64_t chunk_bytes = static_cast<uint64_t>(chunk.size());
+			const uint64_t chunk_rows = chunk_bytes / row_pitch;
+			if (chunk_bytes > max_bytes - written || chunk_rows > row_count - rows_written) {
+				UtilityFunctions::push_warning("DSPreloader: Chunk buffer does not fit mip ", (int64_t)p_sub, " for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+				return false;
+			}
+			if (p_write) {
+				uint8_t *dst = p_dst + rows_written * source_row_bytes;
+				const uint8_t *src = chunk.ptr();
+				for (uint64_t r = 0; r < chunk_rows; ++r) {
+					memcpy(dst + r * source_row_bytes, src + r * row_pitch, static_cast<size_t>(source_row_bytes));
+				}
+			}
+			written += chunk_bytes;
+			rows_written += chunk_rows;
+			++request_cursor;
+		}
+		if (written != expected) {
+			UtilityFunctions::push_warning("DSPreloader: Chunk reassembly size mismatch for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			return false;
+		}
+		if (layered && (rows_written != row_count || written != footprint)) {
+			UtilityFunctions::push_warning("DSPreloader: Failed to decode layer ", (int64_t)p_layer, " of '", p_meta.engine_path, "'.");
+			return false;
+		}
+		return true;
+	};
+
+	// Validate all requests before allocating the natural output buffer.
+	for (uint32_t layer = 0; layer < layer_count; ++layer) {
+		for (uint32_t mip = 0; mip < p_meta.mip_count; ++mip) {
+			const uint32_t sub = layer * p_meta.mip_count + mip;
+			if (!consume_subresource(sub, layer, layouts[mip], nullptr, false)) {
+				return Ref<Texture>();
+			}
+		}
+	}
+	if (request_cursor != static_cast<int64_t>(p_requests.size())) {
+		UtilityFunctions::push_warning("DSPreloader: Unconsumed prewarm requests for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+		return Ref<Texture>();
+	}
+
+	request_cursor = 0;
+	if (layered) {
+		TypedArray<Ref<Image>> images;
+		for (uint32_t layer = 0; layer < layer_count; ++layer) {
+			PackedByteArray layer_data;
+			layer_data.resize(natural_per_layer);
+			int64_t mip_offset = 0;
+			for (uint32_t mip = 0; mip < p_meta.mip_count; ++mip) {
+				const uint32_t sub = layer * p_meta.mip_count + mip;
+				if (!consume_subresource(sub, layer, layouts[mip], layer_data.ptrw() + mip_offset, true)) {
+					return Ref<Texture>();
+				}
+				mip_offset += static_cast<int64_t>(layouts[mip].source_size);
+			}
+			Ref<Image> image = Image::create_from_data((int)p_meta.width, (int)p_meta.height,
+					p_meta.mip_count > 1, (Image::Format)img_fmt, layer_data);
+			if (image.is_null() || image->is_empty()) {
+				return Ref<Texture>();
+			}
+			if (r_layer_data != nullptr) {
+				r_layer_data->push_back(layer_data);
+			}
+			images.push_back(image);
+		}
+		Ref<Texture2DArray> array_texture;
+		array_texture.instantiate();
+		if (array_texture->create_from_images(images) != OK) {
+			UtilityFunctions::push_warning("DSPreloader: Failed to create Texture2DArray for '", p_meta.engine_path, "'.");
+			return Ref<Texture>();
+		}
+		return array_texture;
+	}
+
+	PackedByteArray natural_data;
+	natural_data.resize(natural_per_layer);
+	int64_t mip_offset = 0;
+	for (uint32_t mip = 0; mip < p_meta.mip_count; ++mip) {
+		if (!consume_subresource(mip, 0, layouts[mip], natural_data.ptrw() + mip_offset, true)) {
+			return Ref<Texture>();
+		}
+		mip_offset += static_cast<int64_t>(layouts[mip].source_size);
+	}
+	return finish_2d_texture(p_meta, img_fmt, natural_data, layouts);
+}
+
+Ref<Texture> DSPreloader::build_chunked_texture(const Payload &p_meta, const Vector<Ref<DSRequest>> &p_requests) {
+	return build_chunked_texture_impl(p_meta, p_requests, nullptr);
+}
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+Array DSPreloader::_debug_build_chunked_layers_for_testing(const Payload &p_meta,
+		const Vector<Ref<DSRequest>> &p_requests) {
+	std::vector<PackedByteArray> layer_data;
+	(void)build_chunked_texture_impl(p_meta, p_requests, &layer_data);
+	Array out;
+	for (size_t i = 0; i < layer_data.size(); ++i) {
+		out.push_back(layer_data[i]);
+	}
+	return out;
 }
 #endif
 
@@ -3740,46 +3975,7 @@ Ref<Texture> DSPreloader::build_texture(const Payload &p_meta, const std::vector
 		}
 	}
 
-	// Graceful Base Fallback: partial chains slice mip 0, no mipmaps + warning.
-	bool use_mipmaps = p_meta.mip_count > 1;
-	PackedByteArray image_data;
-	const uint32_t full_chain = dsgd_texture_pipeline::full_mip_chain_count(p_meta.width, p_meta.height);
-	if (use_mipmaps && p_meta.mip_count < full_chain) {
-		int64_t base_size = 0;
-		if (p_meta.is_v2 && !layouts.empty()) {
-			base_size = static_cast<int64_t>(layouts[0].source_size);
-		} else {
-			const DSTexMipLayout base_layout = DSTex::get_mip_layout(p_meta.width, p_meta.height, img_fmt);
-			base_size = static_cast<int64_t>(base_layout.source_size);
-		}
-		if (base_size > 0 && natural_data.size() >= base_size) {
-			image_data.resize(base_size);
-			memcpy(image_data.ptrw(), natural_data.ptr(), static_cast<size_t>(base_size));
-			use_mipmaps = false;
-			UtilityFunctions::push_warning("DSPreloader: Partial mip chain (", p_meta.mip_count, " of ", full_chain, ") for '", p_meta.engine_path, "'; using base mip without mipmaps.");
-		} else {
-			UtilityFunctions::push_error("DSPreloader: Partial mip chain with bad base size for '", p_meta.engine_path, "'.");
-		}
-	} else {
-		image_data = natural_data;
-	}
-	Ref<Image> image;
-	if (image_data.size() > 0) {
-		image = Image::create_from_data((int)p_meta.width, (int)p_meta.height, use_mipmaps, (Image::Format)img_fmt, image_data);
-	}
-	if (image.is_valid() && !image->is_empty()) {
-		Ref<ImageTexture> img_tex = dsgd_texture_pipeline::create_image_texture_safe(image);
-		// NPOT display size via the engine-blessed path: get_width() reports
-		// the logical size and the RS override covers render-side queries.
-		if (img_tex.is_valid() && p_meta.logical_width > 0 && p_meta.logical_height > 0 &&
-				p_meta.logical_width <= p_meta.width && p_meta.logical_height <= p_meta.height &&
-				(p_meta.logical_width != p_meta.width || p_meta.logical_height != p_meta.height)) {
-			img_tex->set_size_override(Vector2i((int32_t)p_meta.logical_width, (int32_t)p_meta.logical_height));
-		}
-		Ref<Texture2D> tex = img_tex;
-		return tex;
-	}
-	return Ref<Texture2D>();
+	return finish_2d_texture(p_meta, img_fmt, natural_data, layouts);
 }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
