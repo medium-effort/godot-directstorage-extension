@@ -175,6 +175,98 @@ class ReleaseNotesTests(unittest.TestCase):
         content = output.read_text(encoding="utf-8")
         self.assertIn("dsgd-1.2.0.zip", content)
         self.assertNotIn("<version>", content)
+        self.assertNotIn("<details>", content)
+
+    def test_patch_release_includes_collapsed_previous_minor_sections(self) -> None:
+        patch_changelog = """# Changelog
+
+## [Unreleased]
+
+### Added
+
+- Must stay excluded.
+
+## [1.2.2] - 2026-12-26
+
+### Fixed
+
+- Second patch fix.
+
+## [1.2.1] - 2026-12-24
+
+### Fixed
+
+- First patch fix.
+
+## [1.2.0] - 2026-12-20
+
+### Added
+
+- Minor release feature.
+
+## [1.1.0] - 2026-12-09
+
+### Added
+
+- Older minor release entry.
+
+[Unreleased]: https://github.com/example/repo/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/example/repo/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/example/repo/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/example/repo/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/example/repo/compare/v1.0.0...v1.1.0
+"""
+        self.plugin_cfg.write_text('[plugin]\nname="dsgd"\nversion="1.2.2"\n', encoding="utf-8")
+        rendered = release_notes.render_release_notes(
+            changelog_text=patch_changelog,
+            version="v1.2.2",
+            previous_tag="v1.2.1",
+            plugin_cfg_path=self.plugin_cfg,
+            repo_url="https://github.com/medium-effort/godot-directstorage-extension",
+        )
+        self.assertTrue(rendered.startswith("## [1.2.2] - 2026-12-26\n"))
+        self.assertIn(
+            "<details>\n<summary>Previous changes in 1.2.x (1.2.1, 1.2.0)</summary>\n\n## [1.2.1] - 2026-12-24",
+            rendered,
+        )
+        self.assertIn("## [1.2.0] - 2026-12-20", rendered)
+        self.assertLess(rendered.index("## [1.2.1] - 2026-12-24"), rendered.index("## [1.2.0] - 2026-12-20"))
+        self.assertLess(rendered.index("</details>"), rendered.index("\n---\n\n### Installation\n"))
+        self.assertNotIn("Older minor release entry", rendered)
+        self.assertNotIn("Must stay excluded", rendered)
+        self.assertIn("compare/v1.2.1...v1.2.2", rendered)
+
+    def test_first_patch_release_includes_only_base_minor(self) -> None:
+        patch_changelog = """## [1.2.1] - 2026-12-24
+
+### Fixed
+
+- First patch fix.
+
+## [1.2.0] - 2026-12-20
+
+### Added
+
+- Minor release feature.
+
+## [1.1.0] - 2026-12-09
+
+### Added
+
+- Older minor release entry.
+"""
+        self.plugin_cfg.write_text('[plugin]\nname="dsgd"\nversion="1.2.1"\n', encoding="utf-8")
+        rendered = release_notes.render_release_notes(
+            changelog_text=patch_changelog,
+            version="1.2.1",
+            previous_tag="v1.2.0",
+            plugin_cfg_path=self.plugin_cfg,
+        )
+        self.assertIn(
+            "<details>\n<summary>Previous changes in 1.2.x (1.2.0)</summary>\n\n## [1.2.0] - 2026-12-20",
+            rendered,
+        )
+        self.assertNotIn("Older minor release entry", rendered)
 
 
 if __name__ == "__main__":

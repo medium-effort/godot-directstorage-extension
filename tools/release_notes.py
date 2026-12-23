@@ -20,6 +20,7 @@ DEFAULT_REPO_URL = "https://github.com/medium-effort/godot-directstorage-extensi
 
 HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s*-\s*.*)?$")
 LINK_DEF_RE = re.compile(r"^\[[^\]]+\]:\s+\S+")
+SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 
 FIXED_FOOTER_TEMPLATE = """---
 
@@ -89,6 +90,41 @@ def extract_changelog_section(changelog_text: str, version: str) -> str:
     return "\n".join(section_lines)
 
 
+def extract_previous_minor_sections(changelog_text: str, version: str) -> list[tuple[str, str]]:
+    """Return earlier (ver, section) entries from the same major.minor line, newest first.
+
+    Returns an empty list for '.0' releases or non-plain major.minor.patch versions.
+    """
+    normalized = normalize_version(version)
+    ver_match = SEMVER_RE.match(normalized)
+    if not ver_match:
+        return []
+
+    major, minor, patch = (int(part) for part in ver_match.groups())
+    if patch == 0:
+        return []
+
+    matches: list[tuple[int, str, str]] = []
+    seen: set[str] = set()
+    for line in changelog_text.splitlines():
+        heading_match = HEADING_RE.match(line.strip())
+        if not heading_match:
+            continue
+        candidate = heading_match.group(1).strip()
+        if candidate in seen:
+            continue
+        cand_match = SEMVER_RE.match(candidate)
+        if not cand_match:
+            continue
+        cand_major, cand_minor, cand_patch = (int(part) for part in cand_match.groups())
+        if cand_major == major and cand_minor == minor and cand_patch < patch:
+            seen.add(candidate)
+            matches.append((cand_patch, candidate, extract_changelog_section(changelog_text, candidate)))
+
+    matches.sort(key=lambda item: item[0], reverse=True)
+    return [(candidate, section) for _, candidate, section in matches]
+
+
 def render_release_notes(
     changelog_text: str,
     version: str,
@@ -112,9 +148,24 @@ def render_release_notes(
         )
 
     section = extract_changelog_section(changelog_text, normalized)
+    previous_sections = extract_previous_minor_sections(changelog_text, normalized)
     footer = FIXED_FOOTER_TEMPLATE.replace("<version>", normalized)
     base_url = repo_url.rstrip("/")
     full_changelog = f"**Full Changelog**: {base_url}/compare/{prev}...v{normalized}"
+
+    if previous_sections:
+        ver_match = SEMVER_RE.match(normalized)
+        assert ver_match is not None
+        major, minor = ver_match.group(1), ver_match.group(2)
+        ver_list = ", ".join(ver for ver, _ in previous_sections)
+        inner = "\n\n".join(sec for _, sec in previous_sections)
+        previous_block = (
+            f"<details>\n"
+            f"<summary>Previous changes in {major}.{minor}.x ({ver_list})</summary>\n\n"
+            f"{inner}\n\n"
+            f"</details>"
+        )
+        return f"{section}\n\n{previous_block}\n\n{footer}\n\n{full_changelog}\n"
 
     return f"{section}\n\n{footer}\n\n{full_changelog}\n"
 
