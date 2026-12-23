@@ -1628,6 +1628,149 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 	}
 }
 
+// Option 4 follow-up: a v5 archive carrying DSPKG_FLAG_ZSTD_VALIDATED loads
+// through DSResourceFormatLoader with stamped requests (GPU plan and memory
+// loop), and the same archive with the bit cleared loads through the
+// validating path. Observable contract here is end-to-end load success plus a
+// Zstd enqueue on both legs; stamp identity itself is unit-proven by
+// build_gpu_upload_requests and the backend gate tests.
+GDEX_TEST_T(loader, zstd_archive_flag_loads_flagged_and_unflagged, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+
+	const char *source_path = "user://gdextest_loader_zstd_flag_src.dstex";
+	const char *archive_path = "res://gdextest_loader_zstd_flag.dspkg";
+	const char *archive_name = "gdextest_loader_zstd_flag.dspkg";
+	const char *entry_path = "res://gdextest_loader_zstd_flag.png";
+	remove_user_file(source_path);
+	godot::DirAccess::remove_absolute(godot::String(archive_path));
+	ctx.add_teardown([source_path, archive_path]() {
+		remove_user_file(source_path);
+		godot::DirAccess::remove_absolute(godot::String(archive_path));
+	});
+
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String force_key("dsgd_extension/force_archive_resolution");
+	const godot::String name_key("dsgd_extension/archive_name");
+	const bool had_force = ps->has_setting(force_key);
+	const godot::Variant prev_force = had_force ? ps->get_setting(force_key) : godot::Variant();
+	const bool had_name = ps->has_setting(name_key);
+	const godot::Variant prev_name = had_name ? ps->get_setting(name_key) : godot::Variant();
+	ctx.add_teardown([ps, force_key, name_key, had_force, prev_force, had_name, prev_name]() {
+		godot::DSPreloader::shutdown();
+		if (had_force) {
+			ps->set_setting(force_key, prev_force);
+		} else {
+			ps->clear(force_key);
+		}
+		if (had_name) {
+			ps->set_setting(name_key, prev_name);
+		} else {
+			ps->clear(name_key);
+		}
+	});
+
+	// GDeflate source (level 1): an explicit NONE source would be kept as-is
+	// by the repack and never become a Zstd entry.
+	GDEX_ASSERT_TRUE(write_loose_dstex(source_path));
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	GDEX_ASSERT_TRUE(dstex.is_valid());
+	godot::Dictionary src_hdr = dstex->read_header(godot::String(source_path));
+	GDEX_ASSERT_FALSE(src_hdr.is_empty());
+	GDEX_ASSERT_EQ(static_cast<int>(src_hdr["compression_format"]),
+			static_cast<int>(godot::DSCompressionFormat::GDEFLATE));
+
+	godot::Ref<godot::DSPkg> builder;
+	builder.instantiate();
+	GDEX_ASSERT_TRUE(builder.is_valid());
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(archive_path), 0ULL)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+						   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+						   godot::String(entry_path), godot::String(source_path), src_hdr)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+	{
+		godot::Ref<godot::DSPkg> verify;
+		verify.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(verify->open(godot::String(archive_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_TRUE(verify->has_zstd_validated());
+		GDEX_ASSERT_EQ(static_cast<int>(verify->get_entry_info(godot::String(entry_path))["compression_format"]),
+				static_cast<int>(godot::DSCompressionFormat::ZSTD));
+	}
+
+	ps->set_setting(force_key, true);
+	ps->set_setting(name_key, godot::String(archive_name));
+	godot::DSPreloader::shutdown();
+
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	ctx.add_teardown([cache]() {
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+	});
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+#endif
+	godot::Ref<godot::Texture2D> flagged = loader->_load(godot::String(entry_path),
+			godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	GDEX_ASSERT_TRUE(flagged.is_valid());
+	GDEX_EXPECT_EQ(flagged->get_width(), LOADER_TEX_WIDTH);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_TRUE(ds->_debug_zstd_enqueue_request_count_for_testing() >= 1);
+#endif
+
+	// Clear DSPKG_FLAG_ZSTD_VALIDATED (1 << 4, low byte at header offset 6):
+	// the same archive must still load, now through the validating path.
+	{
+		godot::Ref<godot::FileAccess> pf = godot::FileAccess::open(godot::String(archive_path), godot::FileAccess::READ);
+		GDEX_ASSERT_TRUE(pf.is_valid() && pf->is_open());
+		godot::PackedByteArray bytes = pf->get_buffer(pf->get_length());
+		pf->close();
+		GDEX_ASSERT_TRUE(bytes.size() >= 8);
+		bytes[6] = static_cast<uint8_t>(bytes[6] & ~0x10);
+		godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(archive_path), godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+		out->store_buffer(bytes);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(out->get_error()), static_cast<int64_t>(godot::OK));
+		out->close();
+	}
+	godot::DSPreloader::shutdown();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+#endif
+	godot::Ref<godot::Texture2D> unflagged = loader->_load(godot::String(entry_path),
+			godot::String(""), false, godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	GDEX_ASSERT_TRUE(unflagged.is_valid());
+	GDEX_EXPECT_EQ(unflagged->get_width(), LOADER_TEX_WIDTH);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	GDEX_EXPECT_TRUE(ds->_debug_zstd_enqueue_request_count_for_testing() >= 1);
+#endif
+#endif
+}
+
 // Finding 4.2 (high-end hardware scaling audit): a threaded ResourceLoader
 // worker that hits a texture already in-flight in DSPreloader must await that
 // prewarm instead of decoding a duplicate copy on the CPU. Both paths return a

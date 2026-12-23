@@ -578,7 +578,8 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 		uint32_t p_logical_height,
 		uint32_t p_array_layers,
 		bool p_is_layered,
-		bool p_gdeflate_prevalidated) const {
+		bool p_gdeflate_prevalidated,
+		bool p_zstd_prevalidated) const {
 	(void)p_is_srgb;
 	const bool prewarmed_at_entry = DSPreloader::was_texture_prewarmed(p_cache_key) ||
 			(!p_original_cache_key.is_empty() && DSPreloader::was_texture_prewarmed(p_original_cache_key));
@@ -597,7 +598,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				p_mip_chunk_counts, p_chunk_offsets, p_chunk_compressed_sizes, p_chunk_uncompressed_sizes,
 				p_chunked, p_cache_key, p_original_cache_key, p_cache_mode, p_use_sub_threads,
 				p_compression_format, p_as_image_texture, p_gdeflate_prevalidated,
-				prewarmed_at_entry, pending_at_entry);
+				prewarmed_at_entry, pending_at_entry, p_zstd_prevalidated);
 	}
 	// The codec comes from the container header, never from the extension: a
 	// writer that loses to its own compression stores NONE payloads, and those
@@ -773,6 +774,9 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				} else if (is_gdeflate) {
 					String preval_error;
 					plan_input.gdeflate_prevalidated = dsgd_texture_pipeline::prevalidate_gdeflate_upload_streams(plan_input, preval_error);
+				}
+				if (p_zstd_prevalidated && is_zstd) {
+					plan_input.zstd_prevalidated = true;
 				}
 
 				Vector<Ref<DSRequest>> uploads;
@@ -1392,6 +1396,10 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 					req->set_uncompressed_size(uncomp_size);
 					req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
 							static_cast<DSCompressionFormat>(p_compression_format)));
+					if (p_zstd_prevalidated && is_zstd) {
+						req->set_zstd_stream_prevalidated(p_file_path, req->get_offset(),
+								req->get_size(), req->get_uncompressed_size());
+					}
 					req->get_destination_buffer_ref().resize(static_cast<int64_t>(uncomp_size));
 					// Sync path: from_stream=false; stream queue untouched.
 					if (ds_ctx->enqueue_request(req, false)) {
@@ -1630,7 +1638,8 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		const String &p_cache_key, const String &p_original_cache_key,
 		int32_t p_cache_mode, bool p_use_sub_threads, int p_compression_format,
 		bool p_as_image_texture, bool p_gdeflate_prevalidated,
-		bool p_prewarmed_at_entry, bool p_pending_at_entry) const {
+		bool p_prewarmed_at_entry, bool p_pending_at_entry,
+		bool p_zstd_prevalidated) const {
 	const uint64_t subresources = static_cast<uint64_t>(p_mip_count) * p_array_layers;
 	if (p_array_layers < 1 || p_array_layers > DSTEX_MAX_ARRAY_LAYERS ||
 			p_mip_count == 0 || p_mip_count > DSTEX_MAX_MIP_COUNT ||
@@ -1716,6 +1725,9 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 				} else if (is_gdeflate) {
 					String preval_error;
 					plan.gdeflate_prevalidated = dsgd_texture_pipeline::prevalidate_gdeflate_upload_streams(plan, preval_error);
+				}
+				if (p_zstd_prevalidated && is_zstd) {
+					plan.zstd_prevalidated = true;
 				}
 				Vector<Ref<DSRequest>> uploads;
 				if (dsgd_texture_pipeline::build_gpu_upload_requests(plan, tex_rid, native_format, uploads) &&
@@ -2218,7 +2230,8 @@ Variant DSResourceFormatLoader::_load(const String &p_path, const String &p_orig
 			uint32_t logical_height = entry_info.has("logical_height") ? static_cast<uint32_t>(entry_info["logical_height"]) : 0;
 
 			const bool archive_gdeflate_validated = dspkg_instance->has_gdeflate_validated();
-			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers, is_layered, archive_gdeflate_validated);
+			const bool archive_zstd_validated = dspkg_instance->has_zstd_validated();
+			return _load_texture_payload(archive_path, data_offset, comp_size, orig_size, width, height, pixel_format, is_srgb, mip_count, is_v2, mip_offsets, mip_sizes, mip_uncompressed_sizes, mip_row_pitches, mip_chunk_counts, chunk_offsets, chunk_compressed_sizes, chunk_uncompressed_sizes, chunked, p_path, p_original_path, p_cache_mode, p_use_sub_threads, compression_format, as_image_texture, logical_width, logical_height, depth_or_layers, is_layered, archive_gdeflate_validated, archive_zstd_validated);
 		}
 		UtilityFunctions::push_error("DSResourceFormatLoader: Failed to get entry info from res://textures.dspkg for ", target_path);
 		return Variant();

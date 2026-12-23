@@ -143,7 +143,8 @@ private:
 			uint32_t p_logical_height = 0,
 			uint32_t p_array_layers = 1,
 			bool p_is_layered = false,
-			bool p_gdeflate_prevalidated = false) const;
+			bool p_gdeflate_prevalidated = false,
+			bool p_zstd_prevalidated = false) const;
 
 	// Layered (2D_ARRAY) variant. Kept separate so the mature 2D path above
 	// stays byte-for-byte unchanged for standard textures.
@@ -175,7 +176,8 @@ private:
 			bool p_as_image_texture,
 			bool p_gdeflate_prevalidated = false,
 			bool p_prewarmed_at_entry = false,
-			bool p_pending_at_entry = false) const;
+			bool p_pending_at_entry = false,
+			bool p_zstd_prevalidated = false) const;
 
 protected:
 	static void _bind_methods();
