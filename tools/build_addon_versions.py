@@ -496,7 +496,7 @@ def _build_in_dir(
         test_ps1 = build_dir / ".vscode" / "run_gdextest_local.ps1"
         if not test_ps1.is_file():
             raise FileNotFoundError(f"Test runner not found: {test_ps1}")
-        _run_cmd([ps_exe, "-ExecutionPolicy", "Bypass", "-File", str(test_ps1), "-RunTimeoutSec", "240"], cwd=build_dir)
+        _run_cmd([ps_exe, "-ExecutionPolicy", "Bypass", "-File", str(test_ps1)], cwd=build_dir)
 
 
 def _normalize_manifest(staging_dir: Path, commit: str, fingerprint: str, is_clean: bool, build_target: str) -> str:

@@ -94,8 +94,7 @@ if (-not (Test-Path -LiteralPath $testScript)) {
 
 $testArgs = @(
     "-ExecutionPolicy", "Bypass",
-    "-File", $testScript,
-    "-RunTimeoutSec", "240"
+    "-File", $testScript
 )
 if ($Verbose) { $testArgs += "-Verbose" }
 if ($Filter) { $testArgs += @("-Filter", $Filter) }

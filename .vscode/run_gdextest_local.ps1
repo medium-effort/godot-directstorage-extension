@@ -51,7 +51,8 @@ param(
     [string]$Json = "results.json",
     [string]$GodotExe = ($env:GODOT),
     [int]$WarmupTimeoutSec = 60,
-    [int]$RunTimeoutSec = 180,
+    [int]$RunTimeoutSec = 300,
+    [int]$IdleTimeoutSec = 90,
     [int]$MinFreeDiskMB = 256,
     [int]$MinUserDataFreeMB = 512,
     [switch]$Verbose,
@@ -180,6 +181,7 @@ function Invoke-GodotBounded {
         [string]$Exe,
         [string[]]$Arguments,
         [int]$TimeoutSec,
+        [int]$IdleTimeoutSec = 0,
         [string]$StepName,
         [string]$LogDir,
         [string]$LogPrefix
@@ -217,21 +219,62 @@ function Invoke-GodotBounded {
     $null = $proc.Handle
 
     $timedOut = $false
+    $timeoutReason = ""
+    $lastTestMarker = ""
+    $lastOutBytes = [int64]0
+    $lastErrBytes = [int64]0
     $exitCode = 1
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastProgressSw = [System.Diagnostics.Stopwatch]::StartNew()
     $lastHeartbeat = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         while (-not $proc.HasExited) {
+            if (Test-Path -LiteralPath $outLog) {
+                try {
+                    $curOutBytes = ([System.IO.FileInfo]::new($outLog)).Length
+                    if ($curOutBytes -gt $lastOutBytes) {
+                        $lastOutBytes = $curOutBytes
+                        $lastProgressSw.Restart()
+                    }
+                } catch {
+                    $null = $_
+                }
+            }
+            if (Test-Path -LiteralPath $errLog) {
+                try {
+                    $curErrBytes = ([System.IO.FileInfo]::new($errLog)).Length
+                    if ($curErrBytes -gt $lastErrBytes) {
+                        $lastErrBytes = $curErrBytes
+                        $lastProgressSw.Restart()
+                    }
+                } catch {
+                    $null = $_
+                }
+            }
+
             if ($TimeoutSec -gt 0 -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec) {
                 $timedOut = $true
-                Write-ReportText ("Godot exceeded the {0}s {1} timeout; terminating process tree so it cannot keep the fixture DLL mapped." -f $TimeoutSec, $StepName) -ForegroundColor Yellow -IsError
+                $timeoutReason = "hard_cap"
+                Write-ReportText ("Godot exceeded the {0}s {1} hard timeout; terminating process tree so it cannot keep the fixture DLL mapped." -f $TimeoutSec, $StepName) -ForegroundColor Yellow -IsError
+                Stop-ProcessTree -Process $proc -GraceMs 5000
+                break
+            }
+            if ($IdleTimeoutSec -gt 0 -and $lastProgressSw.Elapsed.TotalSeconds -ge $IdleTimeoutSec) {
+                $timedOut = $true
+                $timeoutReason = "stall"
+                $idleSecNow = [int][Math]::Floor($lastProgressSw.Elapsed.TotalSeconds)
+                Write-ReportText ("Godot {0} stalled with no stdout/stderr output for {1}s (idle limit {2}s); terminating process tree so it cannot keep the fixture DLL mapped." -f $StepName, $idleSecNow, $IdleTimeoutSec) -ForegroundColor Yellow -IsError
                 Stop-ProcessTree -Process $proc -GraceMs 5000
                 break
             }
             if ($lastHeartbeat.Elapsed.TotalSeconds -ge 30) {
                 $lastHeartbeat.Restart()
                 $elapsedStr = Get-FormattedElapsed $ScriptStopwatch
-                $timeoutNote = if ($TimeoutSec -gt 0) { " of {0}s timeout" -f $TimeoutSec } else { "" }
+                $timeoutNote = if ($TimeoutSec -gt 0) { " of {0}s cap" -f $TimeoutSec } else { "" }
+                $idleNote = ""
+                if ($IdleTimeoutSec -gt 0) {
+                    $idleNote = ", idle {0}s/{1}s" -f [int][Math]::Floor($lastProgressSw.Elapsed.TotalSeconds), $IdleTimeoutSec
+                }
                 $progressNote = ""
                 if (Test-Path -LiteralPath $outLog) {
                     try {
@@ -239,13 +282,14 @@ function Invoke-GodotBounded {
                             Where-Object { $_ -match 'GDX_TEST_OUTPUT: \[(PASS|FAIL|SKIP)\]' } |
                             Select-Object -Last 1
                         if ($lastTestLine) {
-                            $progressNote = " | " + $lastTestLine.Trim()
+                            $lastTestMarker = $lastTestLine.Trim()
+                            $progressNote = " | " + $lastTestMarker
                         }
                     } catch {
                         $null = $_
                     }
                 }
-                Write-ReportText ("  ... {0} still running ({1}{2}){3}" -f $StepName, $elapsedStr, $timeoutNote, $progressNote) -ForegroundColor DarkGray
+                Write-ReportText ("  ... {0} still running ({1}{2}{3}){4}" -f $StepName, $elapsedStr, $timeoutNote, $idleNote, $progressNote) -ForegroundColor DarkGray
             }
             Start-Sleep -Milliseconds 200
         }
@@ -284,7 +328,17 @@ function Invoke-GodotBounded {
             }
         }
     }
-    return @{ Code = $exitCode; TimedOut = $timedOut; Output = $outputLines; OutLog = $outLog; ErrLog = $errLog; LockedLog = $null }
+    return @{
+        Code          = $exitCode
+        TimedOut      = $timedOut
+        TimeoutReason = $timeoutReason
+        IdleSec       = [int][Math]::Floor($lastProgressSw.Elapsed.TotalSeconds)
+        LastTestLine  = $lastTestMarker
+        Output        = $outputLines
+        OutLog        = $outLog
+        ErrLog        = $errLog
+        LockedLog     = $null
+    }
 }
 
 function Stop-OrphanFixtureProcess {
@@ -754,7 +808,7 @@ Write-VerboseHost "Godot command: $GodotExe $($GodotArgs -join ' ')" -Foreground
 if (Test-Path $ReportJson) {
     Remove-Item -Force -Path $ReportJson -ErrorAction SilentlyContinue
 }
-$runResult = Invoke-GodotBounded -Exe $GodotExe -Arguments $GodotArgs -TimeoutSec $RunTimeoutSec -StepName "test run" -LogDir $LogDir -LogPrefix "local_run"
+$runResult = Invoke-GodotBounded -Exe $GodotExe -Arguments $GodotArgs -TimeoutSec $RunTimeoutSec -IdleTimeoutSec $IdleTimeoutSec -StepName "test run" -LogDir $LogDir -LogPrefix "local_run"
 if ($runResult.LockedLog) {
     Show-StepFailure -Step "Step [4/5] Run" -Message ("Test run log file is locked by another process: {0}" -f $runResult.LockedLog) -Code 1
 }
@@ -772,7 +826,11 @@ if ($runResult.TimedOut) {
         $godotOut | Select-Object -Last 30 | ForEach-Object { Write-ReportText $_ -ForegroundColor Red -IsError }
     }
     $jsonNote = if (Test-Path $ReportJson) { "results JSON was written; engine shutdown likely hung" } else { "no results JSON written" }
-    Show-StepFailure -Step "Step [4/5] Run" -Message ("Godot test run exceeded {0}s timeout and process tree was terminated ({1})." -f $RunTimeoutSec, $jsonNote) -Code 124
+    if ($runResult.TimeoutReason -eq "stall") {
+        $lastNote = if ($runResult.LastTestLine) { "; last: $($runResult.LastTestLine)" } else { "" }
+        Show-StepFailure -Step "Step [4/5] Run" -Message ("Godot test run stalled with no stdout/stderr output for {0}s (idle limit {1}s; {2}{3})." -f $runResult.IdleSec, $IdleTimeoutSec, $jsonNote, $lastNote) -Code 124
+    }
+    Show-StepFailure -Step "Step [4/5] Run" -Message ("Godot test run exceeded {0}s hard timeout and process tree was terminated ({1})." -f $RunTimeoutSec, $jsonNote) -Code 124
 }
 # Exit 0 = all passed, 1 = test failures (both still write JSON). A negative
 # code (e.g. 0xC0000005-class abort) means the host crashed before writing.
