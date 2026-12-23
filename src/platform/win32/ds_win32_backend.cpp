@@ -4686,7 +4686,7 @@ bool Win32Backend::initialize(const String &p_path) {
 		RenderingServer *rs = safe_get_rendering_server();
 		String driver_name = rs ? rs->get_current_rendering_driver_name().to_lower() : "unknown";
 		const int gdeflate_tier = get_compression_support_tier(DSRequest::COMPRESSION_GDEFLATE);
-		const int zstd_tier = get_zstd_support_tier();
+		const int zstd_tier = get_compression_support_tier(DSRequest::COMPRESSION_ZSTD);
 		ProjectSettings *log_ps = ProjectSettings::get_singleton();
 		const bool use_gpu_zstd = log_ps ? bool(log_ps->get_setting("dsgd_extension/use_gpu_zstd_decompression", true)) : true;
 		auto describe_mode = [](int p_tier, bool p_disabled) -> String {
@@ -4724,7 +4724,7 @@ bool Win32Backend::initialize(const String &p_path) {
 		}
 		UtilityFunctions::print("[DirectStorage] Win32DirectStorage ready: driver=" + driver_name +
 				", staging_buffer=" + String::num_uint64(staging_mb) + " MiB, queue_capacity=" +
-				String::num_uint64(capacity) + ", gpu_decompression=" + gdeflate_mode +
+				String::num_uint64(capacity) + ", gdeflate_decompression=" + gdeflate_mode +
 				" (tier " + String::num_int64(gdeflate_tier) + "), zstd_decompression=" + zstd_mode +
 				" (tier " + String::num_int64(zstd_tier) + ")" + adapter_suffix);
 		mark_stage(timings.ready_log_usec);
