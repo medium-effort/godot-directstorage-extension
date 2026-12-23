@@ -3704,6 +3704,11 @@ GDEX_TEST_T(loader, chunked_zstd_layered_round_trip, TAG_INTEGRATION) {
 	GDEX_ASSERT_TRUE(loader.is_valid());
 	ctx.add_teardown([loader]() { loader->_debug_set_layered_capture_for_testing(false); });
 	loader->_debug_set_layered_capture_for_testing(true);
+	// Force the CPU layered path so chunked CPU assembly and byte capture run
+	// even on GPU-Zstd-capable D3D12 hosts.
+	const bool prev_prefer_gpu = ds->get_prefer_gpu();
+	ctx.add_teardown([ds, prev_prefer_gpu]() { ds->set_prefer_gpu(prev_prefer_gpu); });
+	ds->set_prefer_gpu(false);
 	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
 	godot::Variant result = loader->_load(godot::String(path), godot::String(""), false,
 			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
