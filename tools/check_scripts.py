@@ -28,6 +28,23 @@ from verify_staging import (  # noqa: E402
 )
 
 
+# Engine warnings that indicate a bug in our own ProjectSettings/module
+# registration rather than benign headless editor noise.
+DISALLOWED_STARTUP_WARNINGS = (
+    '"usage" is not supported in add_property_info()',
+    'Property info is missing "name" field.',
+    'Property info is missing "type" field.',
+)
+
+
+def find_disallowed_warnings(output: str) -> list[str]:
+    matches = []
+    for line in output.splitlines():
+        if any(pattern in line for pattern in DISALLOWED_STARTUP_WARNINGS):
+            matches.append(line.strip())
+    return matches
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--godot", default="", help="Godot console executable path")
@@ -165,10 +182,20 @@ def main() -> int:
                 continue
 
             out = (result.stdout or "") + (result.stderr or "")
-            has_error = (result.returncode != 0) or ("SCRIPT ERROR" in out) or ("Parse Error" in out)
+            bad_warnings = find_disallowed_warnings(out)
+            has_error = (
+                (result.returncode != 0)
+                or ("SCRIPT ERROR" in out)
+                or ("Parse Error" in out)
+                or bool(bad_warnings)
+            )
 
             if has_error:
                 print(f"  [FAIL] {rel}", file=sys.stderr)
+                if bad_warnings:
+                    print("         Disallowed ProjectSettings/startup warning(s):", file=sys.stderr)
+                    for warning in bad_warnings:
+                        print(f"           {warning}", file=sys.stderr)
                 for line in out.splitlines():
                     if line.strip():
                         print(f"         {line}", file=sys.stderr)
