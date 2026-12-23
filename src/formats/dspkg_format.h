@@ -37,6 +37,9 @@ constexpr uint16_t DSPKG_FLAG_GPU_MIP_METADATA = (1 << 0);
 constexpr uint16_t DSPKG_FLAG_ENCRYPTED_TOC = (1 << 1);
 constexpr uint16_t DSPKG_FLAG_EXTENSION_TABLE = (1 << 2);
 constexpr uint16_t DSPKG_FLAG_GDEFLATE_VALIDATED = (1 << 3);
+// v5 only: every Zstd frame was validated at pack time. The v4 reader mask
+// rejects this bit, so a v4 header carrying it fails closed at open().
+constexpr uint16_t DSPKG_FLAG_ZSTD_VALIDATED = (1 << 4);
 
 constexpr uint64_t DSPKG_ENTRY_PREFIX_SIZE = 10;
 constexpr uint64_t DSPKG_ENTRY_FIELDS_SIZE_LEGACY = 40;
@@ -310,6 +313,7 @@ private:
 	bool has_prewarm_sequence_index = false;
 	bool is_opened = false;
 	bool gdeflate_validated = false;
+	bool zstd_validated = false;
 
 	const DSPkgEntry *find_entry_for_path(const String &p_resource_path) const;
 
@@ -393,6 +397,7 @@ public:
 	// Archive Reader
 	Error open(const String &p_path, uint64_t p_expected_id = 0);
 	bool has_gdeflate_validated() const { return is_opened && gdeflate_validated; }
+	bool has_zstd_validated() const { return is_opened && zstd_validated; }
 	uint64_t get_archive_fingerprint() const;
 	bool has_texture(const String &p_resource_path) const;
 	Dictionary read_texture(const String &p_resource_path) const;

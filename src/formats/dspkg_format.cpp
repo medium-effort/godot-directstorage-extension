@@ -2981,7 +2981,7 @@ Error DSPkg::finalize() {
 	if (write_v5) {
 		header_v5.magic = 0x474B5044;
 		header_v5.version = DSPKG_VERSION_V5;
-		header_v5.flags = (write_gpu_metadata ? DSPKG_FLAG_GPU_MIP_METADATA : 0) | DSPKG_FLAG_GDEFLATE_VALIDATED;
+		header_v5.flags = (write_gpu_metadata ? DSPKG_FLAG_GPU_MIP_METADATA : 0) | DSPKG_FLAG_GDEFLATE_VALIDATED | DSPKG_FLAG_ZSTD_VALIDATED;
 		header_v5.entry_count = count;
 		header_v5.data_offset = total_data_offset;
 		header_v5.archive_fingerprint = build_archive_fingerprint;
@@ -3090,6 +3090,7 @@ Error DSPkg::finalize() {
 	// builder's peak memory is the entry metadata plus one chunk, never the
 	// whole project's compressed texture bytes.
 	bool all_gdeflate_validated = true;
+	bool all_zstd_validated = true;
 	constexpr uint64_t STREAM_CHUNK_SIZE = 1024ULL * 1024ULL;
 	auto stream_source_range = [&](FileAccess *p_source, uint64_t p_source_offset, uint64_t p_size,
 			bool p_validate_gdeflate = false, uint64_t p_expected_uncompressed = 0, const String &p_source_path = String()) -> bool {
@@ -3370,6 +3371,13 @@ Error DSPkg::finalize() {
 							all_gdeflate_validated = false;
 						}
 					}
+					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_frame(frame.ptr(), static_cast<size_t>(frame.size()),
+									static_cast<uint64_t>(static_cast<uint32_t>(rp_uncomp[frame_cursor])), &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					const uint64_t frame_size = static_cast<uint64_t>(frame.size());
 					if (!write_bytes(frame.ptr(), frame_size)) {
 						write_failed = true;
@@ -3423,6 +3431,13 @@ Error DSPkg::finalize() {
 								0, static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])),
 								"DSPkg: ", item.dstex_path, error)) {
 						all_gdeflate_validated = false;
+					}
+				}
+				if (repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+					String error;
+					if (zstd_codec::validate_frame(frame.ptr(), static_cast<size_t>(frame.size()),
+								static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])), &error) != OK) {
+						all_zstd_validated = false;
 					}
 				}
 				const uint64_t out_size = static_cast<uint64_t>(frame.size());
@@ -3553,6 +3568,13 @@ Error DSPkg::finalize() {
 					const uint64_t out_chunk_size = repack_entry
 							? static_cast<uint64_t>(static_cast<uint32_t>(item.source_chunk_uncompressed_sizes[chunk_cursor]))
 							: chunk_size;
+					if (!repack_entry && item.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_file_frame(source, static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size,
+									static_cast<uint64_t>(static_cast<uint32_t>(item.source_chunk_uncompressed_sizes[chunk_cursor])), &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					const bool ok = repack_entry
 							? stream_decompressed_range(source.ptr(), item.compression_format, static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size, out_chunk_size)
 							: stream_source_range(source.ptr(), static_cast<uint64_t>(item.source_chunk_offsets[chunk_cursor]), chunk_size,
@@ -3621,11 +3643,25 @@ Error DSPkg::finalize() {
 							all_gdeflate_validated = false;
 						}
 					}
+					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_frame(repack_frames[i][mip].ptr(), static_cast<size_t>(repack_frames[i][mip].size()),
+									static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])), &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					ok = write_bytes(repack_frames[i][mip].ptr(), static_cast<uint64_t>(repack_frames[i][mip].size()));
 					if (!ok) {
 						write_failed = true;
 					}
 				} else {
+					if (!repack_entry && item.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_file_frame(source, slice_offset, mip_size,
+									static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[mip])), &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					ok = repack_entry
 							? stream_decompressed_range(source.ptr(), item.compression_format, slice_offset, mip_size, out_size)
 							: stream_source_range(source.ptr(), slice_offset, mip_size,
@@ -3672,6 +3708,13 @@ Error DSPkg::finalize() {
 							all_gdeflate_validated = false;
 						}
 					}
+					if (repack_formats[i] == static_cast<int>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_frame(repack_frames[i][slice].ptr(), static_cast<size_t>(repack_frames[i][slice].size()),
+									static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[slice])), &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					ok = write_bytes(repack_frames[i][slice].ptr(), static_cast<uint64_t>(repack_frames[i][slice].size()));
 					if (!ok) {
 						write_failed = true;
@@ -3680,6 +3723,12 @@ Error DSPkg::finalize() {
 					const uint64_t expected_uncompressed = (item.source_version == 2 || item.source_version == 3)
 							? static_cast<uint64_t>(static_cast<uint32_t>(item.mip_uncompressed_sizes[slice]))
 							: item.original_size;
+					if (!repack_entry && item.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD) && all_zstd_validated) {
+						String error;
+						if (zstd_codec::validate_file_frame(source, slice_offset, slice_size, expected_uncompressed, &error) != OK) {
+							all_zstd_validated = false;
+						}
+					}
 					ok = repack_entry
 							? stream_decompressed_range(source.ptr(), item.compression_format, slice_offset, slice_size, out_size)
 							: stream_source_range(source.ptr(), slice_offset, slice_size,
@@ -3732,6 +3781,9 @@ Error DSPkg::finalize() {
 	if (!all_gdeflate_validated) {
 		*header_flags &= static_cast<uint16_t>(~DSPKG_FLAG_GDEFLATE_VALIDATED);
 	}
+	if (!all_zstd_validated) {
+		*header_flags &= static_cast<uint16_t>(~DSPKG_FLAG_ZSTD_VALIDATED);
+	}
 	if (m_encryption_enabled) {
 		const uint64_t ciphertext_len = total_data_offset - header_envelope_size;
 		if (ciphertext_len < entry_table_size) {
@@ -3761,7 +3813,7 @@ Error DSPkg::finalize() {
 				!write_bytes(ciphertext.ptr(), ciphertext_len)) {
 			return fail_write("header");
 		}
-	} else if (!all_gdeflate_validated) {
+	} else if (!all_gdeflate_validated || !all_zstd_validated) {
 		file->seek(static_cast<int64_t>(offsetof(DSPkgHeader, flags)));
 		if (!write_bytes(reinterpret_cast<const uint8_t *>(header_flags), sizeof(uint16_t))) {
 			return fail_write("header");
@@ -3783,6 +3835,7 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 	has_prewarm_sequence_index = false;
 	is_opened = false;
 	gdeflate_validated = false;
+	zstd_validated = false;
 	opened_path = "";
 	loaded_header = DSPkgHeader{};
 	loaded_header_size = DSPKG_HEADER_SIZE_V4;
@@ -3813,6 +3866,7 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 		has_prewarm_sequence_index = false;
 		is_opened = false;
 		gdeflate_validated = false;
+		zstd_validated = false;
 		opened_path = "";
 		loaded_header = DSPkgHeader{};
 		loaded_header_size = DSPKG_HEADER_SIZE_V4;
@@ -4146,11 +4200,12 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 				(loaded_header.version == DSPKG_VERSION_LEGACY && loaded_header.flags != 0) ||
 				(loaded_header.version == DSPKG_VERSION_ENTRY_FLAGS && (loaded_header.flags & ~DSPKG_FLAG_GPU_MIP_METADATA) != 0) ||
 				(loaded_header.version == DSPKG_VERSION_V4 && (loaded_header.flags & ~(DSPKG_FLAG_GPU_MIP_METADATA | DSPKG_FLAG_ENCRYPTED_TOC | DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0) ||
-				(is_v5 && (loaded_header.flags & ~(DSPKG_FLAG_GPU_MIP_METADATA | DSPKG_FLAG_ENCRYPTED_TOC | DSPKG_FLAG_EXTENSION_TABLE | DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0)) {
+				(is_v5 && (loaded_header.flags & ~(DSPKG_FLAG_GPU_MIP_METADATA | DSPKG_FLAG_ENCRYPTED_TOC | DSPKG_FLAG_EXTENSION_TABLE | DSPKG_FLAG_GDEFLATE_VALIDATED | DSPKG_FLAG_ZSTD_VALIDATED)) != 0)) {
 			return fail(ERR_FILE_CORRUPT, "Invalid flags in header.");
 		}
 		gdeflate_validated = (loaded_header.version >= DSPKG_VERSION_V4) &&
 				((loaded_header.flags & DSPKG_FLAG_GDEFLATE_VALIDATED) != 0);
+		zstd_validated = is_v5 && ((loaded_header.flags & DSPKG_FLAG_ZSTD_VALIDATED) != 0);
 		if (!is_encrypted && loaded_header.key_id != 0) {
 			return fail(ERR_FILE_CORRUPT, "Unencrypted archive header has non-zero key_id.");
 		}

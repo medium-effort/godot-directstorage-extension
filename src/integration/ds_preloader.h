@@ -133,6 +133,10 @@ public:
 		// Set when resolved from a DSPkg archive whose header carries
 		// DSPKG_FLAG_GDEFLATE_VALIDATED (pack-time stream header validation).
 		bool archive_gdeflate_validated = false;
+		// Set when resolved from a v5 DSPkg archive whose header carries
+		// DSPKG_FLAG_ZSTD_VALIDATED (pack-time Zstd frame validation). Collect
+		// stamps requests from it without a disk-side prevalidation walk.
+		bool archive_zstd_validated = false;
 	};
 
 	// Header cache entry for one .dstex file. Plain struct — no Dictionary,

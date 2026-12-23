@@ -3762,6 +3762,247 @@ GDEX_TEST(dspkg, gdeflate_validated_flag_set_when_valid_and_cleared_on_mismatch)
 	}
 }
 
+// Option 4: DSPKG_FLAG_ZSTD_VALIDATED (v5 only) is set at pack time when every
+// written Zstd frame validates, and cleared when any frame fails pack-time
+// validation, mirroring DSPKG_FLAG_GDEFLATE_VALIDATED.
+GDEX_TEST_T(dspkg, zstd_validated_flag_set_when_valid_and_cleared_on_mismatch, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder unavailable in this build target.");
+#else
+	const char *gdeflate_dstex = "user://gdextest_zstd_val_gdeflate_src.dstex";
+	const char *chunked_dstex = "user://gdextest_zstd_val_chunked_src.dstex";
+	const char *zstd_dstex = "user://gdextest_zstd_val_src.dstex";
+	const char *repack_pkg = "user://gdextest_zstd_val_repack.dspkg";
+	const char *chunked_pkg = "user://gdextest_zstd_val_chunked.dspkg";
+	const char *copy_pkg = "user://gdextest_zstd_val_copy.dspkg";
+	const char *mismatch_pkg = "user://gdextest_zstd_val_bad.dspkg";
+	remove_temp_file(gdeflate_dstex);
+	remove_temp_file(chunked_dstex);
+	remove_temp_file(zstd_dstex);
+	remove_temp_file(repack_pkg);
+	remove_temp_file(chunked_pkg);
+	remove_temp_file(copy_pkg);
+	remove_temp_file(mismatch_pkg);
+	ctx.add_teardown([gdeflate_dstex, chunked_dstex, zstd_dstex, repack_pkg, chunked_pkg, copy_pkg, mismatch_pkg]() {
+		remove_temp_file(gdeflate_dstex);
+		remove_temp_file(chunked_dstex);
+		remove_temp_file(zstd_dstex);
+		remove_temp_file(repack_pkg);
+		remove_temp_file(chunked_pkg);
+		remove_temp_file(copy_pkg);
+		remove_temp_file(mismatch_pkg);
+	});
+
+	auto expect_zstd_flag = [&](const char *p_pkg, bool p_want) {
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(p_pkg))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_EXPECT_EQ(reader->has_zstd_validated(), p_want);
+		godot::Dictionary info = reader->get_archive_info();
+		GDEX_EXPECT_EQ((static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_ZSTD_VALIDATED)) != 0, p_want);
+	};
+
+	// 1. Valid non-chunked Zstd repack: flag set, archive is v5.
+	GDEX_ASSERT_TRUE(write_temp_dstex(gdeflate_dstex, 64, 4, 2, 1536));
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(repack_pkg), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+							   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+							   godot::String("res://zstd_val_repack.png"), godot::String(gdeflate_dstex))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+		expect_zstd_flag(repack_pkg, true);
+	}
+
+	// 2. Valid chunked Zstd repack: flag set.
+	{
+		godot::Ref<godot::Image> img = godot::Image::create(256, 256, false, godot::Image::FORMAT_RGBA8);
+		img->fill(godot::Color(0.5f, 0.25f, 0.75f, 1.0f));
+		godot::Ref<godot::DSTex> tex_writer;
+		tex_writer.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+							   godot::String(chunked_dstex), img->get_data(), 256, 256,
+							   godot::Image::FORMAT_RGBA8, 1, 1, false, false, 0, 0, 0, 64)),
+				static_cast<int64_t>(godot::OK));
+		godot::Dictionary src_hdr = tex_writer->read_header(godot::String(chunked_dstex));
+		GDEX_ASSERT_TRUE(static_cast<bool>(src_hdr["chunked"]));
+
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(chunked_pkg), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		builder->set_repack_chunked(true);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->set_repack_compression_format(
+							   static_cast<int>(godot::DSCompressionFormat::ZSTD), 3)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+							   godot::String("res://zstd_val_chunked.png"), godot::String(chunked_dstex), src_hdr)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+		expect_zstd_flag(chunked_pkg, true);
+	}
+
+	// 3. Raw copy of a valid Zstd source (no repack): flag set.
+	godot::Dictionary zstd_hdr;
+	{
+		godot::PackedByteArray raw;
+		raw.resize(64 * 4 * 4);
+		for (int64_t i = 0; i < raw.size(); ++i) {
+			raw[i] = static_cast<uint8_t>((i * 31 + 7) % 251);
+		}
+		godot::Ref<godot::DSTex> tex_writer;
+		tex_writer.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(tex_writer->write_to_file(
+							   godot::String(zstd_dstex), raw, 64, 4, godot::Image::FORMAT_RGBA8,
+							   1, 1, false, false, 0, 0, 0, 0,
+							   static_cast<int>(godot::DSCompressionFormat::ZSTD))),
+				static_cast<int64_t>(godot::OK));
+		zstd_hdr = tex_writer->read_header(godot::String(zstd_dstex));
+		GDEX_ASSERT_EQ(static_cast<int>(zstd_hdr["compression_format"]),
+				static_cast<int>(godot::DSCompressionFormat::ZSTD));
+
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(copy_pkg), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+							   godot::String("res://zstd_val_copy.png"), godot::String(zstd_dstex), zstd_hdr)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+		expect_zstd_flag(copy_pkg, true);
+	}
+
+	// 4. Corrupt Zstd frame on the raw-copy path (block header size patched to
+	//    overrun the frame, metadata untouched): finalize still succeeds, but
+	//    the flag is cleared so runtime validates per frame.
+	{
+		const char *bad_dstex = "user://gdextest_zstd_val_bad_src.dstex";
+		remove_temp_file(bad_dstex);
+		ctx.add_teardown([bad_dstex]() { remove_temp_file(bad_dstex); });
+
+		godot::Ref<godot::DSTex> bad_reader;
+		bad_reader.instantiate();
+		godot::Dictionary bad_hdr = bad_reader->read_header(godot::String(zstd_dstex));
+		const godot::PackedInt64Array bad_offsets = bad_hdr["mip_offsets"];
+		GDEX_ASSERT_TRUE(bad_offsets.size() > 0);
+
+		godot::Ref<godot::FileAccess> pf = godot::FileAccess::open(godot::String(zstd_dstex), godot::FileAccess::READ);
+		GDEX_ASSERT_TRUE(pf.is_valid() && pf->is_open());
+		godot::PackedByteArray bytes = pf->get_buffer(pf->get_length());
+		pf->close();
+		const int64_t mip0 = bad_offsets[0];
+		const uint8_t descriptor = static_cast<uint8_t>(bytes[mip0 + 4]);
+		const bool single_segment = (descriptor & 0x20) != 0;
+		int64_t frame_header_size = 5;
+		if (!single_segment) {
+			frame_header_size += 1;
+		}
+		switch (descriptor >> 6) {
+			case 0:
+				if (single_segment) {
+					frame_header_size += 1;
+				}
+				break;
+			case 1:
+				frame_header_size += 2;
+				break;
+			case 2:
+				frame_header_size += 4;
+				break;
+			default:
+				frame_header_size += 8;
+				break;
+		}
+		const int64_t block_at = mip0 + frame_header_size;
+		const uint32_t orig_block = static_cast<uint32_t>(bytes[block_at]) |
+				(static_cast<uint32_t>(bytes[block_at + 1]) << 8) |
+				(static_cast<uint32_t>(bytes[block_at + 2]) << 16);
+		const uint32_t patched = (orig_block & 1u) | (2u << 1) | (100000u << 3);
+		bytes[block_at] = static_cast<uint8_t>(patched & 0xFFu);
+		bytes[block_at + 1] = static_cast<uint8_t>((patched >> 8) & 0xFFu);
+		bytes[block_at + 2] = static_cast<uint8_t>((patched >> 16) & 0xFFu);
+
+		godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(bad_dstex), godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+		out->store_buffer(bytes);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(out->get_error()), static_cast<int64_t>(godot::OK));
+		out->close();
+
+		godot::Dictionary bad_hdr2 = bad_reader->read_header(godot::String(bad_dstex));
+		GDEX_ASSERT_FALSE(bad_hdr2.is_empty());
+
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(mismatch_pkg), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+							   godot::String("res://zstd_val_bad.png"), godot::String(bad_dstex), bad_hdr2)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+		expect_zstd_flag(mismatch_pkg, false);
+	}
+#endif
+}
+
+GDEX_TEST_T(dspkg, zstd_validated_flag_rejected_on_v4, TAG_INTEGRATION) {
+	const char *dstex_path = "user://gdextest_zstd_val_v4.dstex";
+	const char *pkg_path = "user://gdextest_zstd_val_v4.dspkg";
+	remove_temp_file(dstex_path);
+	remove_temp_file(pkg_path);
+	ctx.add_teardown([dstex_path, pkg_path]() {
+		remove_temp_file(dstex_path);
+		remove_temp_file(pkg_path);
+	});
+
+	GDEX_ASSERT_TRUE(write_temp_dstex(dstex_path, 64, 4, 2, 1536));
+	{
+		godot::Ref<godot::DSPkg> builder;
+		builder.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->create(godot::String(pkg_path), 0ULL)),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->add_texture(
+							   godot::String("res://zstd_val_v4.png"), godot::String(dstex_path))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_EQ(static_cast<int64_t>(builder->finalize()), static_cast<int64_t>(godot::OK));
+	}
+	{
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path))),
+				static_cast<int64_t>(godot::OK));
+		godot::Dictionary info = reader->get_archive_info();
+		GDEX_ASSERT_EQ(static_cast<int>(info["format_version"]), static_cast<int>(godot::DSPKG_VERSION_V4));
+		GDEX_EXPECT_FALSE(reader->has_zstd_validated());
+	}
+	// Set the v5-only bit (1 << 4) in the low flags byte at header offset 6.
+	{
+		godot::Ref<godot::FileAccess> pf = godot::FileAccess::open(godot::String(pkg_path), godot::FileAccess::READ);
+		GDEX_ASSERT_TRUE(pf.is_valid() && pf->is_open());
+		godot::PackedByteArray bytes = pf->get_buffer(pf->get_length());
+		pf->close();
+		GDEX_ASSERT_TRUE(bytes.size() >= 8);
+		bytes[6] = static_cast<uint8_t>(bytes[6] | 0x10);
+		godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(pkg_path), godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+		out->store_buffer(bytes);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(out->get_error()), static_cast<int64_t>(godot::OK));
+		out->close();
+	}
+	{
+		godot::Ref<godot::DSPkg> reader;
+		reader.instantiate();
+		GDEX_EXPECT_EQ(static_cast<int64_t>(reader->open(godot::String(pkg_path))),
+				static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+	}
+}
+
 GDEX_TEST_T(dspkg, scene_dependencies_roundtrip_and_entries_unchanged, TAG_INTEGRATION) {
 	const char *dstex_path = "user://gdextest_scene_deps.dstex";
 	const char *pkg_path = "user://gdextest_scene_deps.dspkg";

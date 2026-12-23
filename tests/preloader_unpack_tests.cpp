@@ -124,6 +124,14 @@ struct PreloaderUnpackTest {
 		return static_cast<int>(payloads.size());
 	}
 
+	static int collect_payloads_vec(const PackedStringArray &p_paths, std::vector<DSPreloader::Payload> &r_payloads,
+			int &r_skipped_cached, int &r_skipped_unresolvable) {
+		r_skipped_cached = 0;
+		r_skipped_unresolvable = 0;
+		DSPreloader::collect_prewarm_payloads(p_paths, r_payloads, r_skipped_cached, r_skipped_unresolvable);
+		return static_cast<int>(r_payloads.size());
+	}
+
 	static bool prevalidate_zstd(const DSPreloader::Payload &p_payload, Ref<FileAccess> &p_file) {
 		return DSPreloader::prevalidate_zstd_payload(p_payload, p_file);
 	}
@@ -2173,6 +2181,118 @@ GDEX_TEST_T(preloader_validation, collect_skips_disk_zstd_prevalidate_off_win32_
 	GDEX_EXPECT_EQ(collected, 1);
 	GDEX_EXPECT_EQ(skipped_unresolvable, 0);
 	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(0));
+#endif
+}
+
+// Option 4: a v5 archive carrying DSPKG_FLAG_ZSTD_VALIDATED (set by the writer
+// after pack-time validation) must skip the disk prevalidation walk in collect
+// (counter stays 0) while still stamping every emitted request. Clearing the
+// flag bit (legacy/unvalidated archive) restores the prevalidate path, proven
+// here by a direct prevalidate call advancing the counter to 1; in the
+// headless fixture the collect gate is closed, so collect itself leaves
+// zstd_prevalidated false for the unflagged payload.
+GDEX_TEST_T(preloader_validation, zstd_archive_flag_skips_prevalidate_and_stamps, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#elif !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("zstd prevalidate call counter is DEBUG/DEV only.");
+#else
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String force_key("dsgd_extension/force_archive_resolution");
+	const godot::String name_key("dsgd_extension/archive_name");
+	const bool had_force = ps->has_setting(force_key);
+	const godot::Variant prev_force = had_force ? ps->get_setting(force_key) : godot::Variant();
+	const bool had_name = ps->has_setting(name_key);
+	const godot::Variant prev_name = had_name ? ps->get_setting(name_key) : godot::Variant();
+	ctx.add_teardown([ps, had_force, prev_force, had_name, prev_name]() {
+		reinit_ds_for_archive_rename();
+		godot::DSPreloader::shutdown();
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateArchive));
+		godot::DirAccess::remove_absolute(godot::String(kZstdGateSource));
+		if (ps != nullptr) {
+			if (had_force) {
+				ps->set_setting("dsgd_extension/force_archive_resolution", prev_force);
+			} else {
+				ps->clear("dsgd_extension/force_archive_resolution");
+			}
+			if (had_name) {
+				ps->set_setting("dsgd_extension/archive_name", prev_name);
+			} else {
+				ps->clear("dsgd_extension/archive_name");
+			}
+		}
+	});
+	GDEX_ASSERT_TRUE(build_zstd_prewarm_gate_archive());
+	{
+		godot::Ref<godot::DSPkg> verify;
+		verify.instantiate();
+		GDEX_ASSERT_EQ(static_cast<int64_t>(verify->open(godot::String(kZstdGateArchive))),
+				static_cast<int64_t>(godot::OK));
+		GDEX_ASSERT_TRUE(verify->has_zstd_validated());
+	}
+	ps->set_setting(force_key, true);
+	ps->set_setting(name_key, godot::String(kZstdGateArchiveName));
+	godot::DSPreloader::shutdown();
+
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(kZstdGateEntry));
+
+	godot::PreloaderUnpackTest::reset_zstd_prevalidate_call_count();
+	std::vector<godot::DSPreloader::Payload> payloads;
+	int skipped_cached = 0;
+	int skipped_unresolvable = 0;
+	GDEX_ASSERT_EQ(godot::PreloaderUnpackTest::collect_payloads_vec(
+							paths, payloads, skipped_cached, skipped_unresolvable),
+			1);
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(0));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(payloads.size()), 1);
+	GDEX_EXPECT_TRUE(payloads[0].archive_zstd_validated);
+	GDEX_EXPECT_TRUE(payloads[0].zstd_prevalidated);
+
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::expand(payloads[0], 13, requests));
+	GDEX_ASSERT_TRUE(requests.size() > 0);
+	for (int r = 0; r < requests.size(); ++r) {
+		GDEX_EXPECT_TRUE(requests[r]->is_zstd_stream_prevalidated(
+				requests[r]->get_file_path(), requests[r]->get_offset(),
+				requests[r]->get_size(), requests[r]->get_uncompressed_size()));
+	}
+
+	// Clear DSPKG_FLAG_ZSTD_VALIDATED (1 << 4, low byte at header offset 6) to
+	// simulate a legacy v5 archive written before pack-time validation.
+	{
+		godot::Ref<godot::FileAccess> pf = godot::FileAccess::open(godot::String(kZstdGateArchive), godot::FileAccess::READ);
+		GDEX_ASSERT_TRUE(pf.is_valid() && pf->is_open());
+		godot::PackedByteArray bytes = pf->get_buffer(pf->get_length());
+		pf->close();
+		GDEX_ASSERT_TRUE(bytes.size() >= 8);
+		bytes[6] = static_cast<uint8_t>(bytes[6] & ~0x10);
+		godot::Ref<godot::FileAccess> out = godot::FileAccess::open(godot::String(kZstdGateArchive), godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(out.is_valid() && out->is_open());
+		out->store_buffer(bytes);
+		GDEX_ASSERT_EQ(static_cast<int64_t>(out->get_error()), static_cast<int64_t>(godot::OK));
+		out->close();
+	}
+	godot::DSPreloader::shutdown();
+
+	godot::PreloaderUnpackTest::reset_zstd_prevalidate_call_count();
+	payloads.clear();
+	GDEX_ASSERT_EQ(godot::PreloaderUnpackTest::collect_payloads_vec(
+							paths, payloads, skipped_cached, skipped_unresolvable),
+			1);
+	GDEX_ASSERT_EQ(static_cast<int64_t>(payloads.size()), 1);
+	GDEX_EXPECT_FALSE(payloads[0].archive_zstd_validated);
+	GDEX_EXPECT_FALSE(payloads[0].zstd_prevalidated);
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(0));
+
+	// The unflagged payload still validates through the Phase A buffered path.
+	godot::Ref<godot::FileAccess> file = godot::FileAccess::open(payloads[0].file_path, godot::FileAccess::READ);
+	GDEX_ASSERT_TRUE(file.is_valid() && file->is_open());
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::prevalidate_zstd(payloads[0], file));
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(1));
 #endif
 }
 
