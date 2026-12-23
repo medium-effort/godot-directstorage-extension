@@ -10,6 +10,14 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-24
+
+### Fixed
+
+- Replaced unsupported `"usage": PROPERTY_USAGE_NO_EDITOR` inside `ProjectSettings::add_property_info()` with `ProjectSettings::set_as_internal(p_name, true)` for `prewarm_resolution`, `prewarm_boot_source`, `prewarm_boot_max_textures`, and `prewarm_boot_set`, eliminating four startup warnings printed on every boot and properly hiding those deferred internal settings from Project Settings UI while keeping them readable via `get_setting()`.
+- Tooling:
+  - Added `DISALLOWED_STARTUP_WARNINGS` checks in `tools/check_scripts.py` so `ProjectSettings::add_property_info()` registration warnings fail script validation instead of passing silently.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
@@ -100,7 +108,8 @@ CHANGELOG.md with the user-facing entries for the version it ships.
 
 - Initial release of the Godot 4 GDExtension binding for Microsoft DirectStorage, with GPU texture decompression, a software fallback, and export-time archive bundling.
 
-[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...v1.0.1

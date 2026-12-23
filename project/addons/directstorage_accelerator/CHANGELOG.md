@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-24
+
+### Fixed
+
+- Replaced unsupported `"usage": PROPERTY_USAGE_NO_EDITOR` inside `ProjectSettings::add_property_info()` with `ProjectSettings::set_as_internal(p_name, true)` for `prewarm_resolution`, `prewarm_boot_source`, `prewarm_boot_max_textures`, and `prewarm_boot_set`, eliminating four startup warnings printed on every boot and properly hiding those deferred internal settings from Project Settings UI while keeping them readable via `get_setting()`.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
@@ -84,7 +90,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial release of the addon: DirectStorage-backed texture streaming, GPU texture decompression, software fallback, and export-time archive bundling.
 
-[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/medium-effort/godot-directstorage-extension/compare/v1.0.0...v1.0.1
