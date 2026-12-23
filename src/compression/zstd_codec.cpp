@@ -146,6 +146,26 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 		return fail(r_error, "Zstd: invalid declared uncompressed size.");
 	}
 
+	// Chunk-sized frames dominate chunked archives: one buffered read plus the
+	// in-memory validator replaces one seek+read pair per Zstd block. The cap
+	// bounds the temporary allocation on enqueue paths that may run on the
+	// render thread; larger frames keep the bounded block-header walk below.
+	static constexpr uint64_t kBufferedFrameLimit = 512ULL * 1024ULL;
+	if (p_compressed_size <= kBufferedFrameLimit) {
+		p_file->seek(static_cast<int64_t>(p_offset));
+		if (p_file->get_position() != p_offset) {
+			if (r_error) {
+				*r_error = String("Zstd: cannot seek to payload offset.") + " " + String::num_uint64(p_offset) + ".";
+			}
+			return ERR_FILE_CORRUPT;
+		}
+		const PackedByteArray buffered = p_file->get_buffer(static_cast<int64_t>(p_compressed_size));
+		if (buffered.size() != static_cast<int64_t>(p_compressed_size)) {
+			return fail(r_error, "Zstd: payload is shorter than its declared compressed size.");
+		}
+		return validate_frame(buffered.ptr(), static_cast<size_t>(buffered.size()), p_expected_size, r_error);
+	}
+
 	const uint64_t header_read_size = std::min<uint64_t>(p_compressed_size, 18);
 	p_file->seek(static_cast<int64_t>(p_offset));
 	if (p_file->get_position() != p_offset) {

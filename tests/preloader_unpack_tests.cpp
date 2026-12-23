@@ -1945,6 +1945,95 @@ GDEX_TEST_T(preloader_validation, zstd_prevalidate_and_expand_stamp, TAG_UNIT) {
 #endif
 }
 
+// Phase A regression guard: buffered validate_file_frame() must not change
+// prevalidation call counting (one call per payload, not per chunk) and
+// expand_requests() must stamp every per-chunk request with its own chunk
+// coordinates after a chunked prevalidation.
+GDEX_TEST_T(preloader_validation, zstd_chunked_prevalidate_call_count_and_stamps, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+	(void)ctx;
+	GDEX_SKIP("The Zstd prevalidate counter seam is DEBUG/DEV only.");
+#elif !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+	(void)ctx;
+	GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#else
+	godot::PackedByteArray original_a;
+	original_a.resize(400);
+	godot::PackedByteArray original_b;
+	original_b.resize(300);
+	for (int64_t i = 0; i < original_a.size(); ++i) {
+		original_a[i] = static_cast<uint8_t>((i * 41 + 9) & 0xFF);
+	}
+	for (int64_t i = 0; i < original_b.size(); ++i) {
+		original_b[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+	}
+	godot::PackedByteArray frame_a;
+	godot::PackedByteArray frame_b;
+	GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+						   reinterpret_cast<const uint8_t *>(original_a.ptr()),
+						   static_cast<size_t>(original_a.size()), 3, frame_a)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+						   reinterpret_cast<const uint8_t *>(original_b.ptr()),
+						   static_cast<size_t>(original_b.size()), 3, frame_b)),
+			static_cast<int64_t>(godot::OK));
+	GDEX_ASSERT_TRUE(frame_a.size() > 0 && frame_b.size() > 0);
+
+	const char *path = "user://gdex_zstd_chunked_prevalidate_probe.bin";
+	track_cleanup(ctx, { path });
+	const int64_t prefix = 16;
+	const int64_t offset_b = prefix + static_cast<int64_t>(frame_a.size());
+	godot::PackedByteArray blob;
+	blob.resize(offset_b + static_cast<int64_t>(frame_b.size()));
+	memset(blob.ptrw(), 0, static_cast<size_t>(prefix));
+	memcpy(blob.ptrw() + prefix, frame_a.ptr(), static_cast<size_t>(frame_a.size()));
+	memcpy(blob.ptrw() + offset_b, frame_b.ptr(), static_cast<size_t>(frame_b.size()));
+	GDEX_ASSERT_TRUE(write_bytes(path, blob));
+
+	godot::DSPreloader::Payload payload;
+	payload.engine_path = "res://zstd_chunked_prevalidate.png";
+	payload.payload_key = payload.engine_path;
+	payload.file_path = godot::String(path);
+	payload.width = 64;
+	payload.height = 4;
+	payload.mip_count = 1;
+	payload.pixel_format = godot::DSTex::godot_format_to_rd_format(godot::Image::FORMAT_RGBA8);
+	payload.is_v2 = true;
+	payload.chunked = true;
+	payload.compression_format = static_cast<uint8_t>(godot::DSCompressionFormat::ZSTD);
+	payload.mip_offsets.push_back(prefix);
+	payload.mip_sizes.push_back(static_cast<int32_t>(frame_a.size() + frame_b.size()));
+	payload.mip_uncompressed_sizes.push_back(static_cast<int32_t>(original_a.size() + original_b.size()));
+	payload.mip_row_pitches.push_back(256);
+	payload.mip_chunk_counts.push_back(2);
+	payload.chunk_offsets.push_back(prefix);
+	payload.chunk_offsets.push_back(offset_b);
+	payload.chunk_compressed_sizes.push_back(static_cast<int32_t>(frame_a.size()));
+	payload.chunk_compressed_sizes.push_back(static_cast<int32_t>(frame_b.size()));
+	payload.chunk_uncompressed_sizes.push_back(static_cast<int32_t>(original_a.size()));
+	payload.chunk_uncompressed_sizes.push_back(static_cast<int32_t>(original_b.size()));
+
+	godot::Ref<godot::FileAccess> file = godot::FileAccess::open(godot::String(path), godot::FileAccess::READ);
+	GDEX_ASSERT_TRUE(file.is_valid() && file->is_open());
+
+	godot::PreloaderUnpackTest::reset_zstd_prevalidate_call_count();
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::prevalidate_zstd(payload, file));
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(1));
+
+	payload.zstd_prevalidated = true;
+	godot::Vector<godot::Ref<godot::DSRequest>> requests;
+	GDEX_ASSERT_TRUE(godot::PreloaderUnpackTest::expand(payload, 11, requests));
+	GDEX_ASSERT_EQ(requests.size(), 2);
+	GDEX_EXPECT_TRUE(requests[0]->is_zstd_stream_prevalidated(
+			payload.file_path, prefix, static_cast<uint32_t>(frame_a.size()), static_cast<uint32_t>(original_a.size())));
+	GDEX_EXPECT_TRUE(requests[1]->is_zstd_stream_prevalidated(
+			payload.file_path, offset_b, static_cast<uint32_t>(frame_b.size()), static_cast<uint32_t>(original_b.size())));
+	GDEX_EXPECT_FALSE(requests[0]->is_zstd_stream_prevalidated(
+			payload.file_path, offset_b, static_cast<uint32_t>(frame_b.size()), static_cast<uint32_t>(original_b.size())));
+	GDEX_EXPECT_EQ(godot::PreloaderUnpackTest::get_zstd_prevalidate_call_count(), static_cast<uint64_t>(1));
+#endif
+}
+
 GDEX_TEST_T(preloader_gpu, zstd_prewarm_gate_closed_skips_payload, TAG_INTEGRATION) {
 #if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
 	(void)ctx;
