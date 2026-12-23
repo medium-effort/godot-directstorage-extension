@@ -149,9 +149,9 @@ static void register_directstorage_project_settings() {
 		property_info["type"] = static_cast<int>(p_type);
 		property_info["hint"] = static_cast<int>(p_hint);
 		property_info["hint_string"] = p_hint_string;
-		property_info["usage"] = static_cast<int>(PROPERTY_USAGE_NO_EDITOR);
 		ps->add_property_info(property_info);
 		ps->set_as_basic(p_name, false);
+		ps->set_as_internal(p_name, true);
 	};
 	register_internal_setting(dsgd_settings::key("prewarm_resolution"), Variant::STRING, String("auto"), PROPERTY_HINT_ENUM, "auto,sequence,index,crawl");
 	register_internal_setting(dsgd_settings::key("prewarm_boot_source"), Variant::STRING, String("off"), PROPERTY_HINT_ENUM, "auto,capture,heuristic,manual,off");
