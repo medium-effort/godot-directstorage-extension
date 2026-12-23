@@ -2367,6 +2367,19 @@ GDEX_TEST_T(preloader_chunked, malformed_requests_drop_cleanly, TAG_UNIT) {
 	godot::Vector<godot::Ref<godot::DSRequest>> extra = clone_chunk_requests(requests);
 	extra.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 0, 16)));
 	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(meta, extra).is_valid());
+
+	godot::DSPreloader::Payload short_meta = meta;
+	short_meta.mip_chunk_counts[0] = 2;
+	short_meta.mip_uncompressed_sizes[0] = static_cast<int32_t>(static_cast<int64_t>(layout.row_pitch) * 32);
+	godot::Vector<godot::Ref<godot::DSRequest>> short_requests;
+	short_requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 0, 16)));
+	short_requests.push_back(make_completed_chunk_request(slice_footprint_rows(footprint, layout, 16, 16)));
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(short_meta, short_requests).is_valid());
+
+	godot::DSPreloader::Payload bad_layers_meta = meta;
+	bad_layers_meta.layered = true;
+	bad_layers_meta.array_layers = DSTEX_MAX_ARRAY_LAYERS + 1;
+	GDEX_EXPECT_FALSE(godot::PreloaderUnpackTest::build_chunked_texture(bad_layers_meta, requests).is_valid());
 }
 
 GDEX_TEST_T(preloader_chunked, offloaded_completion_matches_inline, TAG_UNIT) {

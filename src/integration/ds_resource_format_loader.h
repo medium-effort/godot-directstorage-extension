@@ -61,6 +61,7 @@ private:
 	// Opt-in capture of decoded layered CPU buffers for headless pixel checks:
 	// Texture2DArray::get_layer_data() returns null under the dummy renderer.
 	// Disabled by default so normal loads do not retain extra copies.
+	mutable std::mutex debug_layered_capture_mutex;
 	mutable bool debug_capture_layered_bytes = false;
 	mutable std::vector<PackedByteArray> debug_last_layered_bytes;
 	// Test-only parking hook, called immediately before each archive I/O site so a

@@ -627,3 +627,51 @@ GDEX_TEST_T(fallback_zstd, single_validate_frame_per_request, TAG_UNIT) {
     GDEX_EXPECT_EQ(godot::zstd_codec::debug_get_validate_frame_call_count(), static_cast<uint64_t>(1));
 #endif
 }
+
+GDEX_TEST_T(fallback_zstd, sync_submit_batch_reuses_file_handle_and_clears_cache, TAG_UNIT) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
+    (void)ctx;
+    GDEX_SKIP("Zstd encoder is not built in this configuration.");
+#elif !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("File handle cache counters are DEBUG/DEV only.");
+#else
+    godot::PackedByteArray original;
+    original.resize(512);
+    for (int64_t i = 0; i < original.size(); ++i) {
+        original[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+    }
+    godot::PackedByteArray compressed;
+    GDEX_ASSERT_EQ(static_cast<int64_t>(godot::zstd_codec::compress(
+                           original.ptr(), static_cast<size_t>(original.size()), 3, compressed)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_ASSERT_TRUE(compressed.size() > 0);
+
+    const char *kPath = "user://gdextest_fallback_zstd_sync_reuse.bin";
+    ctx.add_teardown([kPath]() { remove_file(kPath); });
+    GDEX_ASSERT_TRUE(write_bytes(kPath, compressed));
+
+    godot::FallbackBackend backend;
+    godot::Vector<godot::Ref<godot::DSRequest>> reqs;
+    for (int i = 0; i < 3; ++i) {
+        godot::Ref<godot::DSRequest> req;
+        req.instantiate();
+        req->set_file_path(godot::String(kPath));
+        req->set_offset(0);
+        req->set_size(static_cast<int64_t>(compressed.size()));
+        req->set_uncompressed_size(static_cast<int64_t>(original.size()));
+        req->set_compression_format(godot::DSRequest::COMPRESSION_ZSTD);
+        GDEX_ASSERT_TRUE(backend.enqueue_request(req));
+        reqs.push_back(req);
+    }
+    backend.submit_batch();
+
+    for (int i = 0; i < reqs.size(); ++i) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(reqs[i]->get_status()),
+                static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+        GDEX_EXPECT_TRUE(reqs[i]->get_destination_buffer_ref() == original);
+    }
+    GDEX_EXPECT_EQ(backend._get_cached_file_handle_inserts_for_testing(), static_cast<uint64_t>(1));
+    GDEX_EXPECT_EQ(backend._get_cached_file_handle_count_for_testing(), static_cast<size_t>(0));
+#endif
+}

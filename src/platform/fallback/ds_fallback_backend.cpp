@@ -571,8 +571,16 @@ void FallbackBackend::submit_batch() {
 		}
 		return;
 	}
+	// Reuse one WorkerScratch across the synchronous batch so chunked loads do
+	// not reopen the archive or recreate Zstd DecodeContext on every request.
+	WorkerScratch sync_scratch;
 	for (int i = 0; i < batch.size(); i++) {
-		process_request(batch[i]);
+		process_request(batch[i], &sync_scratch);
+	}
+	clear_worker_file_cache(sync_scratch);
+	if (sync_scratch.zstd_dctx != nullptr) {
+		zstd_codec::free_decode_context(sync_scratch.zstd_dctx);
+		sync_scratch.zstd_dctx = nullptr;
 	}
 }
 

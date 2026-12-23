@@ -3640,6 +3640,11 @@ static Ref<Texture> build_chunked_texture_impl(const DSPreloader::Payload &p_met
 	}
 	const bool layered = p_meta.layered || p_meta.array_layers > 1;
 	const uint32_t layer_count = layered ? p_meta.array_layers : 1;
+	if (p_meta.mip_count > DSTEX_MAX_MIP_COUNT || layer_count > DSTEX_MAX_ARRAY_LAYERS ||
+			static_cast<uint64_t>(layer_count) * p_meta.mip_count > DSTEX_MAX_SUBRESOURCES) {
+		UtilityFunctions::push_warning("DSPreloader: Invalid chunked subresource bounds for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+		return Ref<Texture>();
+	}
 
 	std::vector<DSTexMipLayout> layouts;
 	layouts.reserve(p_meta.mip_count);
@@ -3652,7 +3657,8 @@ static Ref<Texture> build_chunked_texture_impl(const DSPreloader::Payload &p_met
 			UtilityFunctions::push_warning("DSPreloader: Invalid chunked mip layout for '", p_meta.engine_path, "'; dropping prewarmed texture.");
 			return Ref<Texture>();
 		}
-		if (natural_per_layer > INT64_MAX - static_cast<int64_t>(layout.source_size)) {
+		if (layout.source_size > DSTEX_MAX_TOTAL_BYTES ||
+				static_cast<uint64_t>(natural_per_layer) > DSTEX_MAX_TOTAL_BYTES - layout.source_size) {
 			UtilityFunctions::push_warning("DSPreloader: Chunked texture natural size overflow for '", p_meta.engine_path, "'; dropping prewarmed texture.");
 			return Ref<Texture>();
 		}
@@ -3773,8 +3779,12 @@ static Ref<Texture> build_chunked_texture_impl(const DSPreloader::Payload &p_met
 			UtilityFunctions::push_warning("DSPreloader: Chunk reassembly size mismatch for '", p_meta.engine_path, "'; dropping prewarmed texture.");
 			return false;
 		}
-		if (layered && (rows_written != row_count || written != footprint)) {
-			UtilityFunctions::push_warning("DSPreloader: Failed to decode layer ", (int64_t)p_layer, " of '", p_meta.engine_path, "'.");
+		if (rows_written != row_count || written != footprint) {
+			if (layered) {
+				UtilityFunctions::push_warning("DSPreloader: Failed to decode layer ", (int64_t)p_layer, " of '", p_meta.engine_path, "'.");
+			} else {
+				UtilityFunctions::push_warning("DSPreloader: Chunk reassembly size mismatch for '", p_meta.engine_path, "'; dropping prewarmed texture.");
+			}
 			return false;
 		}
 		return true;

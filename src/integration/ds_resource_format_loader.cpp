@@ -481,11 +481,13 @@ bool DSResourceFormatLoader::_debug_last_failed_gpu_rid_was_in_flight_for_testin
 }
 
 void DSResourceFormatLoader::_debug_set_layered_capture_for_testing(bool p_enabled) const {
+	std::lock_guard<std::mutex> lock(debug_layered_capture_mutex);
 	debug_capture_layered_bytes = p_enabled;
 	debug_last_layered_bytes.clear();
 }
 
 PackedByteArray DSResourceFormatLoader::_debug_layered_bytes_for_testing(int p_layer) const {
+	std::lock_guard<std::mutex> lock(debug_layered_capture_mutex);
 	if (p_layer < 0 || p_layer >= static_cast<int>(debug_last_layered_bytes.size())) {
 		return PackedByteArray();
 	}
@@ -1157,7 +1159,6 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				}
 
 				Ref<GDeflateDecompressor> chunk_gdeflate_decompressor;
-				chunk_gdeflate_decompressor.instantiate();
 				struct ChunkZstdCtxGuard {
 					zstd_codec::DecodeContext *ctx = nullptr;
 					~ChunkZstdCtxGuard() {
@@ -1173,6 +1174,9 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 						return false;
 					}
 					if (is_gdeflate) {
+						if (chunk_gdeflate_decompressor.is_null()) {
+							chunk_gdeflate_decompressor.instantiate();
+						}
 						r_owned = chunk_gdeflate_decompressor->decompress(
 								p_compressed, static_cast<int>(p_expected));
 						if (r_owned.size() != static_cast<int64_t>(p_expected)) {
@@ -1341,13 +1345,13 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				}
 			}
 		} else if (p_is_v2 && p_mip_offsets.size() >= static_cast<int64_t>(mip_count) && p_mip_sizes.size() >= static_cast<int64_t>(mip_count)) {
-			// Decompress each mip independently and unpad from 256-byte pitch footprint to natural image data
-			// A chunked payload is assembled from independent per-chunk streams, which
-			// the per-mip memory-request path cannot express: take the file path below.
+			// Decompress each non-chunked mip independently and unpad from
+			// 256-byte pitch footprint to natural image data. Chunked v2 payloads
+			// are handled by the branch above.
 			// Zstd memory requests must also pass the shared Win32 Zstd gate: when
 			// use_gpu_zstd_decompression is false or tier < 2, submit no Zstd request
 			// and decode locally with libzstd instead.
-			bool ds_usable = is_physical_source && ds_ctx && ds_ctx->is_initialized() && !p_chunked &&
+			bool ds_usable = is_physical_source && ds_ctx && ds_ctx->is_initialized() &&
 					(!is_zstd || ds_ctx->is_zstd_request_path_allowed());
 			if (p_use_sub_threads && ds_usable) {
 				if (!ds_ctx->is_batch_complete() || ds_ctx->has_stream_pending()) {
@@ -1413,8 +1417,6 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				return p_compressed.size() == p_expected ? p_compressed : PackedByteArray();
 			};
 			Ref<FileAccess> file;
-			// Chunk arrays are flat and only contain mips with chunk_count > 1.
-			int64_t chunk_cursor = 0;
 			uint32_t cur_w = p_width;
 			uint32_t cur_h = p_height;
 			bool all_mips_ok = true;
@@ -1432,52 +1434,10 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 						file = FileAccess::open(p_file_path, FileAccess::READ);
 					}
 					if (file.is_valid() && file->is_open()) {
-						const int32_t chunk_count = (p_chunked && p_mip_chunk_counts.size() > static_cast<int64_t>(i))
-								? p_mip_chunk_counts[i] : 1;
-						const int32_t pitch = p_mip_row_pitches.size() > static_cast<int64_t>(i) ? p_mip_row_pitches[i] : 0;
-						if (p_chunked && chunk_count > 1 && pitch > 0) {
-							PackedByteArray footprint;
-							footprint.resize(static_cast<int64_t>(expected_footprint_size));
-							uint64_t rows_written = 0;
-							bool chunk_ok = true;
-							for (int32_t c = 0; c < chunk_count; ++c, ++chunk_cursor) {
-								if (chunk_cursor >= p_chunk_offsets.size() ||
-										chunk_cursor >= p_chunk_compressed_sizes.size() ||
-										chunk_cursor >= p_chunk_uncompressed_sizes.size()) {
-									chunk_ok = false;
-									break;
-								}
-								const uint32_t chunk_compressed_size = static_cast<uint32_t>(p_chunk_compressed_sizes[chunk_cursor]);
-								const uint32_t chunk_uncompressed_size = static_cast<uint32_t>(p_chunk_uncompressed_sizes[chunk_cursor]);
-								if (chunk_uncompressed_size % static_cast<uint32_t>(pitch) != 0 ||
-										static_cast<uint64_t>(chunk_uncompressed_size) > static_cast<uint64_t>(expected_footprint_size)) {
-									chunk_ok = false;
-									break;
-								}
-								file->seek(static_cast<uint64_t>(p_chunk_offsets[chunk_cursor]));
-								PackedByteArray compressed_chunk = file->get_buffer(static_cast<int64_t>(chunk_compressed_size));
-								if (compressed_chunk.size() != static_cast<int64_t>(chunk_compressed_size)) {
-									chunk_ok = false;
-									break;
-								}
-								const PackedByteArray decoded = decode_payload(compressed_chunk, static_cast<int64_t>(chunk_uncompressed_size));
-								if (decoded.size() != static_cast<int64_t>(chunk_uncompressed_size) ||
-										rows_written * static_cast<uint64_t>(pitch) + chunk_uncompressed_size > static_cast<uint64_t>(expected_footprint_size)) {
-									chunk_ok = false;
-									break;
-								}
-								memcpy(footprint.ptrw() + rows_written * static_cast<uint64_t>(pitch), decoded.ptr(), decoded.size());
-								rows_written += chunk_uncompressed_size / static_cast<uint32_t>(pitch);
-							}
-							if (chunk_ok && rows_written * static_cast<uint64_t>(pitch) == static_cast<uint64_t>(expected_footprint_size)) {
-								mip_decompressed = footprint;
-							}
-						} else {
-							file->seek(static_cast<uint64_t>(p_mip_offsets[i]));
-							PackedByteArray compressed_mip = file->get_buffer(static_cast<int64_t>(p_mip_sizes[i]));
-							if (compressed_mip.size() == static_cast<int64_t>(p_mip_sizes[i])) {
-								mip_decompressed = decode_payload(compressed_mip, static_cast<int64_t>(expected_footprint_size));
-							}
+						file->seek(static_cast<uint64_t>(p_mip_offsets[i]));
+						PackedByteArray compressed_mip = file->get_buffer(static_cast<int64_t>(p_mip_sizes[i]));
+						if (compressed_mip.size() == static_cast<int64_t>(p_mip_sizes[i])) {
+							mip_decompressed = decode_payload(compressed_mip, static_cast<int64_t>(expected_footprint_size));
 						}
 					}
 				}
@@ -1918,8 +1878,11 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		return Variant();
 	}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-	if (debug_capture_layered_bytes) {
-		debug_last_layered_bytes.clear();
+	{
+		std::lock_guard<std::mutex> lock(debug_layered_capture_mutex);
+		if (debug_capture_layered_bytes) {
+			debug_last_layered_bytes.clear();
+		}
 	}
 #endif
 	TypedArray<Ref<Image>> images;
@@ -2041,8 +2004,11 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			return Variant();
 		}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-		if (debug_capture_layered_bytes) {
-			debug_last_layered_bytes.push_back(layer_data);
+		{
+			std::lock_guard<std::mutex> lock(debug_layered_capture_mutex);
+			if (debug_capture_layered_bytes) {
+				debug_last_layered_bytes.push_back(layer_data);
+			}
 		}
 #endif
 		images.push_back(image);
