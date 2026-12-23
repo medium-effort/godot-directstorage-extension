@@ -35,7 +35,7 @@ Across the remaining presets:
 | **Extension Settings** | `staging_buffer_size_mb=64`, `queue_capacity=1024`, `texture_cache_max_entries=2048` |
 | **CPU** | 12th Gen Intel Core i3-12100F (8 logical cores) |
 | **GPU** | NVIDIA GeForce GTX 1050 Ti (4004 MiB dedicated VRAM, 16258 MiB shared, `UMA=false`, `d3d12`, GPU GDeflate `tier=2`, optimized compute queue) |
-| **Storage (`res://`)** | `C:\` NVMe SSD, NTFS, Windows BypassIO `Enabled`, `directstorage_supported=true` |
+| **Storage (`res://`)** | `D:\` NVMe SSD, NTFS, Windows BypassIO `Enabled`, `directstorage_supported=true` |
 | **Methodology** | 5 iterations per mode (median reported, min-max range shown); OS file cache purged between cold runs via `FILE_FLAG_NO_BUFFERING` (`--per-set-cleanup` on `arena_v3`/`arena_v4`/`dogwalk`, `--keep-artifacts` on `bistro_v2`) |
 | **Host Contention Caveat** | Windows Defender (`MsMpEng`) active among top processes (~546-636 MiB RAM; pre-run idle CPU 4.4%-5.2%, GPU 0.0%); host uptime `23h 05m`-`25h 30m` (`>= 12h` warning); pre-run GPU pstate `P8` (`arena_v4`), `P5` (`arena_v3`), `P0` (`dogwalk`, `bistro_v2`) |
 | **Self-Verification** | **2706 / 2706** assertions passed on all four presets (zero unexpected CPU fallbacks, zero draw-time PSO compilations, material texture-type validation) |

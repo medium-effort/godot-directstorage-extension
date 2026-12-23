@@ -3163,6 +3163,24 @@ Win32Backend::StorageMediaClass Win32Backend::classify_storage_media(bool p_is_n
 	return StorageMediaClass::Unknown;
 }
 
+#ifdef _WIN32
+static String resolve_drive_probe_global_path(const String &p_path) {
+	DSDrivePathInput input;
+	input.logical_path = p_path;
+	input.globalized_path = p_path;
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	if (p_path.begins_with("res://") || p_path.begins_with("user://")) {
+		input.globalized_path = ps ? ps->globalize_path(p_path) : String();
+	}
+	OS *os = OS::get_singleton();
+	if (os) {
+		input.executable_dir = os->get_executable_path().get_base_dir();
+		input.user_data_dir = os->get_user_data_dir();
+	}
+	return resolve_drive_probe_path(input);
+}
+#endif
+
 Dictionary Win32Backend::get_drive_info_for_path(const String &p_path) {
 	Dictionary res;
 	res["drive"] = "";
@@ -3182,17 +3200,15 @@ Dictionary Win32Backend::get_drive_info_for_path(const String &p_path) {
 	res["reason"] = "";
 
 #ifdef _WIN32
-	String global_path = p_path;
 	ProjectSettings *ps = ProjectSettings::get_singleton();
 	bool allow_relaxed_gate = true;
 	if (ps && ps->has_setting("dsgd_extension/allow_directstorage_without_bypassio")) {
 		allow_relaxed_gate = static_cast<bool>(ps->get_setting("dsgd_extension/allow_directstorage_without_bypassio"));
 	}
-	if (ps && (p_path.begins_with("res://") || p_path.begins_with("user://"))) {
-		global_path = ps->globalize_path(p_path);
-	}
+	String global_path = resolve_drive_probe_global_path(p_path);
 	if (global_path.strip_edges().is_empty()) {
-		global_path = "C:\\";
+		res["reason"] = "Path '" + p_path + "' could not be resolved to a local filesystem path.";
+		return res;
 	}
 
 	String norm_path = global_path.replace("/", "\\");
@@ -4275,11 +4291,7 @@ bool Win32Backend::is_path_valid(const String &p_path) {
 		return false;
 	}
 
-	String global_path = p_path;
-	ProjectSettings *ps = ProjectSettings::get_singleton();
-	if (ps && (p_path.begins_with("res://") || p_path.begins_with("user://"))) {
-		global_path = ps->globalize_path(p_path);
-	}
+	String global_path = resolve_drive_probe_global_path(p_path);
 
 	String norm_path = global_path.replace("/", "\\");
 	if (norm_path.length() < 3 || (norm_path[1] != ':' && !norm_path.begins_with("\\\\"))) {

@@ -137,3 +137,55 @@ GDEX_TEST(drive_support, strict_gate_rejects_new_buses_and_filesystems) {
     GDEX_EXPECT_FALSE(exfat_out.directstorage_supported);
     GDEX_EXPECT_TRUE(exfat_out.reason.contains("NTFS"));
 }
+
+GDEX_TEST(drive_support, probe_path_res_falls_back_to_executable_dir) {
+    godot::DSDrivePathInput in;
+    in.logical_path = "res://";
+    in.globalized_path = "";
+    in.executable_dir = "D:/Games/MyGame";
+    in.user_data_dir = "C:/Users/Player/AppData/Roaming/Godot/app_userdata/MyGame";
+
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) == godot::String("D:/Games/MyGame"));
+
+    in.logical_path = "res://textures.dspkg";
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) == godot::String("D:/Games/MyGame/textures.dspkg"));
+}
+
+GDEX_TEST(drive_support, probe_path_user_falls_back_to_user_data_dir) {
+    godot::DSDrivePathInput in;
+    in.logical_path = "user://";
+    in.globalized_path = "";
+    in.executable_dir = "D:/Games/MyGame";
+    in.user_data_dir = "C:/Users/Player/AppData/Roaming/Godot/app_userdata/MyGame";
+
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) ==
+            godot::String("C:/Users/Player/AppData/Roaming/Godot/app_userdata/MyGame"));
+
+    in.logical_path = "user://logs/game.log";
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) ==
+            godot::String("C:/Users/Player/AppData/Roaming/Godot/app_userdata/MyGame/logs/game.log"));
+}
+
+GDEX_TEST(drive_support, probe_path_keeps_globalized_and_absolute_paths) {
+    godot::DSDrivePathInput in;
+    in.logical_path = "res://";
+    in.globalized_path = "E:/RealProject";
+    in.executable_dir = "D:/Games/MyGame";
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) == godot::String("E:/RealProject"));
+
+    in.logical_path = "D:\\Data\\textures.dspkg";
+    in.globalized_path = "D:\\Data\\textures.dspkg";
+    GDEX_EXPECT_TRUE(godot::resolve_drive_probe_path(in) == godot::String("D:\\Data\\textures.dspkg"));
+}
+
+GDEX_TEST(drive_support, probe_path_unresolved_never_guesses_c_drive) {
+    godot::DSDrivePathInput in;
+    in.logical_path = "res://";
+    in.globalized_path = "";
+    in.executable_dir = "";
+    in.user_data_dir = "";
+
+    const godot::String resolved = godot::resolve_drive_probe_path(in);
+    GDEX_EXPECT_TRUE(resolved.is_empty());
+    GDEX_EXPECT_FALSE(resolved == godot::String("C:\\"));
+}

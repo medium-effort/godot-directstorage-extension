@@ -444,6 +444,45 @@ GDEX_TEST_T(win32_remediation, drive_info_reports_bypassio_state, TAG_UNIT) {
 #endif
 }
 
+GDEX_TEST_T(win32_remediation, drive_info_res_drive_matches_project_location, TAG_UNIT) {
+#ifdef _WIN32
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    godot::OS *os = godot::OS::get_singleton();
+    GDEX_EXPECT_TRUE(ps != nullptr);
+    GDEX_EXPECT_TRUE(os != nullptr);
+    if (!ps || !os) {
+        return;
+    }
+    godot::String expected_path = ps->globalize_path("res://");
+    if (expected_path.strip_edges().is_empty()) {
+        expected_path = os->get_executable_path().get_base_dir();
+    }
+    GDEX_EXPECT_TRUE(expected_path.length() >= 2 && expected_path[1] == ':');
+    if (expected_path.length() < 2 || expected_path[1] != ':') {
+        return;
+    }
+    const godot::Dictionary info = godot::Win32Backend::get_drive_info_for_path("res://");
+    const godot::String actual = godot::String(info["drive"]).to_upper();
+    const godot::String expected = expected_path.substr(0, 2).to_upper() + "\\";
+    GDEX_EXPECT_TRUE(actual == expected);
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, drive_info_unresolved_path_does_not_guess_drive, TAG_UNIT) {
+#ifdef _WIN32
+    const godot::Dictionary info = godot::Win32Backend::get_drive_info_for_path("");
+    GDEX_EXPECT_TRUE(godot::String(info["drive"]).is_empty());
+    GDEX_EXPECT_FALSE(godot::String(info["reason"]).is_empty());
+    GDEX_EXPECT_FALSE(static_cast<bool>(info["directstorage_supported"]));
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
 GDEX_TEST_T(win32_remediation, multi_queue_wait_for_completion_bounded_timeout, TAG_INTEGRATION) {
 #ifdef _WIN32
     // wait_for_completion() must inspect all priority queues up to

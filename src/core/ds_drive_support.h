@@ -34,6 +34,37 @@ struct DSDriveSupportInput {
     bool allow_relaxed_gate = true;
 };
 
+struct DSDrivePathInput {
+    String logical_path;
+    String globalized_path;
+    String executable_dir;
+    String user_data_dir;
+};
+
+// Pure path resolver for drive probes. Exported builds can leave
+// globalize_path("res://") empty, so anchor res:// at the executable directory
+// and user:// at the user data directory instead of guessing "C:\\".
+inline String resolve_drive_probe_path(const DSDrivePathInput &p_input) {
+    if (!p_input.globalized_path.strip_edges().is_empty()) {
+        return p_input.globalized_path;
+    }
+    if (p_input.logical_path.begins_with("res://")) {
+        if (p_input.executable_dir.strip_edges().is_empty()) {
+            return String();
+        }
+        const String suffix = p_input.logical_path.substr(6);
+        return suffix.is_empty() ? p_input.executable_dir : p_input.executable_dir.path_join(suffix);
+    }
+    if (p_input.logical_path.begins_with("user://")) {
+        if (p_input.user_data_dir.strip_edges().is_empty()) {
+            return String();
+        }
+        const String suffix = p_input.logical_path.substr(7);
+        return suffix.is_empty() ? p_input.user_data_dir : p_input.user_data_dir.path_join(suffix);
+    }
+    return p_input.globalized_path;
+}
+
 struct DSDriveSupport {
     bool directstorage_supported = false;
     bool bypassio_supported = false;
