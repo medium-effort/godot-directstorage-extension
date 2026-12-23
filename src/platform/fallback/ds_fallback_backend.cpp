@@ -248,6 +248,18 @@ void FallbackBackend::worker_thread_func() {
 	}
 }
 
+int FallbackBackend::get_compression_support_tier(int p_format) const {
+	if (p_format == DSRequest::COMPRESSION_GDEFLATE || p_format == DSRequest::COMPRESSION_ZSTD) {
+		return 1;
+	}
+	return 0;
+}
+
+String FallbackBackend::get_compression_queue_type(int p_format) const {
+	(void)p_format;
+	return "none";
+}
+
 bool FallbackBackend::is_available() const {
 	return true;
 }

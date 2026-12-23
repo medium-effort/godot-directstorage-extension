@@ -328,6 +328,9 @@ private:
 	// acquires the lifecycle lock, so enqueue_request_impl can query the tier
 	// while already holding its shared reader lock.
 	int get_zstd_support_tier_locked() const;
+	int get_compression_support_tier_locked(int p_format) const;
+	bool is_gpu_decompression_enabled_for_locked(int p_format) const;
+	String get_compression_queue_type(int p_format) const;
 
 	bool initialize_ds_locked();
 	void shutdown_ds_locked();
@@ -421,9 +424,20 @@ public:
 	void set_prefer_gpu(bool p_prefer_gpu);
 	bool get_prefer_gpu() const;
 	int get_gpu_decompression_support_tier() const;
-	// C++-only: Zstd queue-family support tier. 0 = absent/unsupported,
-	// 1 = CPU fallback, 2 = GPU fallback, 3 = GPU optimized.
+	// Legacy Zstd queue-family support tier. 0 = absent/unsupported,
+	// 1 = CPU fallback, 2 = GPU fallback, 3 = GPU optimized. FallbackBackend
+	// has no Zstd queue family and therefore reports 0; use
+	// get_compression_support_tier(DSRequest::COMPRESSION_ZSTD) for the
+	// codec execution tier across any backend.
 	int get_zstd_support_tier() const;
+	// Canonical per-codec execution tier (capability only): 0 = unsupported or
+	// context not initialized, 1 = CPU fallback, 2 = GPU fallback,
+	// 3 = GPU optimized. Accepts DSRequest::CompressionFormat values; NONE and
+	// unknown formats return 0.
+	int get_compression_support_tier(int p_format) const;
+	// True when the codec's GPU path is both supported and enabled by policy
+	// and settings. Legacy is_gpu_decompression_enabled() stays GDeflate-only.
+	bool is_gpu_decompression_enabled_for(int p_format) const;
 	// C++-only: true when ZSTD requests may be submitted to the active backend.
 	// SoftwareFallback decodes Zstd through its own CPU request path, so it is
 	// allowed. Win32DirectStorage requires an initialized D3D12 backend with

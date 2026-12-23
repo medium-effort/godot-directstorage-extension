@@ -442,6 +442,8 @@ public:
 	~Win32Backend() override { shutdown(); }
 
 	int get_zstd_support_tier() const override;
+	int get_compression_support_tier(int p_format) const override;
+	String get_compression_queue_type(int p_format) const override;
 	// Diagnostics-only: enumerate the D3D12 device's driver meta-commands as
 	// "<guid> <name>" lines. DirectStorage's optimized decompression path is a
 	// driver meta-command when GetCompressionSupport reports GPU_OPTIMIZED.

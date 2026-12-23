@@ -45,6 +45,14 @@ public:
 	// 0 = absent/unsupported, 1 = CPU fallback, 2 = GPU fallback, 3 = GPU
 	// optimized. Backends without a Zstd queue family return 0.
 	virtual int get_zstd_support_tier() const { return 0; }
+	// Canonical per-codec execution tier across any backend (capability only,
+	// never policy/disabled state): 0 = unsupported/absent, 1 = CPU fallback,
+	// 2 = GPU shader fallback, 3 = GPU optimized. p_format is a
+	// DSRequest::CompressionFormat value; unknown formats return 0.
+	virtual int get_compression_support_tier(int /*p_format*/) const { return 0; }
+	// Queue type used for the codec's decode path: "none", "compute", or
+	// "copy". Unknown formats and CPU-only backends return "none".
+	virtual String get_compression_queue_type(int /*p_format*/) const { return "none"; }
 
 	// How a backend refusal should be treated by the caller's retry loop.
 	// STAGED is "accepted". TRANSIENT is "resource busy, retry once the slot

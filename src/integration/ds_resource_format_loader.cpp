@@ -135,6 +135,26 @@ bool loader_gpu_codec_allowed(int p_compression_format, const DSContext *p_ctx) 
 			p_ctx->is_zstd_request_path_allowed();
 }
 
+// Codec-scoped GPU route gate. GDeflate uses its canonical per-codec enable
+// state. Zstd only needs the global GPU route to be active here because its
+// dedicated gate is evaluated by loader_gpu_codec_allowed and records the
+// legacy zstd_gpu_unavailable fallback reason when closed. Uncompressed
+// uploads keep the legacy GDeflate gate (widened when Zstd GPU is enabled).
+bool loader_gpu_path_active(int p_compression_format, const DSContext *p_ctx) {
+	if (p_ctx == nullptr) {
+		return false;
+	}
+	const bool gdeflate_enabled = p_ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_GDEFLATE);
+	const bool zstd_enabled = p_ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD);
+	if (p_compression_format == static_cast<int>(DSCompressionFormat::GDEFLATE)) {
+		return gdeflate_enabled;
+	}
+	if (p_compression_format == static_cast<int>(DSCompressionFormat::ZSTD)) {
+		return gdeflate_enabled || zstd_enabled;
+	}
+	return p_ctx->is_gpu_decompression_enabled() || zstd_enabled;
+}
+
 } // namespace
 
 void DSResourceFormatLoader::_bind_methods() {
@@ -637,7 +657,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	bool gpu_active = ds_ctx ? ds_ctx->is_gpu_decompression_enabled() : false;
+	bool gpu_active = loader_gpu_path_active(p_compression_format, ds_ctx);
 
 	// Thread-affinity gate for GPU DirectStorage decompression.
 	// Direct GPU decompression requires the render thread because
@@ -1650,7 +1670,7 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	_maybe_initialize_context(ds_ctx);
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	const bool gpu_active = ds_ctx != nullptr && ds_ctx->is_gpu_decompression_enabled();
+	const bool gpu_active = loader_gpu_path_active(p_compression_format, ds_ctx);
 	// Chunked layered chains are supported by build_gpu_upload_requests(); only
 	// an explicit as_image_texture request forces the CPU ImageTexture path.
 	// Godot's TextureLayeredRD rejects TEXTURE_TYPE_2D_ARRAY with one layer

@@ -1138,3 +1138,148 @@ GDEX_TEST_T(context_lifecycle, shutdown_parks_backend_when_stream_join_times_out
 #endif
 }
 
+GDEX_TEST_T(context_lifecycle, unified_codec_tiers_respect_lifecycle, TAG_UNIT) {
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        (void)ctx;
+        GDEX_SKIP("DSContext singleton unavailable.");
+    }
+    const bool was_initialized = ds->is_initialized();
+    ctx.add_teardown([ds, was_initialized]() {
+        if (was_initialized) {
+            if (!ds->is_initialized()) {
+                (void)ds->initialize_ds();
+            }
+        } else if (ds->is_initialized()) {
+            ds->shutdown_ds();
+        }
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+        ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+#endif
+    });
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+#endif
+    if (ds->is_initialized()) {
+        ds->shutdown_ds();
+    }
+    GDEX_EXPECT_FALSE(ds->is_initialized());
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_NONE), 0);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_GDEFLATE), 0);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 0);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(99), 0);
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_NONE));
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_GDEFLATE));
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(99));
+    const godot::Dictionary cap = ds->get_capability_report();
+    const godot::Dictionary codecs = cap.get("codecs", godot::Dictionary());
+    GDEX_ASSERT_TRUE(codecs.has("gdeflate"));
+    GDEX_ASSERT_TRUE(codecs.has("zstd"));
+    const godot::Dictionary gdeflate = codecs.get("gdeflate", godot::Dictionary());
+    const godot::Dictionary zstd = codecs.get("zstd", godot::Dictionary());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(gdeflate.get("tier", -1)), 0);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(zstd.get("tier", -1)), 0);
+    GDEX_EXPECT_STR_EQ(godot::String(gdeflate.get("label", "")), godot::String("NONE"));
+    GDEX_EXPECT_STR_EQ(godot::String(zstd.get("label", "")), godot::String("NONE"));
+    GDEX_EXPECT_FALSE(static_cast<bool>(gdeflate.get("gpu_available", true)));
+    GDEX_EXPECT_FALSE(static_cast<bool>(zstd.get("gpu_available", true)));
+    GDEX_EXPECT_FALSE(static_cast<bool>(gdeflate.get("enabled", true)));
+    GDEX_EXPECT_FALSE(static_cast<bool>(zstd.get("enabled", true)));
+    GDEX_EXPECT_STR_EQ(godot::String(gdeflate.get("queue_type", "")), godot::String("none"));
+    GDEX_EXPECT_STR_EQ(godot::String(zstd.get("queue_type", "")), godot::String("none"));
+}
+
+GDEX_TEST_T(context_lifecycle, unified_codec_tiers_override_and_per_codec_gate, TAG_UNIT) {
+#if !defined(DEBUG_ENABLED) && !defined(DEV_ENABLED)
+    (void)ctx;
+    GDEX_SKIP("The Zstd tier override seam is compiled out of release builds.");
+#else
+    godot::DSContext *ds = godot::DSContext::get_singleton();
+    if (ds == nullptr) {
+        (void)ctx;
+        GDEX_SKIP("DSContext singleton unavailable.");
+    }
+    if (!ds->is_initialized()) {
+        GDEX_ASSERT_TRUE(ds->initialize_ds());
+    }
+    ctx.add_teardown([ds]() { ds->_debug_set_zstd_support_tier_override_for_testing(-1); });
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    GDEX_ASSERT_TRUE(ps != nullptr);
+    const godot::String gate_key("dsgd_extension/use_gpu_zstd_decompression");
+    const bool had_gate = ps->has_setting(gate_key);
+    const godot::Variant prev_gate = had_gate ? ps->get_setting(gate_key) : godot::Variant();
+    const bool prev_disable = ds->get_disable_gpu_decompression();
+    ctx.add_teardown([ds, ps, gate_key, had_gate, prev_gate, prev_disable]() {
+        if (ps != nullptr) {
+            if (had_gate) {
+                ps->set_setting(gate_key, prev_gate);
+            } else {
+                ps->clear(gate_key);
+            }
+        }
+        ds->set_disable_gpu_decompression(prev_disable);
+    });
+    ps->set_setting(gate_key, true);
+    ds->set_disable_gpu_decompression(false);
+    ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+    const int gdeflate_tier = ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_GDEFLATE);
+    const bool gdeflate_enabled = ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_GDEFLATE);
+
+    ds->_debug_set_zstd_support_tier_override_for_testing(2);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 2);
+    // The override applies only to ZSTD.
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_GDEFLATE), gdeflate_tier);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_NONE), 0);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(99), 0);
+    GDEX_EXPECT_TRUE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+
+    godot::Dictionary cap = ds->get_capability_report();
+    godot::Dictionary codecs = cap.get("codecs", godot::Dictionary());
+    godot::Dictionary zstd = codecs.get("zstd", godot::Dictionary());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(zstd.get("tier", -1)), 2);
+    GDEX_EXPECT_STR_EQ(godot::String(zstd.get("label", "")), godot::String("GPU_FALLBACK"));
+    GDEX_EXPECT_TRUE(static_cast<bool>(zstd.get("gpu_available", false)));
+    GDEX_EXPECT_TRUE(static_cast<bool>(zstd.get("enabled", false)));
+
+    // Capability tier ignores the global disable toggle; enabled state follows it.
+    ds->set_disable_gpu_decompression(true);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 2);
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_GDEFLATE));
+    cap = ds->get_capability_report();
+    codecs = cap.get("codecs", godot::Dictionary());
+    zstd = codecs.get("zstd", godot::Dictionary());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(zstd.get("tier", -1)), 2);
+    GDEX_EXPECT_FALSE(static_cast<bool>(zstd.get("enabled", true)));
+    ds->set_disable_gpu_decompression(false);
+
+    // The Zstd setting gates only Zstd; GDeflate enable state is unaffected.
+    ps->set_setting(gate_key, false);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 2);
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+    GDEX_EXPECT_EQ(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_GDEFLATE), gdeflate_enabled);
+    ps->set_setting(gate_key, true);
+    GDEX_EXPECT_TRUE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+
+    // Gate decoupling: a GPU-capable Zstd tier enables Zstd even where GDeflate
+    // is unavailable (fallback) or not GPU-capable, while legacy remains GDeflate-only.
+    if (gdeflate_tier < 2) {
+        GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_GDEFLATE));
+        GDEX_EXPECT_TRUE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+        GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled());
+    }
+
+    ds->_debug_set_zstd_support_tier_override_for_testing(1);
+    GDEX_EXPECT_EQ(ds->get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 1);
+    GDEX_EXPECT_FALSE(ds->is_gpu_decompression_enabled_for(godot::DSRequest::COMPRESSION_ZSTD));
+    cap = ds->get_capability_report();
+    codecs = cap.get("codecs", godot::Dictionary());
+    zstd = codecs.get("zstd", godot::Dictionary());
+    GDEX_EXPECT_EQ(static_cast<int64_t>(zstd.get("tier", -1)), 1);
+    GDEX_EXPECT_STR_EQ(godot::String(zstd.get("label", "")), godot::String("CPU_FALLBACK"));
+    GDEX_EXPECT_FALSE(static_cast<bool>(zstd.get("gpu_available", true)));
+    GDEX_EXPECT_FALSE(static_cast<bool>(zstd.get("enabled", true)));
+#endif
+}
+

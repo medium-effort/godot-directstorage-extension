@@ -3783,6 +3783,33 @@ String Win32Backend::get_name() const {
 	return "Win32DirectStorage";
 }
 
+#ifdef _WIN32
+namespace {
+int ds_win32_tier_from_compression_support(DSTORAGE_COMPRESSION_SUPPORT p_support) {
+	if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED) != 0) {
+		return 3;
+	}
+	if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK) != 0) {
+		return 2;
+	}
+	if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK) != 0) {
+		return 1;
+	}
+	return 0;
+}
+
+String ds_win32_queue_type_from_compression_support(DSTORAGE_COMPRESSION_SUPPORT p_support) {
+	if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_USES_COMPUTE_QUEUE) != 0) {
+		return "compute";
+	}
+	if ((p_support & DSTORAGE_COMPRESSION_SUPPORT_USES_COPY_QUEUE) != 0) {
+		return "copy";
+	}
+	return "none";
+}
+} // namespace
+#endif
+
 int Win32Backend::get_zstd_support_tier() const {
 #ifdef _WIN32
 	if (!zstd_family_enabled.load(std::memory_order_acquire)) {
@@ -3794,18 +3821,65 @@ int Win32Backend::get_zstd_support_tier() const {
 	}
 	const DSTORAGE_COMPRESSION_SUPPORT support =
 			queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD);
-	if ((support & DSTORAGE_COMPRESSION_SUPPORT_GPU_OPTIMIZED) != 0) {
-		return 3;
+	return ds_win32_tier_from_compression_support(support);
+#else
+	return 0;
+#endif
+}
+
+int Win32Backend::get_compression_support_tier(int p_format) const {
+#ifdef _WIN32
+	if (p_format == DSRequest::COMPRESSION_GDEFLATE) {
+		IDStorageQueue3 *queue = queue_at(queue_index_of(DSRequest::PRIORITY_NORMAL, false)).queue;
+		if (!queue) {
+			return 0;
+		}
+		return ds_win32_tier_from_compression_support(
+				queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE));
 	}
-	if ((support & DSTORAGE_COMPRESSION_SUPPORT_GPU_FALLBACK) != 0) {
-		return 2;
-	}
-	if ((support & DSTORAGE_COMPRESSION_SUPPORT_CPU_FALLBACK) != 0) {
-		return 1;
+	if (p_format == DSRequest::COMPRESSION_ZSTD) {
+		if (!zstd_family_enabled.load(std::memory_order_acquire)) {
+			return 0;
+		}
+		IDStorageQueue3 *queue = queue_at(queue_index_of(DSRequest::PRIORITY_NORMAL, true)).queue;
+		if (!queue) {
+			return 0;
+		}
+		return ds_win32_tier_from_compression_support(
+				queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD));
 	}
 	return 0;
 #else
+	(void)p_format;
 	return 0;
+#endif
+}
+
+String Win32Backend::get_compression_queue_type(int p_format) const {
+#ifdef _WIN32
+	if (p_format == DSRequest::COMPRESSION_GDEFLATE) {
+		IDStorageQueue3 *queue = queue_at(queue_index_of(DSRequest::PRIORITY_NORMAL, false)).queue;
+		if (!queue) {
+			return "none";
+		}
+		return ds_win32_queue_type_from_compression_support(
+				queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_GDEFLATE));
+	}
+	if (p_format == DSRequest::COMPRESSION_ZSTD) {
+		if (!zstd_family_enabled.load(std::memory_order_acquire)) {
+			return "none";
+		}
+		IDStorageQueue3 *queue = queue_at(queue_index_of(DSRequest::PRIORITY_NORMAL, true)).queue;
+		if (!queue) {
+			return "none";
+		}
+		return ds_win32_queue_type_from_compression_support(
+				queue->GetCompressionSupport(DSTORAGE_COMPRESSION_FORMAT_ZSTD));
+	}
+	return "none";
+#else
+	(void)p_format;
+	return "none";
 #endif
 }
 
@@ -4611,18 +4685,27 @@ bool Win32Backend::initialize(const String &p_path) {
 		mark_stage(timings.thread_start_usec);
 		RenderingServer *rs = safe_get_rendering_server();
 		String driver_name = rs ? rs->get_current_rendering_driver_name().to_lower() : "unknown";
-		int gpu_tier = ctx ? ctx->get_gpu_decompression_support_tier() : 0;
-		// Human-readable GPU path: tier 2 = GPU-optimized GDeflate shaders,
-		// tier 1 = compute-shader fallback (works, slower, contends with
-		// rendering on weak iGPUs), tier 0 = no GPU support (CPU decode).
-		String gpu_mode = "unavailable (no GPU support)";
-		if (disable_gpu) {
-			gpu_mode = "disabled (project setting)";
-		} else if (gpu_tier >= 2) {
-			gpu_mode = "enabled (GPU-optimized)";
-		} else if (gpu_tier == 1) {
-			gpu_mode = "enabled (GPU-fallback)";
-		}
+		const int gdeflate_tier = get_compression_support_tier(DSRequest::COMPRESSION_GDEFLATE);
+		const int zstd_tier = get_zstd_support_tier();
+		ProjectSettings *log_ps = ProjectSettings::get_singleton();
+		const bool use_gpu_zstd = log_ps ? bool(log_ps->get_setting("dsgd_extension/use_gpu_zstd_decompression", true)) : true;
+		auto describe_mode = [](int p_tier, bool p_disabled) -> String {
+			if (p_disabled) {
+				return "disabled (project setting)";
+			}
+			if (p_tier >= 3) {
+				return "enabled (GPU-optimized)";
+			}
+			if (p_tier == 2) {
+				return "enabled (GPU-fallback)";
+			}
+			if (p_tier == 1) {
+				return "CPU fallback";
+			}
+			return "unavailable (no GPU support)";
+		};
+		const String gdeflate_mode = describe_mode(gdeflate_tier, disable_gpu);
+		const String zstd_mode = describe_mode(zstd_tier, disable_gpu || !use_gpu_zstd);
 		String adapter_suffix;
 		if (ctx) {
 			Dictionary adapter = ctx->get_gpu_adapter_info();
@@ -4641,7 +4724,9 @@ bool Win32Backend::initialize(const String &p_path) {
 		}
 		UtilityFunctions::print("[DirectStorage] Win32DirectStorage ready: driver=" + driver_name +
 				", staging_buffer=" + String::num_uint64(staging_mb) + " MiB, queue_capacity=" +
-				String::num_uint64(capacity) + ", gpu_decompression=" + gpu_mode + adapter_suffix);
+				String::num_uint64(capacity) + ", gpu_decompression=" + gdeflate_mode +
+				" (tier " + String::num_int64(gdeflate_tier) + "), zstd_decompression=" + zstd_mode +
+				" (tier " + String::num_int64(zstd_tier) + ")" + adapter_suffix);
 		mark_stage(timings.ready_log_usec);
 		return finish(true);
 	} else {

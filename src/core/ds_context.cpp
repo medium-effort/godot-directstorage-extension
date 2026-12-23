@@ -689,6 +689,54 @@ int DSContext::get_zstd_support_tier_locked() const {
 	return active_backend->get_zstd_support_tier();
 }
 
+int DSContext::get_compression_support_tier_locked(int p_format) const {
+	if (p_format != DSRequest::COMPRESSION_GDEFLATE && p_format != DSRequest::COMPRESSION_ZSTD) {
+		return 0;
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (p_format == DSRequest::COMPRESSION_ZSTD) {
+		const int forced_tier = s_zstd_support_tier_override.load(std::memory_order_acquire);
+		if (forced_tier >= 0) {
+			return forced_tier;
+		}
+	}
+#endif
+	if (!initialized.load(std::memory_order_acquire) ||
+			shut_down.load(std::memory_order_acquire) || !active_backend) {
+		return 0;
+	}
+	return active_backend->get_compression_support_tier(p_format);
+}
+
+int DSContext::get_compression_support_tier(int p_format) const {
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	return get_compression_support_tier_locked(p_format);
+}
+
+bool DSContext::is_gpu_decompression_enabled_for_locked(int p_format) const {
+	if (p_format != DSRequest::COMPRESSION_GDEFLATE && p_format != DSRequest::COMPRESSION_ZSTD) {
+		return false;
+	}
+	if (backend_gpu_decompression_locked_off.load(std::memory_order_acquire) ||
+			disable_gpu_decompression.load(std::memory_order_acquire)) {
+		return false;
+	}
+	const int tier = get_compression_support_tier_locked(p_format);
+	if (tier < 2) {
+		return false;
+	}
+	if (p_format == DSRequest::COMPRESSION_ZSTD) {
+		return static_cast<bool>(dsgd_settings::get_setting(
+				"use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true));
+	}
+	return true;
+}
+
+bool DSContext::is_gpu_decompression_enabled_for(int p_format) const {
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	return is_gpu_decompression_enabled_for_locked(p_format);
+}
+
 int DSContext::get_zstd_support_tier() const {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	s_zstd_tier_public_lock_calls.fetch_add(1, std::memory_order_relaxed);
@@ -710,10 +758,18 @@ bool DSContext::is_zstd_request_path_allowed() const {
 		// historic prewarm behavior (do not skip before the context initializes).
 		return ds_zstd_request_path_allowed(false, false, false, 0, true);
 	}
-	const bool use_gpu_zstd = static_cast<bool>(dsgd_settings::get_setting(
-			"use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true));
-	return ds_zstd_request_path_allowed(true, is_d3d12_backend(), is_gpu_decompression_enabled(),
-			get_zstd_support_tier(), use_gpu_zstd);
+	const bool enabled_for_zstd = is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD);
+	return ds_zstd_request_path_allowed(true, is_d3d12_backend(), enabled_for_zstd,
+			get_compression_support_tier(DSRequest::COMPRESSION_ZSTD), true);
+}
+
+String DSContext::get_compression_queue_type(int p_format) const {
+	std::shared_lock<std::shared_mutex> backend_lock(backend_lifecycle_mutex);
+	if (!initialized.load(std::memory_order_acquire) ||
+			shut_down.load(std::memory_order_acquire) || !active_backend) {
+		return "none";
+	}
+	return active_backend->get_compression_queue_type(p_format);
 }
 
 String DSContext::get_gpu_decompression_queue_type() const {
@@ -986,6 +1042,19 @@ Dictionary DSContext::get_startup_timings() const {
 	return out;
 }
 
+static String ds_compression_tier_label(int p_tier) {
+	switch (p_tier) {
+		case 3:
+			return "GPU_OPTIMIZED";
+		case 2:
+			return "GPU_FALLBACK";
+		case 1:
+			return "CPU_FALLBACK";
+		default:
+			return "NONE";
+	}
+}
+
 Dictionary DSContext::get_capability_report() const {
 	Dictionary report;
 	int gpu_tier = get_gpu_decompression_support_tier();
@@ -1044,7 +1113,23 @@ Dictionary DSContext::get_capability_report() const {
 	report["is_uma"] = adapter.get("is_uma", false);
 	report["is_cache_coherent_uma"] = adapter.get("is_cache_coherent_uma", false);
 	report["integrated_gpu_guess"] = adapter.get("integrated_gpu_guess", false);
-	report["active_backend"] = get_active_backend_name();
+	const String active_backend_name = get_active_backend_name();
+	report["active_backend"] = active_backend_name;
+	Dictionary codecs;
+	auto build_codec_entry = [&](int p_format) {
+		const int tier = get_compression_support_tier(p_format);
+		Dictionary entry;
+		entry["tier"] = static_cast<int64_t>(tier);
+		entry["label"] = ds_compression_tier_label(tier);
+		entry["gpu_available"] = tier >= 2;
+		entry["enabled"] = is_gpu_decompression_enabled_for(p_format);
+		entry["queue_type"] = get_compression_queue_type(p_format);
+		entry["backend"] = active_backend_name;
+		return entry;
+	};
+	codecs["gdeflate"] = build_codec_entry(DSRequest::COMPRESSION_GDEFLATE);
+	codecs["zstd"] = build_codec_entry(DSRequest::COMPRESSION_ZSTD);
+	report["codecs"] = codecs;
 	report["supported_destination_types"] = supported_destinations;
 	// "gpu_decompression_enabled" says the GPU path is available, not that any
 	// load used it. These counters answer the second question.
@@ -1913,8 +1998,10 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 								zstd_support_tier >= 2)) &&
 				active_backend->get_name() == "Win32DirectStorage";
 		// Keep the legacy pending key shape, but remember whether routing was
-		// actually enabled now, while the request is being submitted.
-		const bool submitted_with_gpu = gpu_decompression_pending && is_gpu_decompression_enabled();
+		// actually enabled now, while the request is being submitted. Use the
+		// locked helper: the lifecycle reader lock is already held here.
+		const bool submitted_with_gpu = gpu_decompression_pending &&
+				is_gpu_decompression_enabled_for_locked(p_request->get_compression_format());
 		report["was_gpu_decompression_used"] = false;
 		report["gpu_decompression_pending"] = gpu_decompression_pending;
 		report["submitted_with_gpu_decompression"] = submitted_with_gpu;
@@ -2978,6 +3065,8 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("get_prefer_gpu"), &DSContext::get_prefer_gpu);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_support_tier"), &DSContext::get_gpu_decompression_support_tier);
 	ClassDB::bind_method(D_METHOD("get_zstd_support_tier"), &DSContext::get_zstd_support_tier);
+	ClassDB::bind_method(D_METHOD("get_compression_support_tier", "format"), &DSContext::get_compression_support_tier);
+	ClassDB::bind_method(D_METHOD("is_gpu_decompression_enabled_for", "format"), &DSContext::is_gpu_decompression_enabled_for);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_queue_type"), &DSContext::get_gpu_decompression_queue_type);
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_optimized"), &DSContext::is_gpu_decompression_optimized);
 	ClassDB::bind_method(D_METHOD("get_gpu_adapter_info"), &DSContext::get_gpu_adapter_info);

@@ -2588,16 +2588,34 @@ bool DSPreloader::prewarm_should_skip_unsupported_codec(const Payload &p_payload
 	return !p_ctx->is_zstd_request_path_allowed();
 }
 
+// Codec-scoped GPU gate helper: true when at least one codec's GPU route is
+// enabled on the active backend. Legacy is_gpu_decompression_enabled() remains
+// GDeflate-only; the preloader is codec-agnostic and admits per-payload codecs.
+static bool ds_any_gpu_codec_enabled(const DSContext *p_ctx) {
+	if (p_ctx == nullptr) {
+		return false;
+	}
+	return p_ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_GDEFLATE) ||
+			p_ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD);
+}
+
 bool DSPreloader::is_gpu_prewarm_eligible(const Payload &p_payload) {
 	if (!p_payload.is_v2) {
 		return false;
 	}
 	if (p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
 		DSContext *ctx = DSContext::get_singleton();
-		if (ctx == nullptr || ctx->get_zstd_support_tier() < 2) {
+		if (ctx == nullptr || !ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD)) {
 			return false;
 		}
-		if (!static_cast<bool>(dsgd_settings::get_setting("use_gpu_zstd_decompression", "use_gpu_zstd_decompression", true))) {
+	} else if (p_payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)) {
+		DSContext *ctx = DSContext::get_singleton();
+		// Keep the shape predicate backend-agnostic when no GPU codec is
+		// enabled (unit callers and headless hosts). When a GPU route is live,
+		// a disabled GDeflate route must not admit GDeflate payloads just
+		// because the other codec's GPU route is enabled.
+		if (ctx != nullptr && ds_any_gpu_codec_enabled(ctx) &&
+				!ctx->is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_GDEFLATE)) {
 			return false;
 		}
 	}
@@ -2650,7 +2668,7 @@ bool DSPreloader::is_gpu_prewarm_available() {
 	if (ctx == nullptr || !ctx->is_initialized()) {
 		return false;
 	}
-	if (!ctx->is_d3d12_backend() || !ctx->is_gpu_decompression_enabled()) {
+	if (!ctx->is_d3d12_backend() || !ds_any_gpu_codec_enabled(ctx)) {
 		return false;
 	}
 	RenderingServer *rs = RenderingServer::get_singleton();
@@ -3218,7 +3236,7 @@ void DSPreloader::process_gpu_chunk_on_render_thread() {
 		}
 		return;
 	}
-	if (rd == nullptr || ctx == nullptr || !ctx->is_d3d12_backend() || !ctx->is_gpu_decompression_enabled()) {
+	if (rd == nullptr || ctx == nullptr || !ctx->is_d3d12_backend() || !ds_any_gpu_codec_enabled(ctx)) {
 		std::lock_guard<std::mutex> lock(state().mutex);
 		State &s = state();
 		for (size_t i = 0; i < chunk.items.size(); ++i) {

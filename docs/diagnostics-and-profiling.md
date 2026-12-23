@@ -17,7 +17,8 @@ if Engine.has_singleton("DSContext"):
 	var ctx := Engine.get_singleton("DSContext")
 	if ctx and ctx.is_initialized():
 		var backend: String = ctx.get_active_backend_name()
-		var gpu_tier: int = ctx.get_gpu_decompression_support_tier()
+		var gdeflate_tier: int = ctx.get_compression_support_tier(DSRequest.COMPRESSION_GDEFLATE)
+		var zstd_tier: int = ctx.get_compression_support_tier(DSRequest.COMPRESSION_ZSTD)
 		var staging_mb: int = ctx.get_staging_buffer_size_mb()
 
 if Engine.has_singleton("DSProfiler"):
@@ -78,7 +79,8 @@ if Engine.has_singleton("DSTextureCache"):
 `DSContext.get_capability_report()` returns a `Dictionary` combining runtime, GPU, and loader telemetry:
 
 - **SDK vs. installed runtime**: `directstorage_version` (the SDK version the extension was built against) vs. `runtime_version`, `runtime_loaded`, and `runtime_capabilities` (the `dstoragecore.dll` actually present/loaded on Windows).
-- **GPU decompression**: `gpu_decompression_available`, `gpu_decompression_enabled`, `gpu_decompression_tier`, `gpu_decompression_queue_type` (`"compute"`, `"copy"`, or `"none"`), `gpu_decompression_optimized`, `gpu_decompression_shader_fallback`, and `cpu_decompression_fallback_available`.
+- **Canonical per-codec capabilities**: `codecs` is a `Dictionary` with `gdeflate` and `zstd` entries. Each entry carries `tier` (`0` unsupported/absent, `1` CPU fallback, `2` GPU shader fallback, `3` GPU optimized; capability only), `label` (`"NONE"`, `"CPU_FALLBACK"`, `"GPU_FALLBACK"`, `"GPU_OPTIMIZED"`), `gpu_available` (`tier >= 2`), `enabled` (per-codec GPU routing enabled by settings and backend state), `queue_type` (`"none"`, `"compute"`, or `"copy"`), and `backend`. `DSContext.get_compression_support_tier(DSRequest.CompressionFormat)` returns the same tier; `is_gpu_decompression_enabled_for(format)` returns the same per-codec enabled state. On `SoftwareFallback`, both tiers are `1` (`"CPU_FALLBACK"`) with `gpu_available` and `enabled` false.
+- **Legacy GPU decompression keys** (kept for compatibility): `gpu_decompression_available`, `gpu_decompression_enabled`, `gpu_decompression_tier` (legacy 0-2 GDeflate scale), `gpu_decompression_queue_type` (`"compute"`, `"copy"`, or `"none"`), `gpu_decompression_optimized`, `gpu_decompression_shader_fallback`, `cpu_decompression_fallback_available`, `zstd_support_tier` (legacy Zstd queue-family tier, `0` on `SoftwareFallback`), and `zstd_gpu_available` (`zstd_support_tier >= 2`). These legacy fields intentionally keep their old values and GDeflate-only / queue-family semantics; prefer `codecs` for new code.
 - **Adapter & backend**: `active_backend`, `adapter_name`, `adapter_vendor`, `dedicated_vram_mb`, `shared_system_mb`, `software_adapter`, `is_uma`, `is_cache_coherent_uma`, `integrated_gpu_guess`, `supported_destination_types`, and optional `destination_handoff` diagnostics when present.
 - **Loader outcome counters**: `loader_gpu_loads`, `loader_hits` (`loader_cache_hits` remains as an alias), `loader_double_loads`, and `loader_cpu_fallbacks`.
 
@@ -92,6 +94,7 @@ if Engine.has_singleton("DSTextureCache"):
 When you do not need the full capability report (which queries D3D12 adapter/compression state):
 
 - `get_init_status()` - returns `DSContext.InitStatus`: `INIT_STATUS_UNINITIALIZED` (`0`), `INIT_STATUS_DIRECTSTORAGE_D3D12` (`1`), `INIT_STATUS_SOFTWARE_FALLBACK` (`2`), or `INIT_STATUS_FAILED` (`3`).
+- `get_compression_support_tier(format)` and `is_gpu_decompression_enabled_for(format)` - unified per-codec capability tier (`0`-`3`) and per-codec GPU-routing gate for `DSRequest.COMPRESSION_GDEFLATE` and `DSRequest.COMPRESSION_ZSTD` across both backends. `DSRequest.COMPRESSION_NONE` and unknown formats return `0` / `false`.
 - `get_drive_info(path = "res://")`, `is_current_drive_supported()`, `is_path_supported(path)` - inspect Windows volume bus type, filesystem, and DirectStorage support for a path.
 - `get_gpu_adapter_info()`, `is_integrated_gpu()`, `is_uma()` - query D3D12 adapter identity and UMA/VRAM details.
 - `get_runtime_info()` - returns installed Windows DirectStorage runtime details (returns `{}` off Windows).
@@ -167,7 +170,7 @@ ctx.set_auto_tune_for_integrated_gpu(false)
 ctx.initialize_ds()
 ```
 
-Verify the resulting state with `ctx.get_init_status()` and `ctx.is_gpu_decompression_enabled()`.
+Verify the resulting state with `ctx.get_init_status()`, `ctx.is_gpu_decompression_enabled_for(DSRequest.COMPRESSION_GDEFLATE)`, and `ctx.is_gpu_decompression_enabled_for(DSRequest.COMPRESSION_ZSTD)` (the legacy `ctx.is_gpu_decompression_enabled()` remains GDeflate-only).
 
 ### Testing `.dspkg` Archives Without Exporting
 

@@ -122,6 +122,9 @@ public:
 	FallbackBackend();
 	~FallbackBackend() override;
 
+	int get_compression_support_tier(int p_format) const override;
+	String get_compression_queue_type(int p_format) const override;
+
 	bool is_available() const override;
 	String get_name() const override;
 

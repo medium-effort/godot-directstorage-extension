@@ -110,9 +110,13 @@ func test_set_vram_budget_mb_round_trips_through_the_cache() -> void:
 
 func test_get_capabilities_returns_a_stable_projection_in_headless() -> void:
 	var caps: Dictionary = DSGD.get_capabilities()
-	for key in ["backend", "gpu_decompression_enabled", "gpu_tier", "is_d3d12", "is_uma", "loader_gpu_loads", "loader_hits", "loader_cpu_fallbacks", "settings"]:
+	for key in ["backend", "codecs", "gpu_decompression_enabled", "gpu_tier", "zstd_gpu_available", "is_d3d12", "is_uma", "loader_gpu_loads", "loader_hits", "loader_cpu_fallbacks", "settings"]:
 		assert_true(caps.has(key), "capabilities include '%s'" % key)
-	assert_false(caps.has("zstd_tier"), "1.3-only Zstd fields are absent")
+	assert_true(caps["codecs"] is Dictionary, "codecs is a stable projection dictionary")
+	for codec_key in ["gdeflate", "zstd"]:
+		assert_true(caps["codecs"].has(codec_key), "codecs include '%s'" % codec_key)
+		assert_true(str(caps["codecs"][codec_key]) in ["NONE", "CPU_FALLBACK", "GPU_FALLBACK", "GPU_OPTIMIZED"], "codec tier is a known label")
+	assert_true(caps["zstd_gpu_available"] is bool, "zstd_gpu_available is a boolean")
 	assert_true(caps["settings"] is Dictionary, "settings is a read-only snapshot dictionary")
 	assert_true(caps["loader_hits"] is int, "loader_hits is an integer")
 	assert_false(str(caps["backend"]).is_empty(), "backend label is populated")

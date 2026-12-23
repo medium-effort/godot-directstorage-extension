@@ -675,3 +675,17 @@ GDEX_TEST_T(fallback_zstd, sync_submit_batch_reuses_file_handle_and_clears_cache
     GDEX_EXPECT_EQ(backend._get_cached_file_handle_count_for_testing(), static_cast<size_t>(0));
 #endif
 }
+
+// FallbackBackend reports CPU fallback for both codec execution tiers, zero for
+// NONE/unknown, and keeps no queue type.
+GDEX_TEST(fallback_backend, compression_tiers_are_cpu_fallback) {
+    godot::FallbackBackend backend;
+    GDEX_EXPECT_EQ(backend.get_compression_support_tier(godot::DSRequest::COMPRESSION_NONE), 0);
+    GDEX_EXPECT_EQ(backend.get_compression_support_tier(godot::DSRequest::COMPRESSION_GDEFLATE), 1);
+    GDEX_EXPECT_EQ(backend.get_compression_support_tier(godot::DSRequest::COMPRESSION_ZSTD), 1);
+    GDEX_EXPECT_EQ(backend.get_compression_support_tier(99), 0);
+    GDEX_EXPECT_STR_EQ(godot::String(backend.get_compression_queue_type(godot::DSRequest::COMPRESSION_GDEFLATE)), godot::String("none"));
+    GDEX_EXPECT_STR_EQ(godot::String(backend.get_compression_queue_type(godot::DSRequest::COMPRESSION_ZSTD)), godot::String("none"));
+    // Legacy queue-family tier remains 0 on fallback; canonical tier is 1.
+    GDEX_EXPECT_EQ(backend.get_zstd_support_tier(), 0);
+}

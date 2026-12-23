@@ -182,6 +182,8 @@ static func build_data(node: Node = null) -> Dictionary:
 		"cached_count": cached_count,
 		"max_entries": max_entries,
 	}
+	var codecs_variant: Variant = cap.get("codecs", {})
+	var codecs_summary: Dictionary = codecs_variant if codecs_variant is Dictionary else {}
 	var summary := {
 		"init_status": status,
 		"init_status_name": _init_status_name(status),
@@ -195,6 +197,7 @@ static func build_data(node: Node = null) -> Dictionary:
 		"runtime_loaded": bool(cap.get("runtime_loaded", false)),
 		"zstd_support_tier": int(cap.get("zstd_support_tier", 0)),
 		"zstd_gpu_available": bool(cap.get("zstd_gpu_available", false)),
+		"codecs": codecs_summary,
 		"prewarm_skipped_unsupported_codec": int(cap.get("prewarm_skipped_unsupported_codec", 0)),
 		"drive_name": str(drive.get("drive", "")),
 		"drive_bus": str(drive.get("bus_type", "unknown")),
@@ -367,6 +370,23 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			_add(lines, "cpu_decompression_fallback_available: %s" % str(report.get("cpu_decompression_fallback_available", false)))
 			_add(lines, "zstd_support_tier: %s" % str(report.get("zstd_support_tier", 0)))
 			_add(lines, "zstd_gpu_available: %s" % str(report.get("zstd_gpu_available", false)))
+			var codecs_report: Dictionary = {}
+			var codecs_report_variant: Variant = report.get("codecs", {})
+			if codecs_report_variant is Dictionary:
+				codecs_report = codecs_report_variant
+			for codec_key in ["gdeflate", "zstd"]:
+				var entry_variant: Variant = codecs_report.get(codec_key, {})
+				if entry_variant is Dictionary:
+					var entry: Dictionary = entry_variant
+					_add(lines, "codec.%s: tier=%s label=%s gpu_available=%s enabled=%s queue_type=%s backend=%s" % [
+						codec_key,
+						str(entry.get("tier", 0)),
+						str(entry.get("label", "NONE")),
+						str(entry.get("gpu_available", false)),
+						str(entry.get("enabled", false)),
+						str(entry.get("queue_type", "none")),
+						str(entry.get("backend", "None")),
+					])
 			_add(lines, "supported_destination_types: %s" % str(report.get("supported_destination_types", [])))
 			if report.has("destination_handoff"):
 				_add(lines, "destination_handoff: %s" % str(report.get("destination_handoff", {})))

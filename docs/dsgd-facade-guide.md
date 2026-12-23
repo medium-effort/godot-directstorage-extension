@@ -166,7 +166,7 @@ Set `DSMountOptions.warm_pso = true` to run this step automatically before `moun
 | `DSGD.set_vram_budget_mb(mb: int)` | Session-scoped cache byte cap in MiB (`0` disables the cap). Persistent equivalent: `dsgd_extension/texture_cache_max_vram_mb`. |
 | `DSGD.set_prefer_gpu(prefer_gpu: bool)` / `DSGD.get_prefer_gpu() -> bool` | Session-wide destination preference: GPU VRAM (`true`, default) or System RAM `ImageTexture` (`false`). `set_debug_prefer_gpu()` / `get_debug_prefer_gpu()` remain as aliases. |
 | `DSGD.supports_prefer_gpu() -> bool` | Returns `true` when the active native `DSTextureCache` binding supports the 4-argument `prefer_gpu` overload of `prewarm_gpu_async()`. |
-| `DSGD.get_capabilities() -> Dictionary` | Stable read-only snapshot for menus, crash reports, and boot validation: `backend`, `gpu_decompression_enabled`, `gpu_tier` (`GPU_OPTIMIZED`, `GPU_FALLBACK`, `CPU_FALLBACK`, or `NONE`), `is_d3d12`, `is_uma`, `loader_gpu_loads`, `loader_hits`, `loader_cpu_fallbacks`, and read-only `settings`. |
+| `DSGD.get_capabilities() -> Dictionary` | Stable read-only snapshot for menus, crash reports, and boot validation: `backend`, `codecs` (`gdeflate` and `zstd` labels: `GPU_OPTIMIZED`, `GPU_FALLBACK`, `CPU_FALLBACK`, or `NONE`), `zstd_gpu_available`, `is_d3d12`, `is_uma`, `loader_gpu_loads`, `loader_hits`, `loader_cpu_fallbacks`, and read-only `settings`. Legacy `gpu_tier` (deprecated in favor of `codecs["gdeflate"]`) and `gpu_decompression_enabled` keep their GDeflate-only values, including `gpu_tier == "NONE"` on `SoftwareFallback`. |
 
 ---
 

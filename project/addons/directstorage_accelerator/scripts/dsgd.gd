@@ -911,11 +911,18 @@ static func set_vram_budget_mb(mb: int) -> void:
 ## Returns a small, stable projection of capability and loader state suitable
 ## for menus, crash reports, and boot validation. This is deliberately not a
 ## raw dump of the native reports: keys are aligned with
-## [method DSDiagnosticsSnapshot.build_data], and [code]gpu_tier[/code] is one of
-## [code]GPU_OPTIMIZED[/code], [code]GPU_FALLBACK[/code], [code]CPU_FALLBACK[/code],
-## or [code]NONE[/code]. The nested [code]settings[/code] dictionary is a
-## read-only snapshot; this facade exposes no second setter surface. 1.3-only
-## fields such as a Zstd tier are intentionally absent.
+## [method DSDiagnosticsSnapshot.build_data]. [code]codecs[/code] reports each
+## codec's canonical execution tier as [code]"NONE"[/code],
+## [code]"CPU_FALLBACK"[/code], [code]"GPU_FALLBACK"[/code], or
+## [code]"GPU_OPTIMIZED"[/code] (projected from
+## [code]DSContext.get_capability_report()["codecs"][codec]["label"][/code]);
+## [code]zstd_gpu_available[/code] mirrors the canonical Zstd
+## [code]gpu_available[/code] flag. [code]gpu_tier[/code] remains as the legacy
+## GDeflate-only projection for backward compatibility (deprecated in favor of
+## [code]codecs["gdeflate"][/code]) and
+## [code]gpu_decompression_enabled[/code] remains the legacy GDeflate-only
+## boolean. The nested [code]settings[/code] dictionary is a read-only
+## snapshot; this facade exposes no second setter surface.
 static func get_capabilities() -> Dictionary:
 	var ctx: Object = _get_bound_singleton("DSContext")
 	var cap_variant: Variant = ctx.call("get_capability_report") if ctx != null else {}
@@ -936,12 +943,26 @@ static func get_capabilities() -> Dictionary:
 	elif bool(cap.get("cpu_decompression_fallback_available", false)):
 		gpu_tier = "CPU_FALLBACK"
 
+	var codecs_variant: Variant = cap.get("codecs", {})
+	var codecs_cap: Dictionary = codecs_variant if codecs_variant is Dictionary else {}
+	var codecs_out := {}
+	for codec_key in ["gdeflate", "zstd"]:
+		var entry_variant: Variant = codecs_cap.get(codec_key, {})
+		var entry: Dictionary = entry_variant if entry_variant is Dictionary else {}
+		codecs_out[codec_key] = str(entry.get("label", "NONE"))
+	var zstd_gpu_available := bool(cap.get("zstd_gpu_available", false))
+	var zstd_entry_variant: Variant = codecs_cap.get("zstd", {})
+	if zstd_entry_variant is Dictionary:
+		zstd_gpu_available = bool(zstd_entry_variant.get("gpu_available", false))
+
 	var fallbacks_variant: Variant = summary.get("cpu_fallbacks", cap.get("loader_cpu_fallbacks", {}))
 	var fallbacks: Dictionary = fallbacks_variant if fallbacks_variant is Dictionary else {}
 	return {
 		"backend": str(status.get("backend", cap.get("active_backend", "None"))),
+		"codecs": codecs_out,
 		"gpu_decompression_enabled": enabled,
 		"gpu_tier": gpu_tier,
+		"zstd_gpu_available": zstd_gpu_available,
 		"is_d3d12": bool(ctx.call("is_d3d12_backend")) if ctx != null else false,
 		"is_uma": bool(summary.get("is_uma", cap.get("is_uma", false))),
 		"loader_gpu_loads": int(summary.get("gpu_loads", cap.get("loader_gpu_loads", 0))),
