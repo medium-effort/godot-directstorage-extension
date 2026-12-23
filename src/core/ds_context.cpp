@@ -17,11 +17,17 @@
 #include "../integration/ds_stream_driver.h"
 #include "../integration/ds_texture_cache.h"
 #include "../platform/fallback/ds_fallback_backend.h"
+#include "../formats/dstex_format.h"
+#include "../compression/zstd_codec.h"
 #ifdef _WIN32
 #include "../platform/win32/ds_win32_backend.h"
 #endif
 
+#include <godot_cpp/classes/dir_access.hpp>
 #include <godot_cpp/classes/engine.hpp>
+#include <godot_cpp/classes/image.hpp>
+#include <godot_cpp/classes/rd_texture_format.hpp>
+#include <godot_cpp/classes/rd_texture_view.hpp>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rendering_device.hpp>
@@ -31,7 +37,10 @@
 #include <godot_cpp/variant/utility_functions.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <string>
+#include <thread>
 #include <type_traits>
 
 namespace godot {
@@ -1780,6 +1789,14 @@ bool DSContext::join_stream_tasks_locked() {
 void DSContext::shutdown_ds_locked() {
 	shut_down.store(true, std::memory_order_release);
 	init_status.store(INIT_STATUS_UNINITIALIZED, std::memory_order_release);
+	{
+		// Benchmark iterations run synchronously inside poll calls, so no
+		// leg can be in flight here; cancelling only drops temp fixtures.
+		std::lock_guard<std::mutex> bench_lock(codec_benchmark_mutex);
+		if (codec_benchmark_job.active) {
+			_codec_benchmark_finish_locked(true);
+		}
+	}
 	if (!initialized.load(std::memory_order_acquire)) {
 		return;
 	}
@@ -3053,6 +3070,870 @@ void DSContext::_debug_clear_autotune_adapter_for_testing() {
 }
 #endif
 
+// ---------------------------------------------------------------------------
+// Editor codec benchmark probe
+//
+// Measures decompression routes on generated .dstex fixtures (512x512 RGBA8,
+// one mip, blocky compressible pattern) without touching routing state,
+// DSTextureCache, ResourceCache, or ProjectSettings. Iterations run
+// synchronously inside poll_codec_benchmark(), one per call, so between
+// polls nothing is in flight: cancellation is immediate. Fixtures are
+// persisted under <target_dir>/bench_fixtures/v2 and reused across runs to
+// avoid paying post-write settle latency on every run; pass
+// clean_fixtures=true to delete them on completion.
+// ---------------------------------------------------------------------------
+
+static bool codec_benchmark_validate_fixture_file(const Ref<DSTex> &p_tex, const String &p_path, int p_codec,
+		int64_t p_expected_uncompressed, bool &r_zstd_validated, int64_t &r_mip_offset, int64_t &r_mip_size,
+		int64_t &r_mip_uncompressed, int64_t &r_file_size, std::vector<int64_t> &r_chunk_offsets,
+		std::vector<int64_t> &r_chunk_sizes, std::vector<int64_t> &r_chunk_uncompressed, String &r_note) {
+	static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
+	r_zstd_validated = false;
+	r_chunk_offsets.clear();
+	r_chunk_sizes.clear();
+	r_chunk_uncompressed.clear();
+	Dictionary header = p_tex->read_header(p_path);
+	if (header.is_empty()) {
+		r_note = "fixture header unreadable";
+		return false;
+	}
+	const int64_t stored_format = static_cast<int64_t>(header.get("compression_format", int64_t(-1)));
+	PackedInt64Array mip_offsets = header.get("mip_offsets", PackedInt64Array());
+	PackedInt32Array mip_sizes = header.get("mip_sizes", PackedInt32Array());
+	PackedInt32Array mip_uncompressed = header.get("mip_uncompressed_sizes", PackedInt32Array());
+	if (stored_format != p_codec || mip_offsets.is_empty() || mip_sizes.is_empty() || mip_uncompressed.is_empty()) {
+		// The writer stores incompressible payloads verbatim as NONE and
+		// template_release has no Zstd compressor; either way this leg
+		// would measure the wrong codec, so it is skipped honestly.
+		r_note = "fixture stored as format " + String::num_int64(stored_format) + ", not " + codec_names[p_codec];
+		return false;
+	}
+	const int64_t mip_uncomp = static_cast<int64_t>(mip_uncompressed[0]);
+	if (p_expected_uncompressed > 0 && mip_uncomp != p_expected_uncompressed) {
+		r_note = "fixture uncompressed size mismatch";
+		return false;
+	}
+	Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+	if (file.is_null()) {
+		r_note = "fixture reopen failed";
+		return false;
+	}
+	r_mip_offset = static_cast<int64_t>(mip_offsets[0]);
+	r_mip_size = static_cast<int64_t>(mip_sizes[0]);
+	r_mip_uncompressed = mip_uncomp;
+	r_file_size = static_cast<int64_t>(file->get_length());
+	{
+		const PackedInt64Array chunk_offsets = header.get("chunk_offsets", PackedInt64Array());
+		const PackedInt32Array chunk_sizes = header.get("chunk_compressed_sizes", PackedInt32Array());
+		const PackedInt32Array chunk_uncompressed = header.get("chunk_uncompressed_sizes", PackedInt32Array());
+		const PackedInt32Array chunk_counts = header.get("mip_chunk_counts", PackedInt32Array());
+		const int64_t chunk_count = !chunk_counts.is_empty() ? static_cast<int64_t>(chunk_counts[0]) : 0;
+		if (chunk_count > 1 && chunk_offsets.size() >= chunk_count && chunk_sizes.size() >= chunk_count && chunk_uncompressed.size() >= chunk_count) {
+			for (int64_t c = 0; c < chunk_count; c++) {
+				r_chunk_offsets.push_back(static_cast<int64_t>(chunk_offsets[c]));
+				r_chunk_sizes.push_back(static_cast<int64_t>(chunk_sizes[c]));
+				r_chunk_uncompressed.push_back(static_cast<int64_t>(chunk_uncompressed[c]));
+			}
+		}
+	}
+	if (r_mip_size <= 0 || r_mip_uncompressed <= 0 || r_file_size <= 0) {
+		r_note = "fixture payload sizes are zero";
+		file->close();
+		return false;
+	}
+	if (p_codec == static_cast<int>(DSRequest::COMPRESSION_ZSTD)) {
+		// Validate each Zstd frame once here (untimed setup) so benchmark
+		// requests can stamp prevalidated instead of paying a synchronous
+		// validate_file_frame() walk inside every enqueue_request().
+		bool ok = true;
+		String validation_error;
+		if (r_chunk_offsets.size() > 1) {
+			for (size_t c = 0; c < r_chunk_offsets.size() && ok; c++) {
+				ok = zstd_codec::validate_file_frame(file, static_cast<uint64_t>(r_chunk_offsets[c]),
+						static_cast<uint64_t>(r_chunk_sizes[c]), static_cast<uint64_t>(r_chunk_uncompressed[c]), &validation_error) == OK;
+			}
+		} else {
+			ok = zstd_codec::validate_file_frame(file, static_cast<uint64_t>(r_mip_offset),
+					static_cast<uint64_t>(r_mip_size), static_cast<uint64_t>(r_mip_uncompressed), &validation_error) == OK;
+		}
+		if (!ok) {
+			r_note = "fixture Zstd validation failed: " + validation_error;
+			file->close();
+			return false;
+		}
+		r_zstd_validated = true;
+	}
+	file->close();
+	return true;
+}
+
+static String codec_benchmark_normalize_target_dir(const String &p_raw) {
+	String dir = p_raw.strip_edges();
+	while (dir.length() > 1 &&
+			(dir.ends_with("/") || dir.ends_with("\\")) &&
+			!dir.ends_with("://") &&
+			!(dir.length() == 3 && dir[1] == ':' && (dir[2] == '/' || dir[2] == '\\'))) {
+		dir = dir.substr(0, dir.length() - 1);
+	}
+	return dir;
+}
+
+bool DSContext::_codec_benchmark_setup_fixtures(const PackedByteArray &p_payload, String &r_error, bool &r_any_created) {
+	r_any_created = false;
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	Ref<DSTex> tex;
+	tex.instantiate();
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
+	for (int codec = 0; codec < 3; codec++) {
+		CodecBenchmarkFixture &fx = job.fixtures[codec];
+		fx = CodecBenchmarkFixture();
+		if (job.temp_dir.is_empty()) {
+			fx.note = "benchmark temp directory unavailable";
+			continue;
+		}
+		String path = job.temp_dir + "/fixture_" + codec_names[codec] + ".dstex";
+		if (FileAccess::file_exists(path)) {
+			String reuse_note;
+			if (codec_benchmark_validate_fixture_file(tex, path, codec, static_cast<int64_t>(p_payload.size()),
+					fx.zstd_validated, fx.mip_offset, fx.mip_size, fx.mip_uncompressed, fx.file_size,
+					fx.chunk_offsets, fx.chunk_sizes, fx.chunk_uncompressed, reuse_note)) {
+				fx.path = path;
+				fx.available = true;
+				continue;
+			}
+			// Stale or mismatched fixture: remove before rewriting.
+			const String abs_file = ps != nullptr ? ps->globalize_path(path) : path;
+			const Error rm_err = DirAccess::remove_absolute(abs_file);
+			if (rm_err != OK) {
+				UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) +
+						"Codec benchmark could not remove stale fixture '" + path + "' (error " + String::num_int64(rm_err) + ").");
+			}
+		}
+		Error err = tex->write_to_file(path, p_payload, 512, 512, static_cast<int>(Image::FORMAT_RGBA8), 1, 3, false, false, 0, 0, 0, 0, codec);
+		r_any_created = true;
+		if (err != OK) {
+			fx.note = "fixture write failed (error " + String::num_int64(err) + ")";
+			continue;
+		}
+		if (codec_benchmark_validate_fixture_file(tex, path, codec, static_cast<int64_t>(p_payload.size()),
+				fx.zstd_validated, fx.mip_offset, fx.mip_size, fx.mip_uncompressed, fx.file_size,
+				fx.chunk_offsets, fx.chunk_sizes, fx.chunk_uncompressed, fx.note)) {
+			fx.path = path;
+			fx.available = true;
+		}
+	}
+	return true;
+}
+
+double DSContext::_codec_benchmark_settle_after_create() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (!is_d3d12_backend()) {
+		return 0.0;
+	}
+	const int probe_frames = std::max(1, std::min(8, job.payload_frames));
+	auto run_probe = [&]() -> double {
+		bool enqueued_any = false;
+		for (int codec = 0; codec < 3; codec++) {
+			const CodecBenchmarkFixture &fx = job.fixtures[codec];
+			if (!fx.available) {
+				continue;
+			}
+			for (int i = 0; i < probe_frames; i++) {
+				Ref<DSRequest> req;
+				req.instantiate();
+				req->set_file_path(fx.path);
+				req->set_offset(static_cast<uint64_t>(fx.mip_offset));
+				req->set_size(fx.mip_size);
+				req->set_uncompressed_size(fx.mip_size);
+				req->set_compression_format(DSRequest::COMPRESSION_NONE);
+				req->set_destination_type(DSRequest::DESTINATION_MEMORY);
+				req->set_destination_buffer(PackedByteArray());
+				req->set_priority(DSRequest::PRIORITY_NORMAL);
+				if (!enqueue_request(req)) {
+					break;
+				}
+				enqueued_any = true;
+			}
+		}
+		if (!enqueued_any) {
+			return 0.0;
+		}
+		const auto t0 = std::chrono::steady_clock::now();
+		flush_batch();
+		if (!is_batch_complete()) {
+			wait_for_completion(20000);
+		}
+		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		collect_completed_results();
+		return ms;
+	};
+
+	const auto settle_start = std::chrono::steady_clock::now();
+	double prev_ms = run_probe();
+	if (prev_ms <= 0.0) {
+		return 0.0;
+	}
+	for (int attempt = 0; attempt < 10; attempt++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(500));
+		const double cur_ms = run_probe();
+		const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settle_start).count();
+		if (elapsed_ms >= 2000.0 && cur_ms > 0.0 && prev_ms > 0.0 && cur_ms >= prev_ms * 0.85) {
+			break;
+		}
+		if (elapsed_ms >= 5000.0) {
+			break;
+		}
+		prev_ms = cur_ms;
+	}
+	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settle_start).count();
+}
+
+void DSContext::_codec_benchmark_cleanup_temp_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (job.temp_dir.is_empty()) {
+		return;
+	}
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	const String absolute_dir = ps != nullptr ? ps->globalize_path(job.temp_dir) : job.temp_dir;
+	if (job.clean_fixtures) {
+		Ref<DirAccess> dir = DirAccess::open(job.temp_dir);
+		if (dir.is_valid()) {
+			PackedStringArray files = dir->get_files();
+			for (int i = 0; i < files.size(); i++) {
+				const String file_path = absolute_dir.path_join(files[i]);
+				const Error rm_err = DirAccess::remove_absolute(file_path);
+				if (rm_err != OK) {
+					UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) +
+							"Codec benchmark could not remove temp file '" + file_path + "' (error " + String::num_int64(rm_err) + ").");
+				}
+			}
+		}
+		const Error dir_err = DirAccess::remove_absolute(absolute_dir);
+		if (dir_err != OK && DirAccess::dir_exists_absolute(absolute_dir)) {
+			UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) +
+					"Codec benchmark could not remove temp dir '" + absolute_dir + "' (error " + String::num_int64(dir_err) + ").");
+		}
+	}
+	job.temp_dir = String();
+}
+
+bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_elapsed_ms, String &r_error) {
+	r_elapsed_ms = 0.0;
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	const CodecBenchmarkFixture &fx = job.fixtures[p_format];
+	const int frames = job.payload_frames;
+	// Chunked fixtures (Zstd) submit one request per chunk; single-stream
+	// fixtures submit the whole mip entry once per frame.
+	const bool chunked = fx.chunk_offsets.size() > 1;
+	const size_t chunk_count = chunked ? fx.chunk_offsets.size() : 1;
+	auto chunk_field = [chunked](const std::vector<int64_t> &p_values, size_t p_index, int64_t p_fallback) -> int64_t {
+		return chunked ? p_values[p_index] : p_fallback;
+	};
+	// 512 RGBA8 rows at 2048 bytes each; chunk row bands derive from the
+	// chunk uncompressed sizes exactly as the loader's chunked GPU units do.
+	const int64_t rows_per_chunk = chunked ? std::max<int64_t>(1, fx.chunk_uncompressed[0] / 2048) : 512;
+
+	if (p_route == "software_fallback") {
+		// Isolated backend instance: the live DSContext backend is never
+		// touched. submit_async() + bounded wait keeps the measurement on
+		// the backend worker pool instead of this thread.
+		FallbackBackend *fallback = memnew(FallbackBackend);
+		if (!fallback->initialize()) {
+			memdelete(fallback);
+			r_error = "FallbackBackend initialize failed";
+			return false;
+		}
+		Vector<Ref<DSRequest>> requests;
+		bool enqueue_ok = true;
+		for (int frame = 0; frame < frames && enqueue_ok; frame++) {
+			for (size_t chunk = 0; chunk < chunk_count; chunk++) {
+				Ref<DSRequest> req;
+				req.instantiate();
+				req->set_file_path(fx.path);
+				req->set_offset(static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)));
+				req->set_size(chunk_field(fx.chunk_sizes, chunk, fx.mip_size));
+				req->set_uncompressed_size(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed));
+				req->set_compression_format(static_cast<DSRequest::CompressionFormat>(p_format));
+				req->set_destination_type(DSRequest::DESTINATION_MEMORY);
+				req->set_destination_buffer(PackedByteArray());
+				req->set_priority(DSRequest::PRIORITY_NORMAL);
+				if (!fallback->enqueue_request(req)) {
+					enqueue_ok = false;
+					r_error = req->get_error_message();
+					if (r_error.is_empty()) {
+						r_error = "FallbackBackend enqueue failed";
+					}
+					break;
+				}
+				requests.push_back(req);
+			}
+		}
+		// Timed region: backend execution only. Enqueue above and
+		// collect/shutdown below stay outside r_elapsed_ms.
+		const auto batch_start = std::chrono::steady_clock::now();
+		fallback->submit_async();
+		const auto deadline = batch_start + std::chrono::seconds(30);
+		while (!fallback->is_batch_complete() && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		r_elapsed_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
+		fallback->collect_completed_results();
+		bool all_done = enqueue_ok && fallback->is_batch_complete();
+		if (all_done) {
+			for (int i = 0; i < requests.size(); i++) {
+				if (requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
+					all_done = false;
+					if (r_error.is_empty()) {
+						r_error = requests[i]->get_error_message();
+					}
+					break;
+				}
+			}
+		}
+		fallback->shutdown();
+		memdelete(fallback);
+		if (!all_done && r_error.is_empty()) {
+			r_error = "SoftwareFallback leg did not complete";
+		}
+		return all_done;
+	}
+
+	RenderingDevice *rd = nullptr;
+	Vector<RID> textures;
+	if (p_route == "gpu") {
+		RenderingServer *rs = safe_get_rendering_server();
+		rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+		if (rd == nullptr) {
+			r_error = "RenderingDevice unavailable";
+			return false;
+		}
+		Ref<RDTextureFormat> texture_format;
+		texture_format.instantiate();
+		texture_format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+		texture_format->set_width(512);
+		texture_format->set_height(512);
+		texture_format->set_mipmaps(1);
+		texture_format->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+		Ref<RDTextureView> texture_view;
+		texture_view.instantiate();
+		for (int i = 0; i < frames; i++) {
+			RID tex = rd->texture_create(texture_format, texture_view, TypedArray<PackedByteArray>());
+			if (!tex.is_valid()) {
+				for (int t = 0; t < textures.size(); t++) {
+					rd->free_rid(textures[t]);
+				}
+				r_error = "GPU texture creation failed";
+				return false;
+			}
+			textures.push_back(tex);
+		}
+	}
+
+	// One backend batch slot admits at most per_slot_request_ceiling()
+	// requests (half the queue capacity, minus signal/event). Thorough
+	// Zstd stages 256 requests, so enqueue/flush/wait must interleave in
+	// sub-batches instead of staging everything into a single batch.
+	const size_t max_requests_per_batch =
+			std::max<size_t>(1, dsgd_budget::per_slot_request_ceiling(get_queue_capacity()));
+	Vector<Ref<DSRequest>> batch_requests;
+	bool enqueue_ok = true;
+	bool any_request_failed = false;
+	bool all_drained = true;
+	bool stop_enqueue = false;
+	auto flush_sub_batch = [&]() {
+		// Timed region: flush through fence wait only. flush_batch() harvests
+		// the prior sub-batch on entry inside this window; that cost is
+		// negligible next to execution and unavoidable without weakening
+		// the slot-reclaim contract.
+		const auto batch_start = std::chrono::steady_clock::now();
+		flush_batch();
+		const bool drained = is_batch_complete() || wait_for_completion(20000);
+		r_elapsed_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
+		if (!drained) {
+			all_drained = false;
+		} else {
+			for (int i = 0; i < batch_requests.size(); i++) {
+				if (batch_requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
+					any_request_failed = true;
+					if (r_error.is_empty()) {
+						r_error = batch_requests[i]->get_error_message();
+						if (r_error.is_empty()) {
+							r_error = "request finished with status " + String::num_int64(static_cast<int64_t>(batch_requests[i]->get_status()));
+						}
+					}
+					break;
+				}
+			}
+		}
+		collect_completed_results();
+		batch_requests.clear();
+		return drained;
+	};
+	for (int frame = 0; frame < frames && !stop_enqueue; frame++) {
+		for (size_t chunk = 0; chunk < chunk_count && !stop_enqueue; chunk++) {
+			Ref<DSRequest> req;
+			req.instantiate();
+			req->set_file_path(fx.path);
+			if (p_route == "gpu" && !chunked) {
+				req->set_size(fx.file_size);
+				req->set_uncompressed_size(fx.mip_uncompressed);
+				req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
+				req->set_destination_resource(textures[frame]);
+				req->set_first_subresource(0);
+				req->set_subresource_count(1);
+			} else if (p_route == "gpu") {
+				// Chunked GPU upload, mirroring the loader: one request per
+				// chunk with a texture row region and no mip passthrough.
+				req->set_offset(static_cast<uint64_t>(fx.chunk_offsets[chunk]));
+				req->set_size(fx.chunk_sizes[chunk]);
+				req->set_uncompressed_size(fx.chunk_uncompressed[chunk]);
+				req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
+				req->set_destination_resource(textures[frame]);
+				req->set_first_subresource(0);
+				req->set_subresource_count(1);
+				const int64_t top = static_cast<int64_t>(chunk) * rows_per_chunk;
+				const int64_t bottom = std::min<int64_t>(512, top + rows_per_chunk);
+				req->set_texture_region(static_cast<uint32_t>(top), static_cast<uint32_t>(bottom));
+			} else {
+				req->set_offset(static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)));
+				req->set_size(chunk_field(fx.chunk_sizes, chunk, fx.mip_size));
+				req->set_uncompressed_size(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed));
+				req->set_destination_type(DSRequest::DESTINATION_MEMORY);
+				req->set_destination_buffer(PackedByteArray());
+			}
+			req->set_compression_format(static_cast<DSRequest::CompressionFormat>(p_format));
+			req->set_priority(DSRequest::PRIORITY_NORMAL);
+			// Zstd fixtures were frame-validated once at setup; stamp the
+			// exact per-chunk (or single-mip RAM) tuple so Win32 enqueue
+			// skips its synchronous validate_file_frame() walk. The GPU
+			// non-chunked branch is exempt: it never reaches that gate (no
+			// row region) and its size is the whole file, not the mip stream.
+			if (p_format == static_cast<int>(DSRequest::COMPRESSION_ZSTD) && fx.zstd_validated && !(p_route == "gpu" && !chunked)) {
+				req->set_zstd_stream_prevalidated(fx.path,
+						static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)),
+						static_cast<uint32_t>(chunk_field(fx.chunk_sizes, chunk, fx.mip_size)),
+						static_cast<uint32_t>(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed)));
+			}
+			if (!enqueue_request(req)) {
+				enqueue_ok = false;
+				stop_enqueue = true;
+				r_error = req->get_error_message();
+				if (r_error.is_empty()) {
+					r_error = "enqueue_request failed";
+				}
+				break;
+			}
+			batch_requests.push_back(req);
+			if (static_cast<size_t>(batch_requests.size()) >= max_requests_per_batch) {
+				if (!flush_sub_batch()) {
+					// DMA may still own the GPU probe textures; stop here
+					// and let the drain guard below leak them deliberately.
+					stop_enqueue = true;
+				}
+			}
+		}
+	}
+
+	if (!batch_requests.is_empty()) {
+		flush_sub_batch();
+	}
+	const bool all_done = enqueue_ok && all_drained && !any_request_failed;
+	if (p_route == "gpu") {
+		if (all_drained) {
+			for (int i = 0; i < textures.size(); i++) {
+				rd->free_rid(textures[i]);
+			}
+		} else {
+			// DMA may still own these textures. Prefer the deliberate leak
+			// over freeing a RID under an in-flight fence.
+			UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark GPU leg did not drain; leaking probe textures deliberately.");
+		}
+	}
+	collect_completed_results();
+	if (!all_done && r_error.is_empty()) {
+		r_error = all_drained ? "leg did not complete" : "leg timed out waiting for completion";
+	}
+	return all_done;
+}
+
+Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) const {
+	const CodecBenchmarkJob &job = codec_benchmark_job;
+	Dictionary out;
+	out["job_id"] = job.id;
+	out["status"] = p_status;
+	out["fingerprint"] = job.fingerprint;
+	out["warnings"] = job.warnings;
+	out["payload_frames"] = static_cast<int64_t>(job.payload_frames);
+	out["iterations"] = static_cast<int64_t>(job.iterations);
+	out["temp_dir"] = job.temp_dir;
+
+	Array legs_out;
+	int64_t total_units = 0;
+	int64_t done_units = 0;
+	for (int li = 0; li < job.legs.size(); li++) {
+		Dictionary leg = job.legs[li];
+		const int format = static_cast<int>(static_cast<int64_t>(leg.get("format", int64_t(0))));
+		const String status = String(leg.get("status", "pending"));
+		const String route = String(leg.get("route", ""));
+		Array times = leg.get("times_ms", Array());
+		std::vector<double> sorted;
+		for (int i = 0; i < times.size(); i++) {
+			sorted.push_back(static_cast<double>(times[i]));
+		}
+		std::sort(sorted.begin(), sorted.end());
+		double median_ms = 0.0;
+		double min_ms = 0.0;
+		double max_ms = 0.0;
+		if (!sorted.empty()) {
+			median_ms = sorted[sorted.size() / 2];
+			min_ms = sorted.front();
+			max_ms = sorted.back();
+		}
+		const CodecBenchmarkFixture &fx = job.fixtures[format];
+		const int64_t payload_bytes = static_cast<int64_t>(job.payload_frames) * fx.mip_uncompressed;
+		const int64_t compressed_bytes = static_cast<int64_t>(job.payload_frames) * fx.mip_size;
+		double throughput = 0.0;
+		if (median_ms > 0.0 && payload_bytes > 0) {
+			throughput = (static_cast<double>(payload_bytes) / 1048576.0) / (median_ms / 1000.0);
+		}
+		Dictionary entry;
+		entry["codec"] = leg.get("codec", String());
+		entry["route"] = route;
+		entry["tier"] = route == "software_fallback" ? int64_t(1) : static_cast<int64_t>(get_compression_support_tier(format));
+		entry["status"] = status;
+		entry["error"] = leg.get("error", String());
+		entry["iterations_done"] = leg.get("iterations_done", int64_t(0));
+		entry["median_ms"] = median_ms;
+		entry["min_ms"] = min_ms;
+		entry["max_ms"] = max_ms;
+		entry["payload_bytes"] = payload_bytes;
+		entry["compressed_bytes"] = compressed_bytes;
+		entry["throughput_mibps"] = throughput;
+		legs_out.push_back(entry);
+		total_units += job.iterations;
+		if (status == "done" || status == "skipped" || status == "failed") {
+			done_units += job.iterations;
+		} else {
+			done_units += static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
+		}
+	}
+	out["legs"] = legs_out;
+	out["progress"] = total_units > 0 ? static_cast<double>(done_units) / static_cast<double>(total_units) : 1.0;
+
+	String current_leg;
+	if (p_status == "running" && job.leg_index >= 0 && job.leg_index < job.legs.size()) {
+		Dictionary leg = job.legs[job.leg_index];
+		current_leg = String(leg.get("codec", String())) + "/" + String(leg.get("route", String())) + " iteration " +
+				String::num_int64(static_cast<int64_t>(leg.get("iterations_done", int64_t(0))) + 1) + "/" + String::num_int64(job.iterations);
+	}
+	out["current_leg"] = current_leg;
+
+	Dictionary recommendations;
+	if (p_status == "done") {
+		static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
+		for (int codec = 0; codec < 3; codec++) {
+			double gpu_ms = 0.0;
+			double ram_ms = 0.0;
+			for (int li = 0; li < legs_out.size(); li++) {
+				Dictionary entry = legs_out[li];
+				if (String(entry.get("codec", String())) != codec_names[codec]) {
+					continue;
+				}
+				if (String(entry.get("status", String())) != "done") {
+					continue;
+				}
+				if (String(entry.get("route", String())) == "gpu") {
+					gpu_ms = static_cast<double>(entry.get("median_ms", 0.0));
+				} else if (String(entry.get("route", String())) == "ram") {
+					ram_ms = static_cast<double>(entry.get("median_ms", 0.0));
+				}
+			}
+			Dictionary rec;
+			if (gpu_ms > 0.0 && ram_ms > 0.0) {
+				const bool gpu_wins = gpu_ms < ram_ms;
+				const double ratio = gpu_wins ? ram_ms / gpu_ms : gpu_ms / ram_ms;
+				rec["route"] = gpu_wins ? "gpu" : "ram";
+				rec["speedup_ratio"] = ratio;
+				rec["margin_met"] = ratio >= 1.15;
+			} else {
+				rec["route"] = "unavailable";
+				rec["speedup_ratio"] = 0.0;
+				rec["margin_met"] = false;
+			}
+			recommendations[codec_names[codec]] = rec;
+		}
+	}
+	out["recommendations"] = recommendations;
+	return out;
+}
+
+void DSContext::_codec_benchmark_finish_locked(bool p_cancelled) {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	job.cancelled = p_cancelled;
+	job.finished = true;
+	job.active = false;
+	_codec_benchmark_cleanup_temp_locked();
+}
+
+int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
+	std::lock_guard<std::mutex> lock(codec_benchmark_mutex);
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (job.active) {
+		return 0;
+	}
+	if (!is_initialized()) {
+		initialize_ds();
+	}
+	if (!is_initialized()) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark unavailable: DSContext is not initialized.");
+		return 0;
+	}
+	if (has_stream_pending() || !is_batch_complete()) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark refused while streaming/prewarm work is in flight.");
+		return 0;
+	}
+
+	String target_dir = "res://.godot/dsgd";
+	if (p_options.has("target_dir")) {
+		target_dir = String(p_options["target_dir"]);
+	}
+	target_dir = codec_benchmark_normalize_target_dir(target_dir);
+	if (target_dir.is_empty()) {
+		target_dir = "res://.godot/dsgd";
+	}
+	int64_t payload_mb = 16;
+	if (p_options.has("payload_mb")) {
+		payload_mb = static_cast<int64_t>(p_options["payload_mb"]);
+	}
+	payload_mb = std::clamp<int64_t>(payload_mb, 1, 64);
+	int64_t iterations = 3;
+	if (p_options.has("iterations")) {
+		iterations = static_cast<int64_t>(p_options["iterations"]);
+	}
+	iterations = std::clamp<int64_t>(iterations, 1, 5);
+	bool include_fallback = false;
+	if (p_options.has("include_fallback")) {
+		include_fallback = static_cast<bool>(p_options["include_fallback"]);
+	}
+	bool clean_fixtures = false;
+	if (p_options.has("clean_fixtures")) {
+		clean_fixtures = static_cast<bool>(p_options["clean_fixtures"]);
+	}
+	Array codec_filter;
+	if (p_options.has("codecs")) {
+		codec_filter = p_options["codecs"];
+	}
+
+	const String sep = (target_dir.ends_with("/") || target_dir.ends_with("\\")) ? String() : String("/");
+	job = CodecBenchmarkJob();
+	job.id = next_codec_benchmark_job_id++;
+	job.payload_frames = static_cast<int>(payload_mb);
+	job.iterations = static_cast<int>(iterations);
+	job.include_fallback = include_fallback;
+	job.clean_fixtures = clean_fixtures;
+	job.temp_dir = target_dir + sep + "bench_fixtures" + sep + "v2";
+
+	ProjectSettings *ps = ProjectSettings::get_singleton();
+	const String absolute_dir = ps != nullptr ? ps->globalize_path(job.temp_dir) : job.temp_dir;
+	if (DirAccess::make_dir_recursive_absolute(absolute_dir) != OK) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark could not create temp dir: " + job.temp_dir);
+		job = CodecBenchmarkJob();
+		return 0;
+	}
+
+	// Smooth 2D wave gradients plus fine 2x2 hashed detail: matches real
+	// game texture compressibility (~2.0x) with GDeflate and Zstd close
+	// together at importer default level 3 (GDeflate ~1.95x, Zstd ~2.01x).
+	PackedByteArray payload;
+	payload.resize(512 * 512 * 4);
+	uint8_t *dst = payload.ptrw();
+	for (int y = 0; y < 512; y++) {
+		for (int x = 0; x < 512; x++) {
+			const int wave_x = static_cast<int>(128.0 + 96.0 * std::sin(static_cast<double>(x) * 0.049) * std::cos(static_cast<double>(y) * 0.031));
+			const int wave_y = static_cast<int>(128.0 + 96.0 * std::cos(static_cast<double>(x) * 0.027 + static_cast<double>(y) * 0.053));
+			uint32_t detail = static_cast<uint32_t>(x >> 1) * 374761393u + static_cast<uint32_t>(y >> 1) * 668265263u;
+			detail ^= detail >> 13;
+			detail *= 1274126177u;
+			detail ^= detail >> 16;
+			const size_t offset = (static_cast<size_t>(y) * 512 + static_cast<size_t>(x)) * 4;
+			dst[offset] = static_cast<uint8_t>((wave_x & 0xF8) + static_cast<int>(detail & 0x0Fu));
+			dst[offset + 1] = static_cast<uint8_t>((wave_y & 0xF8) + static_cast<int>((detail >> 8) & 0x0Fu));
+			dst[offset + 2] = static_cast<uint8_t>((((wave_x + wave_y) >> 1) & 0xF8) + static_cast<int>((detail >> 16) & 0x0Fu));
+			dst[offset + 3] = 255;
+		}
+	}
+	String fixture_error;
+	bool any_created = false;
+	_codec_benchmark_setup_fixtures(payload, fixture_error, any_created);
+	job.fixtures_reused = !any_created;
+	if (any_created) {
+		job.fixture_settle_ms = _codec_benchmark_settle_after_create();
+	}
+
+	RenderingDevice *bench_rd = nullptr;
+	{
+		RenderingServer *rs = safe_get_rendering_server();
+		bench_rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+	}
+	const bool is_d3d12 = is_d3d12_backend();
+	const String active_name = get_active_backend_name();
+
+	job.warnings.push_back("warm_cache_probe");
+	if (bench_rd == nullptr) {
+		job.warnings.push_back("no_rendering_device");
+	}
+
+	static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
+	for (int codec = 0; codec < 3; codec++) {
+		if (!codec_filter.is_empty()) {
+			bool wanted = false;
+			for (int i = 0; i < codec_filter.size(); i++) {
+				if (String(codec_filter[i]) == codec_names[codec]) {
+					wanted = true;
+					break;
+				}
+			}
+			if (!wanted) {
+				continue;
+			}
+		}
+		const char *routes[3] = { "gpu", "ram", "software_fallback" };
+		const int route_count = include_fallback ? 3 : 2;
+		for (int r = 0; r < route_count; r++) {
+			CodecBenchmarkLegState leg;
+			leg.codec = codec_names[codec];
+			leg.route = routes[r];
+			leg.format = codec;
+			if (!job.fixtures[codec].available) {
+				leg.status = "skipped";
+				leg.error = job.fixtures[codec].note;
+			} else if (String(routes[r]) == "gpu" && !is_d3d12) {
+				leg.status = "skipped";
+				leg.error = "GPU route requires the D3D12 backend";
+			} else if (String(routes[r]) == "gpu" && bench_rd == nullptr) {
+				leg.status = "skipped";
+				leg.error = "RenderingDevice unavailable";
+			} else if (String(routes[r]) == "software_fallback" && active_name == "SoftwareFallback") {
+				leg.status = "skipped";
+				leg.error = "active backend is already SoftwareFallback (see the ram leg)";
+			} else if (String(routes[r]) == "software_fallback" && codec == static_cast<int>(DSRequest::COMPRESSION_NONE)) {
+				leg.status = "skipped";
+				leg.error = "Unmeasurable: buffered OS page-cache read (measures RAM memcpy, not disk)";
+			}
+			Dictionary leg_dict;
+			leg_dict["codec"] = leg.codec;
+			leg_dict["route"] = leg.route;
+			leg_dict["format"] = static_cast<int64_t>(leg.format);
+			leg_dict["iterations_done"] = int64_t(0);
+			leg_dict["times_ms"] = leg.times_ms;
+			leg_dict["status"] = leg.status;
+			leg_dict["error"] = leg.error;
+			job.legs.push_back(leg_dict);
+		}
+	}
+	job.leg_index = 0;
+
+	Dictionary capability = get_capability_report();
+	Dictionary fingerprint;
+	fingerprint["active_backend"] = active_name;
+	fingerprint["runtime_version"] = capability.get("runtime_version", "Unavailable");
+	fingerprint["adapter_name"] = capability.get("adapter_name", "unknown");
+	fingerprint["dedicated_vram_mb"] = capability.get("dedicated_vram_mb", int64_t(0));
+	fingerprint["is_uma"] = capability.get("is_uma", false);
+	fingerprint["gdeflate_tier"] = static_cast<int64_t>(get_compression_support_tier(DSRequest::COMPRESSION_GDEFLATE));
+	fingerprint["zstd_tier"] = static_cast<int64_t>(get_compression_support_tier(DSRequest::COMPRESSION_ZSTD));
+	OS *os = OS::get_singleton();
+	fingerprint["cpu_name"] = os != nullptr ? os->get_processor_name() : String();
+	fingerprint["cpu_count"] = os != nullptr ? static_cast<int64_t>(os->get_processor_count()) : int64_t(0);
+	fingerprint["target_dir"] = target_dir;
+	fingerprint["drive"] = get_drive_info(target_dir);
+	fingerprint["payload_mb"] = payload_mb;
+	fingerprint["iterations"] = iterations;
+	fingerprint["fixtures_reused"] = job.fixtures_reused;
+	fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+	job.fingerprint = fingerprint;
+	job.active = true;
+	job.finished = false;
+	job.cancelled = false;
+	return job.id;
+}
+
+Dictionary DSContext::poll_codec_benchmark(int64_t p_job_id) {
+	std::lock_guard<std::mutex> lock(codec_benchmark_mutex);
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (job.id != p_job_id || (!job.active && !job.finished)) {
+		Dictionary unknown;
+		unknown["job_id"] = p_job_id;
+		unknown["status"] = "unknown";
+		unknown["legs"] = Array();
+		unknown["warnings"] = Array();
+		unknown["recommendations"] = Dictionary();
+		unknown["progress"] = 0.0;
+		unknown["current_leg"] = String();
+		return unknown;
+	}
+	if (job.finished) {
+		return _codec_benchmark_snapshot_locked(job.cancelled ? "cancelled" : "done");
+	}
+
+	while (job.leg_index >= 0 && job.leg_index < job.legs.size()) {
+		Dictionary leg = job.legs[job.leg_index];
+		const String status = String(leg.get("status", "pending"));
+		if (status == "skipped" || status == "failed") {
+			job.leg_index++;
+			continue;
+		}
+		const int64_t iterations_done = static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
+		if (iterations_done >= job.iterations) {
+			leg["status"] = "done";
+			job.legs[job.leg_index] = leg;
+			job.leg_index++;
+			continue;
+		}
+		const String route = String(leg.get("route", "ram"));
+		const int format = static_cast<int>(static_cast<int64_t>(leg.get("format", int64_t(0))));
+		String error;
+		// Elapsed time comes from inside the iteration (flush-to-completion
+		// only); texture create/free, enqueue, and collect stay untimed.
+		double elapsed_ms = 0.0;
+		const bool ok = _codec_benchmark_run_iteration(route, format, elapsed_ms, error);
+		if (ok) {
+			Array times = leg.get("times_ms", Array());
+			times.push_back(elapsed_ms);
+			leg["times_ms"] = times;
+			leg["iterations_done"] = iterations_done + 1;
+			leg["status"] = iterations_done + 1 >= job.iterations ? "done" : "running";
+			job.legs[job.leg_index] = leg;
+			if (iterations_done + 1 >= job.iterations) {
+				job.leg_index++;
+				continue;
+			}
+		} else {
+			leg["status"] = "failed";
+			leg["error"] = error;
+			job.legs[job.leg_index] = leg;
+			job.leg_index++;
+			continue;
+		}
+		break;
+	}
+	if (job.leg_index >= job.legs.size()) {
+		_codec_benchmark_finish_locked(false);
+		return _codec_benchmark_snapshot_locked("done");
+	}
+	return _codec_benchmark_snapshot_locked("running");
+}
+
+void DSContext::cancel_codec_benchmark(int64_t p_job_id) {
+	std::lock_guard<std::mutex> lock(codec_benchmark_mutex);
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (job.id != p_job_id || !job.active) {
+		return;
+	}
+	_codec_benchmark_finish_locked(true);
+}
+
 void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_supported"), &DSContext::is_supported);
 	ClassDB::bind_method(D_METHOD("is_d3d12_backend"), &DSContext::is_d3d12_backend);
@@ -3074,6 +3955,9 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_integrated_gpu"), &DSContext::is_integrated_gpu);
 	ClassDB::bind_method(D_METHOD("is_uma"), &DSContext::is_uma);
 	ClassDB::bind_method(D_METHOD("get_capability_report"), &DSContext::get_capability_report);
+	ClassDB::bind_method(D_METHOD("start_codec_benchmark", "options"), &DSContext::start_codec_benchmark, DEFVAL(Dictionary()));
+	ClassDB::bind_method(D_METHOD("poll_codec_benchmark", "job_id"), &DSContext::poll_codec_benchmark);
+	ClassDB::bind_method(D_METHOD("cancel_codec_benchmark", "job_id"), &DSContext::cancel_codec_benchmark);
 	ClassDB::bind_method(D_METHOD("get_startup_timings"), &DSContext::get_startup_timings);
 	ClassDB::bind_method(D_METHOD("get_runtime_info"), &DSContext::get_runtime_info);
 	ClassDB::bind_method(D_METHOD("is_current_drive_supported"), &DSContext::is_current_drive_supported);

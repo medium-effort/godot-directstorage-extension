@@ -174,6 +174,69 @@ private:
 	std::atomic<bool> backend_gpu_decompression_locked_off{ false };
 
 	PlatformBackend *active_backend = nullptr;
+	// Editor codec benchmark job state (see start_codec_benchmark()). One
+	// job at a time; iterations run synchronously inside
+	// poll_codec_benchmark(), so between polls nothing is in flight and
+	// cancellation plus temp cleanup are immediate. Guarded by
+	// codec_benchmark_mutex; never held across a backend wait by shutdown
+	// paths other than the brief temp cleanup in shutdown_ds_locked().
+	struct CodecBenchmarkFixture {
+		String path;
+		int64_t mip_offset = 0;
+		int64_t mip_size = 0;
+		int64_t mip_uncompressed = 0;
+		int64_t file_size = 0;
+		bool available = false;
+		// True only after every Zstd frame in this fixture passed
+		// validate_file_frame() at setup; lets benchmark requests stamp
+		// set_zstd_stream_prevalidated() instead of re-validating per enqueue.
+		bool zstd_validated = false;
+		String note;
+		// Per-chunk payload table from the DSTex header. Zstd fixtures are
+		// always written as several independent ~256 KiB frames, so RAM and
+		// GPU legs must submit one request per chunk (the loader's chunked
+		// GPU path does the same with texture row regions). Empty for
+		// single-stream fixtures, which use the mip entry directly.
+		std::vector<int64_t> chunk_offsets;
+		std::vector<int64_t> chunk_sizes;
+		std::vector<int64_t> chunk_uncompressed;
+	};
+	struct CodecBenchmarkLegState {
+		String codec;
+		String route;
+		int format = 0;
+		int iterations_done = 0;
+		Array times_ms;
+		String status = "pending";
+		String error;
+	};
+	struct CodecBenchmarkJob {
+		bool active = false;
+		bool finished = false;
+		bool cancelled = false;
+		int64_t id = 0;
+		int payload_frames = 16;
+		int iterations = 3;
+		bool include_fallback = false;
+		bool clean_fixtures = false;
+		bool fixtures_reused = false;
+		double fixture_settle_ms = 0.0;
+		String temp_dir;
+		Dictionary fingerprint;
+		Array warnings;
+		Array legs;
+		CodecBenchmarkFixture fixtures[3];
+		int leg_index = 0;
+	};
+	CodecBenchmarkJob codec_benchmark_job;
+	int64_t next_codec_benchmark_job_id = 1;
+	mutable std::mutex codec_benchmark_mutex;
+	bool _codec_benchmark_setup_fixtures(const PackedByteArray &p_payload, String &r_error, bool &r_any_created);
+	double _codec_benchmark_settle_after_create();
+	bool _codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_elapsed_ms, String &r_error);
+	void _codec_benchmark_cleanup_temp_locked();
+	Dictionary _codec_benchmark_snapshot_locked(const String &p_status) const;
+	void _codec_benchmark_finish_locked(bool p_cancelled);
 	// Owned stream coordinator. Raw pointer keeps this header free of the
 	// complete DSStreamDriver type; join_stream_tasks_locked() is the sole
 	// deleter and runs with stream_tick_mutex and init_mutex held.
@@ -469,6 +532,16 @@ public:
 	// reports UMA == TRUE (shared system memory architecture).
 	bool is_uma() const;
 	Dictionary get_capability_report() const;
+	// Editor benchmark probe: measures codec decompression routes (GPU
+	// texture vs DirectStorage RAM/CPU vs an isolated SoftwareFallback) on
+	// generated .dstex fixtures without touching routing, caches, or
+	// ProjectSettings. One job at a time; poll_codec_benchmark() advances
+	// one leg iteration per call and is meant to be driven from an editor
+	// _process loop. Returns a job id > 0, or 0 when unavailable or busy
+	// (another job running, or stream/prewarm work in flight).
+	int64_t start_codec_benchmark(const Dictionary &p_options = Dictionary());
+	Dictionary poll_codec_benchmark(int64_t p_job_id);
+	void cancel_codec_benchmark(int64_t p_job_id);
 	// Per-stage microseconds recorded by the most recent initialize_ds_locked()
 	// call (all values int64; total/settings/adapter_autotune/vram_guard/
 	// win32_attempt/win32_cleanup/publish/fallback plus succeeded bool). When

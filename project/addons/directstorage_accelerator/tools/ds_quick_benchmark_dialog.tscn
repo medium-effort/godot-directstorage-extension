@@ -1,0 +1,1012 @@
+[gd_scene format=4]
+
+[ext_resource type="Script" uid="uid://clqhbju03f3tq" path="res://addons/directstorage_accelerator/tools/ds_quick_benchmark_dialog.gd" id="1_quickbench"]
+
+[sub_resource type="StyleBoxFlat" id="StyleChip"]
+content_margin_left = 10.0
+content_margin_top = 5.0
+content_margin_right = 10.0
+content_margin_bottom = 5.0
+bg_color = Color(0.14, 0.15, 0.18, 0.96)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.30, 0.34, 0.40, 0.9)
+corner_radius_top_left = 5
+corner_radius_top_right = 5
+corner_radius_bottom_right = 5
+corner_radius_bottom_left = 5
+
+[sub_resource type="StyleBoxFlat" id="StyleDriveChip"]
+content_margin_left = 8.0
+content_margin_top = 4.0
+content_margin_right = 8.0
+content_margin_bottom = 4.0
+bg_color = Color(0.13, 0.15, 0.19, 0.95)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.34, 0.40, 0.48, 0.9)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleCard"]
+content_margin_left = 10.0
+content_margin_top = 7.0
+content_margin_right = 10.0
+content_margin_bottom = 7.0
+bg_color = Color(0.12, 0.13, 0.15, 0.96)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.22, 0.25, 0.30, 0.85)
+corner_radius_top_left = 6
+corner_radius_top_right = 6
+corner_radius_bottom_right = 6
+corner_radius_bottom_left = 6
+
+[sub_resource type="StyleBoxFlat" id="StyleBanner"]
+content_margin_left = 10.0
+content_margin_top = 6.0
+content_margin_right = 10.0
+content_margin_bottom = 6.0
+bg_color = Color(0.20, 0.16, 0.09, 0.95)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.92, 0.68, 0.24, 0.95)
+corner_radius_top_left = 5
+corner_radius_top_right = 5
+corner_radius_bottom_right = 5
+corner_radius_bottom_left = 5
+
+[sub_resource type="StyleBoxFlat" id="StyleBarBg"]
+bg_color = Color(0.08, 0.09, 0.11, 0.95)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_right = 3
+corner_radius_bottom_left = 3
+
+[sub_resource type="StyleBoxFlat" id="StyleBarFillGpu"]
+bg_color = Color(0.32, 0.60, 0.94, 0.95)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_right = 3
+corner_radius_bottom_left = 3
+
+[sub_resource type="StyleBoxFlat" id="StyleBarFillRam"]
+bg_color = Color(0.34, 0.78, 0.56, 0.95)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_right = 3
+corner_radius_bottom_left = 3
+
+[sub_resource type="StyleBoxFlat" id="StyleBarFillFb"]
+bg_color = Color(0.62, 0.66, 0.74, 0.9)
+corner_radius_top_left = 3
+corner_radius_top_right = 3
+corner_radius_bottom_right = 3
+corner_radius_bottom_left = 3
+
+[sub_resource type="StyleBoxFlat" id="StyleBtnPrimaryNormal"]
+content_margin_left = 12.0
+content_margin_top = 5.0
+content_margin_right = 12.0
+content_margin_bottom = 5.0
+bg_color = Color(0.19, 0.39, 0.66, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.36, 0.58, 0.88, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBtnPrimaryHover"]
+content_margin_left = 12.0
+content_margin_top = 5.0
+content_margin_right = 12.0
+content_margin_bottom = 5.0
+bg_color = Color(0.24, 0.46, 0.76, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.48, 0.70, 0.96, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBtnPrimaryPressed"]
+content_margin_left = 12.0
+content_margin_top = 5.0
+content_margin_right = 12.0
+content_margin_bottom = 5.0
+bg_color = Color(0.14, 0.30, 0.52, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.30, 0.52, 0.80, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBtnPrimaryFocus"]
+content_margin_left = 12.0
+content_margin_top = 5.0
+content_margin_right = 12.0
+content_margin_bottom = 5.0
+bg_color = Color(0.19, 0.39, 0.66, 1)
+border_width_left = 2
+border_width_top = 2
+border_width_right = 2
+border_width_bottom = 2
+border_color = Color(0.62, 0.80, 1, 1)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[sub_resource type="StyleBoxFlat" id="StyleBtnPrimaryDisabled"]
+content_margin_left = 12.0
+content_margin_top = 5.0
+content_margin_right = 12.0
+content_margin_bottom = 5.0
+bg_color = Color(0.16, 0.19, 0.23, 0.85)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.26, 0.29, 0.34, 0.8)
+corner_radius_top_left = 4
+corner_radius_top_right = 4
+corner_radius_bottom_right = 4
+corner_radius_bottom_left = 4
+
+[node name="DSQuickBenchmarkDialog" type="Window"]
+title = "dsgd Quick Codec Benchmark"
+size = Vector2i(1200, 830)
+visible = false
+transient = true
+min_size = Vector2i(880, 640)
+script = ExtResource("1_quickbench")
+
+[node name="Background" type="Panel" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Margin" type="MarginContainer" parent="."]
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/margin_left = 12
+theme_override_constants/margin_top = 12
+theme_override_constants/margin_right = 12
+theme_override_constants/margin_bottom = 12
+
+[node name="Layout" type="VBoxContainer" parent="Margin"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="SystemStrip" type="HBoxContainer" parent="Margin/Layout"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="CpuChip" type="PanelContainer" parent="Margin/Layout/SystemStrip"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 0.85
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="CpuBox" type="VBoxContainer" parent="Margin/Layout/SystemStrip/CpuChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="CpuTitle" type="Label" parent="Margin/Layout/SystemStrip/CpuChip/CpuBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "CPU"
+
+[node name="CpuLabel" type="Label" parent="Margin/Layout/SystemStrip/CpuChip/CpuBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Loading..."
+text_overrun_behavior = 3
+
+[node name="GpuChip" type="PanelContainer" parent="Margin/Layout/SystemStrip"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="GpuBox" type="VBoxContainer" parent="Margin/Layout/SystemStrip/GpuChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="GpuTitle" type="Label" parent="Margin/Layout/SystemStrip/GpuChip/GpuBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "GPU"
+
+[node name="GpuLabel" type="Label" parent="Margin/Layout/SystemStrip/GpuChip/GpuBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Loading..."
+text_overrun_behavior = 3
+
+[node name="RuntimeChip" type="PanelContainer" parent="Margin/Layout/SystemStrip"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 1.25
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="RuntimeBox" type="VBoxContainer" parent="Margin/Layout/SystemStrip/RuntimeChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="RuntimeTitle" type="Label" parent="Margin/Layout/SystemStrip/RuntimeChip/RuntimeBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "RUNTIME"
+
+[node name="RuntimeLabel" type="Label" parent="Margin/Layout/SystemStrip/RuntimeChip/RuntimeBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Loading..."
+text_overrun_behavior = 3
+
+[node name="CodecsChip" type="PanelContainer" parent="Margin/Layout/SystemStrip"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(100, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_stretch_ratio = 1.05
+theme_override_styles/panel = SubResource("StyleChip")
+
+[node name="CodecsBox" type="VBoxContainer" parent="Margin/Layout/SystemStrip/CodecsChip"]
+layout_mode = 2
+theme_override_constants/separation = 2
+
+[node name="CodecsTitle" type="Label" parent="Margin/Layout/SystemStrip/CodecsChip/CodecsBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "CODECS"
+
+[node name="CodecsLabel" type="Label" parent="Margin/Layout/SystemStrip/CodecsChip/CodecsBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 13
+text = "Loading..."
+text_overrun_behavior = 3
+
+[node name="SetupCard" type="PanelContainer" parent="Margin/Layout"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="SetupBox" type="VBoxContainer" parent="Margin/Layout/SetupCard"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="SetupTitle" type="Label" parent="Margin/Layout/SetupCard/SetupBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.79, 1, 1)
+theme_override_font_sizes/font_size = 12
+text = "Benchmark Setup"
+
+[node name="PathRow" type="HBoxContainer" parent="Margin/Layout/SetupCard/SetupBox"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="PathCaption" type="Label" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.75, 0.78, 0.84, 1)
+text = "Temp folder:"
+
+[node name="PathEdit" type="LineEdit" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "res://.godot/dsgd"
+placeholder_text = "res://.godot/dsgd"
+
+[node name="BrowseButton" type="Button" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Choose another folder or drive to compare volumes\n(NVMe, SATA SSD, HDD)"
+text = "Browse..."
+
+[node name="ResetPathButton" type="Button" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Reset temp folder to res://.godot/dsgd"
+text = "Reset"
+
+[node name="DriveChip" type="PanelContainer" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleDriveChip")
+
+[node name="DriveChipLabel" type="Label" parent="Margin/Layout/SetupCard/SetupBox/PathRow/DriveChip"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 12
+text = "Checking drive..."
+
+[node name="DriveBanner" type="PanelContainer" parent="Margin/Layout/SetupCard/SetupBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBanner")
+
+[node name="DriveWarnLabel" type="Label" parent="Margin/Layout/SetupCard/SetupBox/DriveBanner"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 12
+autowrap_mode = 3
+
+[node name="WorkloadRow" type="HBoxContainer" parent="Margin/Layout/SetupCard/SetupBox"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="WorkloadCaption" type="Label" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.75, 0.78, 0.84, 1)
+text = "Workload:"
+
+[node name="WorkloadOption" type="OptionButton" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(180, 0)
+layout_mode = 2
+selected = 0
+item_count = 2
+popup/item_0/text = "Quick (~16 MiB)"
+popup/item_0/id = 0
+popup/item_1/text = "Thorough (~64 MiB)"
+popup/item_1/id = 1
+
+[node name="FallbackCheck" type="CheckBox" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Runs an isolated FallbackBackend CPU probe\nwithout altering the live DSContext singleton."
+text = "Include SoftwareFallback CPU"
+
+[node name="PerCodecBarsCheck" type="CheckBox" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+unique_name_in_owner = true
+layout_mode = 2
+tooltip_text = "Off (default): scale all summary bars to the fastest\nleg overall. On: scale each codec card to its own fastest."
+text = "Per-codec bars"
+
+[node name="WorkloadSpacer" type="Control" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="ProbeBadge" type="Label" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+layout_mode = 2
+tooltip_text = "Each leg runs 3 iterations against the selected volume.\nBecause OS page cache may hold fixtures after warmup,\nthis measures decompression and queue path throughput\nrather than cold-drive bandwidth."
+mouse_filter = 1
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 12
+text = "3 passes · warm-cache probe"
+
+[node name="ProgressRow" type="HBoxContainer" parent="Margin/Layout"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="ProgressBar" type="ProgressBar" parent="Margin/Layout/ProgressRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(220, 18)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+size_flags_stretch_ratio = 0.45
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillGpu")
+show_percentage = false
+
+[node name="StatusLabel" type="Label" parent="Margin/Layout/ProgressRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+text = "Idle"
+text_overrun_behavior = 3
+
+[node name="StepLabel" type="Label" parent="Margin/Layout/ProgressRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 12
+text = "Ready"
+horizontal_alignment = 2
+
+[node name="SummaryRow" type="GridContainer" parent="Margin/Layout"]
+layout_mode = 2
+theme_override_constants/h_separation = 8
+theme_override_constants/v_separation = 8
+columns = 3
+
+[node name="SummaryRawCard" type="PanelContainer" parent="Margin/Layout/SummaryRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(120, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="RawBox" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="RawHeader" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox"]
+layout_mode = 2
+
+[node name="RawTitle" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/RawHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.86, 0.90, 0.96, 1)
+theme_override_font_sizes/font_size = 12
+text = "RAW"
+
+[node name="SummaryRawTier" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/RawHeader"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "Uncompressed"
+
+[node name="SummaryRawVerdict" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 12
+text = "Run benchmark to compare"
+text_overrun_behavior = 3
+
+[node name="SummaryRawBars" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 3
+
+[node name="GpuRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/GpuRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS GPU"
+
+[node name="SummaryRawGpuBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillGpu")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryRawGpuVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="RamRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/RamRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS CPU"
+
+[node name="SummaryRawRamBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillRam")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryRawRamVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryRawFbRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/SummaryRawFbRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "SF CPU"
+
+[node name="SummaryRawFbBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/SummaryRawFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillFb")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryRawFbVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox/SummaryRawBars/SummaryRawFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryRawHint" type="Label" parent="Margin/Layout/SummaryRow/SummaryRawCard/RawBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+autowrap_mode = 3
+
+[node name="SummaryGDeflateCard" type="PanelContainer" parent="Margin/Layout/SummaryRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(120, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="GDeflateBox" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="GDeflateHeader" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox"]
+layout_mode = 2
+
+[node name="GDeflateTitle" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/GDeflateHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.86, 0.90, 0.96, 1)
+theme_override_font_sizes/font_size = 12
+text = "GDEFLATE"
+
+[node name="SummaryGDeflateTier" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/GDeflateHeader"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "Tier -"
+
+[node name="SummaryGDeflateVerdict" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 12
+text = "Run benchmark to compare"
+text_overrun_behavior = 3
+
+[node name="SummaryGDeflateBars" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 3
+
+[node name="GpuRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/GpuRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS GPU"
+
+[node name="SummaryGDeflateGpuBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillGpu")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryGDeflateGpuVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="RamRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/RamRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS CPU"
+
+[node name="SummaryGDeflateRamBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillRam")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryGDeflateRamVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryGDeflateFbRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/SummaryGDeflateFbRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "SF CPU"
+
+[node name="SummaryGDeflateFbBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/SummaryGDeflateFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillFb")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryGDeflateFbVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox/SummaryGDeflateBars/SummaryGDeflateFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryGDeflateHint" type="Label" parent="Margin/Layout/SummaryRow/SummaryGDeflateCard/GDeflateBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text_overrun_behavior = 3
+
+[node name="SummaryZstdCard" type="PanelContainer" parent="Margin/Layout/SummaryRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(120, 0)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="ZstdBox" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard"]
+layout_mode = 2
+theme_override_constants/separation = 4
+
+[node name="ZstdHeader" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox"]
+layout_mode = 2
+
+[node name="ZstdTitle" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/ZstdHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.86, 0.90, 0.96, 1)
+theme_override_font_sizes/font_size = 12
+text = "ZSTD"
+
+[node name="SummaryZstdTier" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/ZstdHeader"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "Tier -"
+
+[node name="SummaryZstdVerdict" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 12
+text = "Run benchmark to compare"
+text_overrun_behavior = 3
+
+[node name="SummaryZstdBars" type="VBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 3
+
+[node name="GpuRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/GpuRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS GPU"
+
+[node name="SummaryZstdGpuBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillGpu")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryZstdGpuVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/GpuRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="RamRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars"]
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/RamRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "DS CPU"
+
+[node name="SummaryZstdRamBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillRam")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryZstdRamVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/RamRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryZstdFbRow" type="HBoxContainer" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_constants/separation = 6
+
+[node name="Lbl" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/SummaryZstdFbRow"]
+custom_minimum_size = Vector2(48, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "SF CPU"
+
+[node name="SummaryZstdFbBar" type="ProgressBar" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/SummaryZstdFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 10)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+theme_override_styles/background = SubResource("StyleBarBg")
+theme_override_styles/fill = SubResource("StyleBarFillFb")
+max_value = 1.0
+show_percentage = false
+
+[node name="SummaryZstdFbVal" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox/SummaryZstdBars/SummaryZstdFbRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(72, 0)
+layout_mode = 2
+theme_override_font_sizes/font_size = 11
+text = "-"
+horizontal_alignment = 2
+
+[node name="SummaryZstdHint" type="Label" parent="Margin/Layout/SummaryRow/SummaryZstdCard/ZstdBox"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+theme_override_colors/font_color = Color(0.95, 0.76, 0.34, 1)
+theme_override_font_sizes/font_size = 11
+autowrap_mode = 3
+
+[node name="ResultsCard" type="PanelContainer" parent="Margin/Layout"]
+custom_minimum_size = Vector2(0, 165)
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_styles/panel = SubResource("StyleCard")
+
+[node name="ResultsBox" type="VBoxContainer" parent="Margin/Layout/ResultsCard"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 6
+
+[node name="ResultsHeader" type="HBoxContainer" parent="Margin/Layout/ResultsCard/ResultsBox"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="ResultsTitle" type="Label" parent="Margin/Layout/ResultsCard/ResultsBox/ResultsHeader"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.79, 1, 1)
+theme_override_font_sizes/font_size = 12
+text = "Detailed Results"
+
+[node name="ResultsHint" type="Label" parent="Margin/Layout/ResultsCard/ResultsBox/ResultsHeader"]
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_colors/font_color = Color(0.65, 0.70, 0.76, 1)
+theme_override_font_sizes/font_size = 11
+text = "Select a row to inspect its full note"
+horizontal_alignment = 2
+
+[node name="TreeHost" type="Control" parent="Margin/Layout/ResultsCard/ResultsBox"]
+custom_minimum_size = Vector2(0, 110)
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+
+[node name="ResultsTree" type="Tree" parent="Margin/Layout/ResultsCard/ResultsBox/TreeHost"]
+unique_name_in_owner = true
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+columns = 8
+column_titles_visible = true
+hide_root = true
+select_mode = 1
+allow_reselect = true
+
+[node name="EmptyStateLabel" type="Label" parent="Margin/Layout/ResultsCard/ResultsBox/TreeHost"]
+unique_name_in_owner = true
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_colors/font_color = Color(0.60, 0.65, 0.72, 1)
+text = "No results yet.
+Click Run Benchmark to measure Raw, GDeflate, and Zstd on this machine."
+horizontal_alignment = 1
+vertical_alignment = 1
+
+[node name="DetailNoteLabel" type="Label" parent="Margin/Layout/ResultsCard/ResultsBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
+theme_override_font_sizes/font_size = 11
+text = "Caveat: DS CPU decompresses on CPU threads and requires ImageTexture upload; DS GPU writes directly to VRAM (Texture2DRD). Zstd tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs."
+autowrap_mode = 3
+
+[node name="FooterBox" type="VBoxContainer" parent="Margin/Layout"]
+layout_mode = 2
+theme_override_constants/separation = 5
+
+[node name="CaveatLabel" type="Label" parent="Margin/Layout/FooterBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.66, 0.72, 1)
+theme_override_font_sizes/font_size = 11
+text = "Editor (template_debug) warm-cache probe: numbers are directional for route choice; exported release builds and cold-drive I/O can differ. No settings are modified."
+autowrap_mode = 3
+
+[node name="ActionRow" type="HBoxContainer" parent="Margin/Layout/FooterBox"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="RunButton" type="Button" parent="Margin/Layout/FooterBox/ActionRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(128, 0)
+layout_mode = 2
+tooltip_text = "Generate temporary .dstex fixtures and benchmark\nall eligible routes"
+theme_override_colors/font_color = Color(0.96, 0.98, 1, 1)
+theme_override_colors/font_disabled_color = Color(0.55, 0.59, 0.64, 1)
+theme_override_styles/normal = SubResource("StyleBtnPrimaryNormal")
+theme_override_styles/hover = SubResource("StyleBtnPrimaryHover")
+theme_override_styles/pressed = SubResource("StyleBtnPrimaryPressed")
+theme_override_styles/focus = SubResource("StyleBtnPrimaryFocus")
+theme_override_styles/disabled = SubResource("StyleBtnPrimaryDisabled")
+text = "Run Benchmark"
+
+[node name="CancelButton" type="Button" parent="Margin/Layout/FooterBox/ActionRow"]
+unique_name_in_owner = true
+layout_mode = 2
+disabled = true
+tooltip_text = "Cancel the active run and remove temporary fixtures"
+text = "Cancel"
+
+[node name="ActionSpacer" type="Control" parent="Margin/Layout/FooterBox/ActionRow"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="CopyButton" type="Button" parent="Margin/Layout/FooterBox/ActionRow"]
+unique_name_in_owner = true
+layout_mode = 2
+disabled = true
+tooltip_text = "Copy Markdown benchmark report to clipboard"
+text = "Copy Report"
+
+[node name="SaveButton" type="Button" parent="Margin/Layout/FooterBox/ActionRow"]
+unique_name_in_owner = true
+layout_mode = 2
+disabled = true
+tooltip_text = "Save raw benchmark snapshot as JSON"
+text = "Save JSON..."
+
+[node name="CloseButton" type="Button" parent="Margin/Layout/FooterBox/ActionRow"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(76, 0)
+layout_mode = 2
+tooltip_text = "Close window (Esc)"
+text = "Close"

@@ -33,6 +33,8 @@ const DIAGNOSTICS_MENU_ITEM: String = "Diagnostics..."
 const DIAGNOSTICS_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_dialog.tscn"
 const DIAGNOSTICS_PANEL_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_diagnostics_panel.tscn"
 const CHECK_UPDATES_MENU_ITEM: String = "Check for Updates..."
+const QUICK_BENCHMARK_MENU_ITEM: String = "Quick Codec Benchmark..."
+const QUICK_BENCHMARK_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_quick_benchmark_dialog.tscn"
 const UPDATE_DIALOG_SCENE_PATH: String = "res://addons/directstorage_accelerator/tools/ds_update_dialog.tscn"
 const EDITOR_DOCK_LAYOUT_VERTICAL_FLOATING: int = 5
 const EDITOR_DOCK_SLOT_NONE: int = -1
@@ -44,6 +46,7 @@ const TOOLS_SUBMENU_MIGRATION_ID: int = 2
 const TOOLS_SUBMENU_REBUILD_MANIFEST_ID: int = 3
 const TOOLS_SUBMENU_DIAGNOSTICS_ID: int = 4
 const TOOLS_SUBMENU_CHECK_UPDATES_ID: int = 5
+const TOOLS_SUBMENU_QUICK_BENCHMARK_ID: int = 6
 const TRACK_IMPORTS_SETTING: String = "dsgd_extension/track_imports"
 const AUTO_RESTORE_SETTING: String = "dsgd_extension/auto_restore_imports_on_enable"
 const RUNTIME_INSTALLER_SCRIPT = preload("res://addons/directstorage_accelerator/scripts/ds_runtime_installer.gd")
@@ -77,6 +80,8 @@ var _runtime_dialog: Window = null
 var _migration_dialog: Window = null
 var _diagnostics_dialog: Window = null
 var _update_dialog: AcceptDialog = null
+var _quick_benchmark_dialog: Window = null
+var _last_quick_benchmark_dir: String = ""
 var _auto_update_checker: Node = null
 var _diagnostics_dock: Control = null
 var _diagnostics_panel: Control = null
@@ -271,6 +276,9 @@ func _exit_tree() -> void:
 	if is_instance_valid(_update_dialog):
 		_update_dialog.queue_free()
 		_update_dialog = null
+	if is_instance_valid(_quick_benchmark_dialog):
+		_quick_benchmark_dialog.queue_free()
+		_quick_benchmark_dialog = null
 	if is_instance_valid(_rebuild_manifest_dialog):
 		_rebuild_manifest_dialog.queue_free()
 		_rebuild_manifest_dialog = null
@@ -1185,6 +1193,7 @@ func _add_tools_submenu() -> void:
 	_tools_submenu.add_item(REBUILD_MANIFEST_MENU_ITEM, TOOLS_SUBMENU_REBUILD_MANIFEST_ID)
 	_tools_submenu.add_item(DIAGNOSTICS_MENU_ITEM, TOOLS_SUBMENU_DIAGNOSTICS_ID)
 	_tools_submenu.add_item(CHECK_UPDATES_MENU_ITEM, TOOLS_SUBMENU_CHECK_UPDATES_ID)
+	_tools_submenu.add_item(QUICK_BENCHMARK_MENU_ITEM, TOOLS_SUBMENU_QUICK_BENCHMARK_ID)
 	_tools_submenu.id_pressed.connect(_on_tools_submenu_pressed)
 	add_tool_submenu_item(TOOLS_SUBMENU_NAME, _tools_submenu)
 
@@ -1203,6 +1212,8 @@ func _on_tools_submenu_pressed(id: int) -> void:
 			_on_diagnostics_menu()
 		TOOLS_SUBMENU_CHECK_UPDATES_ID:
 			_on_check_updates_menu()
+		TOOLS_SUBMENU_QUICK_BENCHMARK_ID:
+			_on_quick_benchmark_menu()
 
 
 ## Opens the notify-only update checker AcceptDialog, rebuilt on every open so
@@ -1223,6 +1234,31 @@ func _on_check_updates_menu() -> void:
 	base.add_child(_update_dialog)
 	if _update_dialog.has_method("open"):
 		_update_dialog.call("open")
+
+
+## Opens the quick codec benchmark Window, rebuilt on every open so a
+## hot-reloaded script never meets a stale node tree. Freeing a previous
+## instance cancels its native benchmark job from the dialog's _exit_tree.
+func _on_quick_benchmark_menu() -> void:
+	if is_instance_valid(_quick_benchmark_dialog):
+		_quick_benchmark_dialog.queue_free()
+		_quick_benchmark_dialog = null
+	var dialog_scene := ResourceLoader.load(QUICK_BENCHMARK_DIALOG_SCENE_PATH, "PackedScene", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	if dialog_scene == null:
+		push_error(LOG_PREFIX + "Quick codec benchmark dialog missing at " + QUICK_BENCHMARK_DIALOG_SCENE_PATH)
+		return
+	_quick_benchmark_dialog = dialog_scene.instantiate() as Window
+	if _quick_benchmark_dialog.has_signal("target_dir_changed"):
+		_quick_benchmark_dialog.connect("target_dir_changed", func(dir: String) -> void: _last_quick_benchmark_dir = dir)
+	var base := EditorInterface.get_base_control()
+	if base == null:
+		EditorInterface.popup_dialog_centered(_quick_benchmark_dialog)
+		if _quick_benchmark_dialog.has_method("open"):
+			_quick_benchmark_dialog.call("open", _last_quick_benchmark_dir)
+		return
+	base.add_child(_quick_benchmark_dialog)
+	if _quick_benchmark_dialog.has_method("open"):
+		_quick_benchmark_dialog.call("open", _last_quick_benchmark_dir)
 
 
 ## Opt-in (default off) background update check on editor startup. Writes a
