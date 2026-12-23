@@ -1318,12 +1318,10 @@ GDEX_TEST_T(win32_remediation, staging_rollback_releases_source_file, TAG_INTEGR
     GDEX_EXPECT_EQ(static_cast<int64_t>(request->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_FAILED));
     GDEX_EXPECT_TRUE(request->get_error_message().contains("out of bounds"));
     GDEX_EXPECT_EQ(backend->_debug_cached_source_file_count(), 0);
-    // The GDeflate-validation FileAccess cache (f9bff19) holds the fixture open
-    // until clear_persistent_files() runs, so the file is only replaceable after
-    // the backend is released. The cache-count assertion above is the rollback
-    // invariant; this one is the user-facing symptom once the backend is gone.
-    backend->shutdown();
+    // The GDeflate-validation cache must not keep the fixture open: the file is
+    // replaceable as soon as the rollback releases the slot file reference.
     GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::remove_absolute(fixture)), static_cast<int64_t>(godot::OK));
+    backend->shutdown();
 #else
     (void)ctx;
     GDEX_SKIP("The cache-count seam is compiled out of release builds.");

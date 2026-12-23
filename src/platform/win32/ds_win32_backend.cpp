@@ -360,17 +360,19 @@ bool Win32Backend::validate_dstex_chunk_range(uint64_t p_source_offset, uint64_t
 // same rule in GDeflateDecompressor::validate_stream.
 #ifdef _WIN32
 namespace {
-	// FileAccess handles reused by the fallback GDeflate header check. Direct
+	// Cached GDeflate stream headers for the fallback header check. Direct
 	// enqueue_request callers (and the corruption tests) are not pre-validated
-	// by DSPreloader, so they still come through here. Reusing one handle per
-	// path removes the per-mip CreateFileW/CloseHandle pair without weakening
-	// the check; a changed mtime reopens the file.
-	struct CachedValidationFile {
-		Ref<FileAccess> file;
+	// by DSPreloader, so they still come through here. Caching the 8-byte header
+	// bytes (not an open FileAccess handle) avoids the per-mip
+	// CreateFileW/CloseHandle pair without keeping the source file locked against
+	// deletion or replacement; a changed mtime or offset reopens and re-reads.
+	struct CachedValidationHeader {
+		PackedByteArray raw_header;
 		uint64_t mtime = 0;
+		uint64_t offset = 0;
 	};
 	std::mutex g_gdeflate_validation_mutex;
-	std::unordered_map<std::string, CachedValidationFile> g_gdeflate_validation_files;
+	std::unordered_map<std::string, CachedValidationHeader> g_gdeflate_validation_files;
 	constexpr size_t kMaxCachedValidationFiles = 32;
 } // namespace
 
@@ -385,33 +387,32 @@ static bool validate_gdeflate_stream_size(const String &p_path, uint64_t p_sourc
 	{
 		std::lock_guard<std::mutex> lock(g_gdeflate_validation_mutex);
 		const uint64_t mtime = FileAccess::get_modified_time(p_path);
-		std::unordered_map<std::string, CachedValidationFile>::iterator it = g_gdeflate_validation_files.find(key);
-		Ref<FileAccess> file;
-		if (it != g_gdeflate_validation_files.end() && it->second.file.is_valid() &&
-				it->second.file->is_open() && it->second.mtime == mtime) {
-			file = it->second.file;
+		std::unordered_map<std::string, CachedValidationHeader>::iterator it = g_gdeflate_validation_files.find(key);
+		if (it != g_gdeflate_validation_files.end() && it->second.mtime == mtime &&
+				it->second.offset == p_source_offset) {
+			raw_header = it->second.raw_header;
 		} else {
-			file = FileAccess::open(p_path, FileAccess::READ);
+			Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
 			if (file.is_null() || !file->is_open()) {
 				r_error = "Win32Backend: Failed to open '" + p_path + "' to validate its GDeflate stream header.";
 				return false;
 			}
+			file->seek(static_cast<int64_t>(p_source_offset));
+			if (file->get_position() != p_source_offset) {
+				r_error = "Win32Backend: Cannot seek to GDeflate payload offset " + String::num_uint64(p_source_offset) + " in '" + p_path + "'.";
+				return false;
+			}
+			raw_header = file->get_buffer(static_cast<int64_t>(sizeof(GDeflate::TileStream)));
+			file->close();
 			if (g_gdeflate_validation_files.size() >= kMaxCachedValidationFiles) {
 				g_gdeflate_validation_files.clear();
 			}
-			CachedValidationFile entry;
-			entry.file = file;
+			CachedValidationHeader entry;
+			entry.raw_header = raw_header;
 			entry.mtime = mtime;
+			entry.offset = p_source_offset;
 			g_gdeflate_validation_files[key] = entry;
 		}
-		file->seek(static_cast<int64_t>(p_source_offset));
-		if (file->get_position() != p_source_offset) {
-			r_error = "Win32Backend: Cannot seek to GDeflate payload offset " + String::num_uint64(p_source_offset) + " in '" + p_path + "'.";
-			return false;
-		}
-		// Held under the same mutex as the cached handle: two threads must not
-		// seek the shared FileAccess concurrently. The buffer is our own copy.
-		raw_header = file->get_buffer(static_cast<int64_t>(sizeof(GDeflate::TileStream)));
 	}
 	return dsgd_gdeflate::validate_stream_header(
 			reinterpret_cast<const uint8_t *>(raw_header.ptr()), static_cast<size_t>(raw_header.size()),
