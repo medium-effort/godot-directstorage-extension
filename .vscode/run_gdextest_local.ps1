@@ -219,6 +219,7 @@ function Invoke-GodotBounded {
     $timedOut = $false
     $exitCode = 1
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastHeartbeat = [System.Diagnostics.Stopwatch]::StartNew()
     try {
         while (-not $proc.HasExited) {
             if ($TimeoutSec -gt 0 -and $sw.Elapsed.TotalSeconds -ge $TimeoutSec) {
@@ -226,6 +227,25 @@ function Invoke-GodotBounded {
                 Write-ReportText ("Godot exceeded the {0}s {1} timeout; terminating process tree so it cannot keep the fixture DLL mapped." -f $TimeoutSec, $StepName) -ForegroundColor Yellow -IsError
                 Stop-ProcessTree -Process $proc -GraceMs 5000
                 break
+            }
+            if ($lastHeartbeat.Elapsed.TotalSeconds -ge 30) {
+                $lastHeartbeat.Restart()
+                $elapsedStr = Get-FormattedElapsed $ScriptStopwatch
+                $timeoutNote = if ($TimeoutSec -gt 0) { " of {0}s timeout" -f $TimeoutSec } else { "" }
+                $progressNote = ""
+                if (Test-Path -LiteralPath $outLog) {
+                    try {
+                        $lastTestLine = Get-Content -LiteralPath $outLog -Tail 400 -ErrorAction SilentlyContinue |
+                            Where-Object { $_ -match 'GDX_TEST_OUTPUT: \[(PASS|FAIL|SKIP)\]' } |
+                            Select-Object -Last 1
+                        if ($lastTestLine) {
+                            $progressNote = " | " + $lastTestLine.Trim()
+                        }
+                    } catch {
+                        $null = $_
+                    }
+                }
+                Write-ReportText ("  ... {0} still running ({1}{2}){3}" -f $StepName, $elapsedStr, $timeoutNote, $progressNote) -ForegroundColor DarkGray
             }
             Start-Sleep -Milliseconds 200
         }
