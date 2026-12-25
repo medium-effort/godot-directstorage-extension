@@ -9,6 +9,8 @@ param(
     [switch]$Verbose,
     [switch]$ShowWarnings,
     [switch]$SkipVerify,
+    [int]$MinFreeCommitMB = 2048,
+    [int]$WarnFreeCommitMB = 4096,
     [string]$SyntaxBaseRef = "",
     [switch]$NoPrune,
     [switch]$SkipDocClasses,
@@ -143,6 +145,133 @@ function Write-SconsErrorOutput {
         Write-Status "--- SCons Output (tail) ---" -ForegroundColor Red
         $Lines | Select-Object -Last 30 | ForEach-Object { Write-Status $_ }
     }
+}
+
+# Cross-platform system memory headroom preflight. The heavy commit consumers
+# during a build are MSVC cl.exe processes; when the machine's commit charge is
+# already near its limit, compilers fail with C1060/LNK1102 even when physical
+# RAM still looks free. tools/system_commit_preflight.py handles Windows
+# (GlobalMemoryStatusEx), Linux (/proc/meminfo), and macOS (warn-only
+# available-memory proxy).
+function Find-BuildPythonLauncher {
+    foreach ($name in @('python', 'python3')) {
+        $cmd = Get-Command -Name $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd -and ($cmd.Source -notmatch 'WindowsApps')) {
+            return [pscustomobject]@{ Exe = $cmd.Source; PrefixArgs = @() }
+        }
+    }
+    $pyLauncher = Get-Command -Name 'py' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pyLauncher) {
+        return [pscustomobject]@{ Exe = $pyLauncher.Source; PrefixArgs = @('-3') }
+    }
+    return $null
+}
+
+function Get-TopMemoryProcessLines {
+    param([int]$Count = 6)
+    $lines = @()
+    try {
+        $isWindowsHost = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+        $property = if ($isWindowsHost) { 'PrivateMemorySize64' } else { 'WorkingSet64' }
+        $processes = @(Get-Process -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Id -ne $PID -and
+                $null -ne $_.PSObject.Properties[$property] -and
+                $_.$property -gt 0
+            } |
+            Sort-Object -Property $property -Descending |
+            Select-Object -First $Count)
+        foreach ($proc in $processes) {
+            $memoryMb = [math]::Round(([double]$proc.$property) / 1MB)
+            $lines += ("{0} ({1}) {2:F0} MiB" -f $proc.ProcessName, $proc.Id, $memoryMb)
+        }
+    }
+    catch {
+        $null = $_
+    }
+    return $lines
+}
+
+function Invoke-SystemCommitPreflight {
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [int]$MinFreeMB = 2048,
+        [int]$WarnFreeMB = 4096
+    )
+    if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) { return $null }
+    $launcher = Find-BuildPythonLauncher
+    if (-not $launcher) { return $null }
+    $argsList = @()
+    if ($launcher.PrefixArgs) { $argsList += $launcher.PrefixArgs }
+    $argsList += @($ScriptPath, '--min-free-mb', [string]$MinFreeMB, '--warn-free-mb', [string]$WarnFreeMB)
+    $output = @(& $launcher.Exe @argsList 2>&1)
+    $exitCode = $LASTEXITCODE
+    $jsonCandidates = @($output | ForEach-Object { $_.ToString().Trim() } | Where-Object { $_.StartsWith('{') })
+    if ($jsonCandidates.Count -eq 0) { return $null }
+    try {
+        $report = $jsonCandidates[-1] | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        return $null
+    }
+    return [pscustomobject]@{ Report = $report; ExitCode = $exitCode }
+}
+
+function Write-SystemCommitReport {
+    param(
+        [Parameter(Mandatory = $true)]$Report,
+        [string]$Label = "[memory]"
+    )
+    if ($Report.bypassed -or $Report.skipped) {
+        Write-Status ("{0} {1}" -f $Label, $Report.message) -ForegroundColor DarkGray
+        return
+    }
+    $ok = [bool]$Report.ok
+    $warn = [bool]$Report.warn
+    $color = if (-not $ok) { [ConsoleColor]::Red } elseif ($warn) { [ConsoleColor]::Yellow } else { [ConsoleColor]::Green }
+    $tag = if (-not $ok) { "FAIL" } elseif ($warn) { "WARN" } else { "OK" }
+    $metricLabel = if ([string]$Report.metric -eq "commit") { "commit" } else { "available memory proxy" }
+    $freeMb = if ($null -eq $Report.free_mb) { 0 } else { [double]$Report.free_mb }
+    $totalMb = if ($null -eq $Report.total_mb) { 0 } else { [double]$Report.total_mb }
+    $physFreeMb = if ($null -eq $Report.physical_free_mb) { 0 } else { [double]$Report.physical_free_mb }
+    $physTotalMb = if ($null -eq $Report.physical_total_mb) { 0 } else { [double]$Report.physical_total_mb }
+    $usedPct = if ($null -eq $Report.used_pct) { 0.0 } else { [double]$Report.used_pct }
+    $summary = "{0} [{1}] System {2} on {3}: {4:F0} MiB free of {5:F0} MiB ({6:F1}% used); physical {7:F0}/{8:F0} MiB free" -f $Label, $tag, $metricLabel, $Report.platform, $freeMb, $totalMb, $usedPct, $physFreeMb, $physTotalMb
+    Write-Status $summary -ForegroundColor $color
+    if ($warn -or -not $ok) {
+        if ($Report.message) {
+            Write-Status ("       " + [string]$Report.message) -ForegroundColor $color
+        }
+        $processLines = @(Get-TopMemoryProcessLines -Count 6)
+        if ($processLines.Count -gt 0) {
+            Write-Status "       Top memory processes:" -ForegroundColor DarkGray
+            foreach ($processLine in $processLines) {
+                Write-Status ("       " + $processLine) -ForegroundColor DarkGray
+            }
+        }
+    }
+}
+
+function Test-MemoryExhaustionSignatures {
+    param([string[]]$Lines)
+    if (-not $Lines) { return $false }
+    $pattern = 'error C1060|LNK1102|out of heap space|virtual memory exhausted|memory exhausted|out of memory|cc1plus: fatal error: Killed'
+    return @($Lines | Where-Object { $_ -match $pattern }).Count -gt 0
+}
+
+function Show-MemoryFailureAttribution {
+    param([string[]]$Lines)
+    if (-not (Test-MemoryExhaustionSignatures -Lines $Lines)) { return $false }
+    Write-Status "[memory] Compiler output indicates insufficient system memory/commit headroom. Snapshot after failure:" -ForegroundColor Red
+    $scriptPath = Join-Path (Join-Path $WorkspaceRoot "tools") "system_commit_preflight.py"
+    $result = Invoke-SystemCommitPreflight -ScriptPath $scriptPath -MinFreeMB 1 -WarnFreeMB $WarnFreeCommitMB
+    if ($result) {
+        Write-SystemCommitReport -Report $result.Report -Label "[memory]"
+    }
+    else {
+        Write-Status "[memory] Could not collect a post-failure memory snapshot." -ForegroundColor Yellow
+    }
+    return $true
 }
 
 # Compiler-warning summary, OPT-IN via -ShowWarnings. SCons output lives only in
@@ -927,6 +1056,35 @@ elseif ($null -eq $BuildGuard.Owned) {
     Write-Status "[Guard] Warning: could not create build guard '$BuildGuardName'; continuing without concurrency protection." -ForegroundColor Yellow
 }
 
+# --- System memory/commit preflight ------------------------------------------
+# Low system commit causes MSVC C1060/LNK1102 even with free physical RAM, and
+# the runtime message names a standard library header instead of the cause.
+# Check headroom before the hardening and release-syntax steps so a low-memory
+# machine fails early with an actionable snapshot. The helper is cross-platform
+# (Windows commit limit, Linux CommitLimit/Committed_AS, macOS warn-only
+# available-memory proxy). -MinFreeCommitMB 0 bypasses the guard.
+if (-not $AuditOnly) {
+    if ($MinFreeCommitMB -le 0) {
+        Write-Status "[memory] System commit preflight bypassed (-MinFreeCommitMB 0)." -ForegroundColor DarkGray
+    }
+    else {
+        $CommitPreflightScript = Join-Path (Join-Path $WorkspaceRoot "tools") "system_commit_preflight.py"
+        if (-not (Test-Path -LiteralPath $CommitPreflightScript -PathType Leaf)) {
+            Show-BuildFailure -Step "System Memory Preflight" -Message ("System commit preflight helper missing: " + $CommitPreflightScript) -Code 1
+        }
+        $CommitPreflight = Invoke-SystemCommitPreflight -ScriptPath $CommitPreflightScript -MinFreeMB $MinFreeCommitMB -WarnFreeMB $WarnFreeCommitMB
+        if ($null -eq $CommitPreflight) {
+            Write-Status "[memory] Warning: system commit preflight could not run (Python 3 unavailable or helper returned no JSON); continuing without the guard." -ForegroundColor Yellow
+        }
+        else {
+            Write-SystemCommitReport -Report $CommitPreflight.Report -Label "[memory]"
+            if (-not $CommitPreflight.Report.ok) {
+                Show-BuildFailure -Step "System Memory Preflight" -Message $CommitPreflight.Report.message -Code 1
+            }
+        }
+    }
+}
+
 # --- SCons shared-cache footprint -------------------------------------------
 # The shared object cache never evicts: SCons only ever adds entries, and a new
 # worktree, a flag/target change or a different dev_build each appends a whole
@@ -1028,7 +1186,14 @@ if (-not $AuditOnly -and -not $SkipVerify) {
     if ($SyntaxExit -eq 2) {
         Show-BuildFailure -Step "Release Syntax" -Message "The release-syntax gate could not run; see the [release-syntax] ERROR above (for example a transient generated-header failure from the shared godot-cpp/gen cache). This is an environment failure, not a compile regression; retry after other builds settle." -Code 1
     }
+    $SyntaxMemoryFailure = Test-MemoryExhaustionSignatures -Lines $SyntaxOutput
+    if ($SyntaxMemoryFailure) {
+        $null = Show-MemoryFailureAttribution -Lines $SyntaxOutput
+    }
     if ($SyntaxExit -eq 1) {
+        if ($SyntaxMemoryFailure) {
+            Show-BuildFailure -Step "Release Syntax" -Message "Changed translation units failed under template_release because the compiler ran out of memory/commit headroom (see [memory] snapshot above). This is an environment failure, not a source regression. Free memory or increase system virtual memory/pagefile and retry." -Code 1
+        }
         Show-BuildFailure -Step "Release Syntax" -Message "One or more changed translation units fail to compile under template_release. Aborting before sync." -Code 1
     }
 }
@@ -1362,6 +1527,7 @@ if (-not $IsRemote) {
             $LocalExit = if ($null -ne $sconsProc.ExitCode) { [int]$sconsProc.ExitCode } elseif ($reportedFailure) { 1 } else { 0 }
             if ($LocalExit -ne 0 -or $reportedFailure) {
                 Write-SconsErrorOutput -Lines $sconsLines
+                $null = Show-MemoryFailureAttribution -Lines $sconsLines
                 if ($LocalExit -eq 0) { $LocalExit = 1 }
                 break
             }
@@ -1375,6 +1541,9 @@ if (-not $IsRemote) {
         }
     }
     if ($LocalExit -ne 0) {
+        if (Test-MemoryExhaustionSignatures -Lines $LocalSconsLines) {
+            Show-BuildFailure -Step "Local SCons Compilation" -Message "Local SCons build failed with compiler memory exhaustion (see [memory] diagnostic above). Free memory or increase system virtual memory/pagefile and retry." -Code $LocalExit
+        }
         Show-BuildFailure -Step "Local SCons Compilation" -Message "Local SCons build failed with exit code $LocalExit." -Code $LocalExit
     }
     # A cache-restored test library keeps the mtime it had when it was first built
@@ -2125,6 +2294,29 @@ if (-not $markerOk) {
     Show-BuildFailure -Step "Step [4/6] Prep (Clean + Marker Reset)" -Message "Prep on Device B ($ActiveHost) failed after ${prepSecs}s (killed=$killedCount). Raw remote output:`n$prepDetail" -Code 1
 }
 Write-Status "    [4/6 Prep done in ${prepSecs}s, killed $killedCount orphan(s). Compiling target=$Target...]" -ForegroundColor DarkCyan
+if ($MinFreeCommitMB -le 0) {
+    Write-Status "[memory][Device B] System commit preflight bypassed (-MinFreeCommitMB 0)." -ForegroundColor DarkGray
+}
+else {
+    $remoteMemoryCmd = "cd /d `"$RemoteDirWin`" && python `"tools\system_commit_preflight.py`" --min-free-mb $MinFreeCommitMB --warn-free-mb $WarnFreeCommitMB"
+    $remoteMemoryOut = @(& ssh -n -o BatchMode=yes -o ConnectTimeout=5 $ActiveHost $remoteMemoryCmd 2>&1 | ForEach-Object { $_.ToString() })
+    $remoteMemoryJson = @($remoteMemoryOut | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith('{') })
+    if ($remoteMemoryJson.Count -gt 0) {
+        try {
+            $remoteMemoryReport = $remoteMemoryJson[-1] | ConvertFrom-Json -ErrorAction Stop
+            Write-SystemCommitReport -Report $remoteMemoryReport -Label "[memory][Device B]"
+            if (-not $remoteMemoryReport.ok) {
+                Show-BuildFailure -Step "Step [4/6] System Memory Preflight (Device B)" -Message $remoteMemoryReport.message -Code 1
+            }
+        }
+        catch {
+            Write-Status "[memory][Device B] Warning: system commit preflight output could not be parsed; continuing." -ForegroundColor Yellow
+        }
+    }
+    else {
+        Write-Status "[memory][Device B] Warning: system commit preflight did not return JSON (python or helper unavailable on Device B); continuing." -ForegroundColor Yellow
+    }
+}
 # Exit status cannot ride the ssh code: OpenSSH's cmd shell returns 0 even
 # when SCons fails, so a marker file written only after a successful scons
 # is the reliable signal (reset above, checked below).
@@ -2207,6 +2399,9 @@ $markerMissing = $LASTEXITCODE -ne 0
 $sconsFailed = @($sconsLines | Where-Object { $_ -match "terminated because of errors|scons: \*\*\* \[|error C[0-9]+|error LNK[0-9]+" }).Count -gt 0
 if ($markerMissing -or $sconsFailed) {
     Write-SconsErrorOutput -Lines $sconsLines
+    if (Test-MemoryExhaustionSignatures -Lines $sconsLines) {
+        Write-Status "[memory][Device B] Compiler output indicates memory/commit exhaustion on Device B (C1060/LNK1102/out-of-memory). Free memory on Device B or increase its virtual memory/pagefile, then retry." -ForegroundColor Yellow
+    }
     $why = if ($sconsFailed) { "SCons reported compilation errors" } else { "missing success marker (SCons did not complete successfully)" }
     Show-BuildFailure -Step "Step [4/6] SCons Compilation" -Message "Compilation failed on Device B ($ActiveHost). Detected via $why." -Code 1
 }
