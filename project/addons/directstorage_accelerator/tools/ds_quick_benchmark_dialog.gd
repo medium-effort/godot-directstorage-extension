@@ -32,7 +32,7 @@ const TREE_COL_WIDTHS: Array[int] = [215, 96, 118, 98, 128, 86, 68, 180]
 const REPORT_TITLES: Array[String] = [
 	"Codec", "Route", "Tier", "Payload (MiB)", "Median (ms)", "Range (ms)", "MiB/s", "Status", "Note",
 ]
-const DEFAULT_DETAIL_NOTE: String = "Caveat: DS CPU decompresses on CPU threads and requires ImageTexture upload; DS GPU writes directly to VRAM (Texture2DRD). Zstd tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs."
+const DEFAULT_DETAIL_NOTE: String = "Caveat: DS CPU decompresses on CPU threads; by default its timing includes CPU-side chunk stitching and RenderingDevice::texture_update() submission (not a GPU DMA completion fence). SF CPU is an isolated FallbackBackend using buffered OS page-cached reads. DS GPU writes directly to VRAM (Texture2DRD). Zstd tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs."
 
 const _STATE_STYLES := {
 	"ok": {
@@ -81,6 +81,7 @@ const COLOR_WINNER_BG := Color(0.11, 0.20, 0.14, 0.65)
 @onready var _workload_option: OptionButton = %WorkloadOption
 @onready var _fallback_check: CheckBox = %FallbackCheck
 @onready var _per_codec_bars_check: CheckBox = %PerCodecBarsCheck
+@onready var _include_vram_upload_check: CheckBox = %IncludeVramUploadCheck
 
 @onready var _progress_bar: ProgressBar = %ProgressBar
 @onready var _status_label: Label = %StatusLabel
@@ -123,6 +124,9 @@ func _ready() -> void:
 	_results_tree.nothing_selected.connect(_on_tree_nothing_selected)
 	_per_codec_bars_check.toggled.connect(_on_bar_scale_toggled)
 
+	_path_edit.text = DEFAULT_TEMP_DIR
+	_path_edit.placeholder_text = DEFAULT_TEMP_DIR
+	_reset_path_button.tooltip_text = "Reset temp folder to " + DEFAULT_TEMP_DIR
 	_bind_summary_cards()
 	if _workload_option.selected < 0 and _workload_option.item_count > 0:
 		_workload_option.select(0)
@@ -240,9 +244,10 @@ func _on_run_pressed() -> void:
 		"payload_mb": 64 if thorough else 16,
 		"iterations": 3,
 		"include_fallback": _fallback_check.button_pressed,
+		"include_vram_upload": _include_vram_upload_check.button_pressed,
 	}
 	_clear_results_view()
-	_status_label.text = "Generating fixtures and starting probe..."
+	_status_label.text = "Preparing fixtures (first run may pause 2-5 s to settle)..."
 	_step_label.text = "Starting"
 	_progress_bar.value = 0.0
 	# Defer so the status above renders before native fixture setup runs.
@@ -334,6 +339,7 @@ func _set_running_ui(running: bool) -> void:
 	_path_edit.editable = not running
 	_workload_option.disabled = running
 	_fallback_check.disabled = running
+	_include_vram_upload_check.disabled = running
 	_cancel_button.disabled = not running
 	_update_reset_button()
 	var has_results := not _results.is_empty() and String(_results.get("status", "")) == "done"
@@ -596,7 +602,9 @@ func _update_results_tree(legs: Array, recommendations: Dictionary) -> void:
 		var max_ms := float(leg.get("max_ms", 0.0))
 		var throughput := float(leg.get("throughput_mibps", 0.0))
 		var error_text := str(leg.get("error", ""))
-		var note := format_leg_note(codec, route, tier, status, error_text)
+		var io_median_ms := float(leg.get("io_median_ms", median_ms))
+		var upload_ms := float(leg.get("upload_ms", 0.0))
+		var note := format_leg_note(codec, route, tier, status, error_text, io_median_ms, upload_ms)
 		_leg_notes[item.get_instance_id()] = "%s / %s: %s" % [format_codec_label(codec), format_route_label(route), note]
 
 		var rec: Dictionary = recommendations.get(codec, {})
@@ -708,7 +716,7 @@ func _update_summary_cards(snapshot: Dictionary) -> void:
 			continue
 		var routes: Dictionary = by_codec[codec]
 		var gpu_leg: Dictionary = routes.get("gpu", {})
-		var ram_leg: Dictionary = routes.get("ram", {})
+		var ram_leg: Dictionary = routes.get("cpu", {})
 		var fb_leg: Dictionary = routes.get("software_fallback", {})
 		var gpu_tp := float(gpu_leg.get("throughput_mibps", 0.0)) if str(gpu_leg.get("status", "")) == "done" else 0.0
 		var ram_tp := float(ram_leg.get("throughput_mibps", 0.0)) if str(ram_leg.get("status", "")) == "done" else 0.0
@@ -733,7 +741,12 @@ func _update_summary_cards(snapshot: Dictionary) -> void:
 					fb_val.text = "N/A"
 				else:
 					fb_val.text = fb_status.capitalize()
-				fb_row.tooltip_text = wrap_tooltip(fb_err) if not fb_err.is_empty() else ""
+				if fb_status == "done":
+					fb_row.tooltip_text = wrap_tooltip("SF CPU uses buffered OS page-cached reads; upload timing matches DS CPU when enabled.")
+				elif not fb_err.is_empty():
+					fb_row.tooltip_text = wrap_tooltip(fb_err)
+				else:
+					fb_row.tooltip_text = ""
 
 		var gpu_tier := int(gpu_leg.get("tier", ram_leg.get("tier", 0)))
 		if codec != "none":
@@ -818,7 +831,7 @@ static func format_route_label(route_id: String) -> String:
 	match route_id:
 		"gpu":
 			return "DS GPU"
-		"ram":
+		"cpu":
 			return "DS CPU"
 		"software_fallback":
 			return "SF CPU"
@@ -830,7 +843,7 @@ static func format_route_short(route_id: String) -> String:
 	match route_id:
 		"gpu":
 			return "DS GPU"
-		"ram":
+		"cpu":
 			return "DS CPU"
 		"software_fallback":
 			return "SF CPU"
@@ -911,7 +924,7 @@ static func wrap_tooltip(text: String, max_chars: int = 58) -> String:
 	return "\n".join(wrapped_lines)
 
 
-static func format_leg_note(codec: String, route: String, tier: int, status: String, error_text: String) -> String:
+static func format_leg_note(codec: String, route: String, tier: int, status: String, error_text: String, io_ms: float = 0.0, upload_ms: float = 0.0) -> String:
 	if not error_text.is_empty():
 		return error_text
 	if status == "pending":
@@ -926,10 +939,14 @@ static func format_leg_note(codec: String, route: String, tier: int, status: Str
 		return "Tier 2 GPU_FALLBACK (may trail DS CPU)"
 	if route == "gpu":
 		return "Direct VRAM (Texture2DRD)"
-	if route == "ram":
-		return "DirectStorage CPU + ImageTexture upload"
+	if route == "cpu":
+		if upload_ms > 0.0:
+			return "RAM + texture upload (%.1f + %.1f ms)" % [io_ms, upload_ms]
+		return "DirectStorage CPU decode (VRAM upload not timed)"
 	if route == "software_fallback":
-		return "Isolated FallbackBackend CPU baseline"
+		if upload_ms > 0.0:
+			return "RAM + texture upload (%.1f + %.1f ms); SF CPU uses buffered OS page-cached reads" % [io_ms, upload_ms]
+		return "RAM-only (upload not timed); SF CPU uses buffered OS page-cached reads"
 	return ""
 
 
@@ -1080,10 +1097,20 @@ static func format_report(results: Dictionary) -> String:
 			str(fingerprint.get("dedicated_vram_mb", "?")),
 			str(fingerprint.get("is_uma", false)),
 		])
-		lines.append("- Target dir: %s | Payload: %s MiB x %s iterations" % [
+		var drive_info: Dictionary = {}
+		var drive_raw: Variant = fingerprint.get("drive", {})
+		if drive_raw is Dictionary:
+			drive_info = drive_raw as Dictionary
+		lines.append("- Target dir: %s | Drive: %s | Payload: %s MiB x %s iterations" % [
 			str(fingerprint.get("target_dir", "?")),
+			str(drive_info.get("drive", "?")),
 			str(fingerprint.get("payload_mb", "?")),
 			str(fingerprint.get("iterations", "?")),
+		])
+		lines.append("- Fixtures reused: %s | Fixture settle: %s ms | Include VRAM upload: %s" % [
+			str(fingerprint.get("fixtures_reused", "?")),
+			str(fingerprint.get("fixture_settle_ms", "?")),
+			str(fingerprint.get("include_vram_upload", "?")),
 		])
 		lines.append("")
 	var warnings: Array = results.get("warnings", [])
@@ -1095,11 +1122,36 @@ static func format_report(results: Dictionary) -> String:
 		lines.append("")
 	lines.append("| " + " | ".join(REPORT_TITLES) + " |")
 	lines.append("|---|---|---|---|---|---|---|---|---|")
+	var split_lines: Array[String] = []
 	for leg_value in results.get("legs", []):
 		var leg: Dictionary = leg_value
 		var row := leg_display_row(leg)
 		lines.append("| " + " | ".join(row) + " |")
+		var route := str(leg.get("route", ""))
+		var upload_ms := float(leg.get("upload_ms", 0.0))
+		if route == "cpu" and upload_ms > 0.0:
+			split_lines.append("- %s CPU: %.1f ms decode + %.1f ms upload (median %.1f ms)" % [
+				str(leg.get("codec", "")),
+				float(leg.get("io_median_ms", 0.0)),
+				upload_ms,
+				float(leg.get("median_ms", 0.0)),
+			])
+		elif route == "software_fallback":
+			if upload_ms > 0.0:
+				split_lines.append("- %s SF CPU: %.1f ms decode + %.1f ms upload (median %.1f ms); buffered OS page-cached reads" % [
+					str(leg.get("codec", "")),
+					float(leg.get("io_median_ms", 0.0)),
+					upload_ms,
+					float(leg.get("median_ms", 0.0)),
+				])
+			else:
+				split_lines.append("- %s SF CPU: RAM-only (upload not timed); buffered OS page-cached reads" % str(leg.get("codec", "")))
 	lines.append("")
+	if not split_lines.is_empty():
+		lines.append("CPU / SF CPU timing splits:")
+		for split in split_lines:
+			lines.append(split)
+		lines.append("")
 	var recommendations: Dictionary = results.get("recommendations", {})
 	if not recommendations.is_empty():
 		lines.append("Recommendations (measured only; nothing was applied):")
@@ -1107,13 +1159,17 @@ static func format_report(results: Dictionary) -> String:
 			var rec: Dictionary = recommendations[codec]
 			var route := str(rec.get("route", "unavailable"))
 			if route == "unavailable":
-				lines.append("- %s: no GPU/RAM pair completed." % String(codec))
+				lines.append("- %s: no GPU/CPU pair completed." % String(codec))
 			else:
 				lines.append("- %s: %s was fastest (%.2fx, margin_met=%s)." % [
 					String(codec), route, float(rec.get("speedup_ratio", 0.0)), str(rec.get("margin_met", false)),
 				])
 		lines.append("")
-	lines.append("Caveat: DS CPU decompresses on DirectStorage CPU threads into a memory buffer (an ImageTexture upload would add cost on top), while DS GPU writes directly to VRAM and frees CPU threads. Zstd on GPU tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs; re-test after DirectStorage runtime or driver updates.")
+	var upload_timed := bool(fingerprint.get("include_vram_upload", false))
+	if upload_timed:
+		lines.append("Caveat: DS CPU and SF CPU medians include CPU-side chunk stitching and RenderingDevice::texture_update() submission (not a GPU DMA completion fence); SF CPU uses buffered OS page-cached reads; DS GPU writes directly to VRAM and frees CPU threads. Zstd on GPU tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs; re-test after DirectStorage runtime or driver updates.")
+	else:
+		lines.append("Caveat: DS CPU/SF CPU median omits RAM-to-VRAM upload (RenderingDevice::texture_update() submission was not timed); SF CPU uses buffered OS page-cached reads; DS GPU writes directly to VRAM and frees CPU threads. Zstd on GPU tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs; re-test after DirectStorage runtime or driver updates.")
 	return "\n".join(lines) + "\n"
 
 

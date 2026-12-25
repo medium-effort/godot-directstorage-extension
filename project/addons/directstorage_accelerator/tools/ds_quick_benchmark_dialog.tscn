@@ -334,8 +334,7 @@ text = "Temp folder:"
 unique_name_in_owner = true
 layout_mode = 2
 size_flags_horizontal = 3
-text = "res://.godot/dsgd"
-placeholder_text = "res://.godot/dsgd"
+placeholder_text = "Benchmark fixture folder"
 
 [node name="BrowseButton" type="Button" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
 unique_name_in_owner = true
@@ -346,7 +345,7 @@ text = "Browse..."
 [node name="ResetPathButton" type="Button" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
 unique_name_in_owner = true
 layout_mode = 2
-tooltip_text = "Reset temp folder to res://.godot/dsgd"
+tooltip_text = "Reset temp folder to the default"
 text = "Reset"
 
 [node name="DriveChip" type="PanelContainer" parent="Margin/Layout/SetupCard/SetupBox/PathRow"]
@@ -385,6 +384,7 @@ text = "Workload:"
 unique_name_in_owner = true
 custom_minimum_size = Vector2(180, 0)
 layout_mode = 2
+tooltip_text = "Quick (~16 MiB) is fast for comparison; use Thorough (~64 MiB)\nwhen route margins are close or within a few ms."
 selected = 0
 item_count = 2
 popup/item_0/text = "Quick (~16 MiB)"
@@ -403,6 +403,14 @@ unique_name_in_owner = true
 layout_mode = 2
 tooltip_text = "Off (default): scale all summary bars to the fastest\nleg overall. On: scale each codec card to its own fastest."
 text = "Per-codec bars"
+
+[node name="IncludeVramUploadCheck" type="CheckBox" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
+unique_name_in_owner = true
+visible = false
+layout_mode = 2
+tooltip_text = "On (default): the DS CPU leg queues a 512x512 RGBA8\ntexture_update() so it matches DS GPU's VRAM endpoint.\nThis times CPU-side upload submission, not a GPU DMA\ncompletion fence. Off isolates raw DirectStorage CPU decode."
+button_pressed = true
+text = "Include VRAM upload"
 
 [node name="WorkloadSpacer" type="Control" parent="Margin/Layout/SetupCard/SetupBox/WorkloadRow"]
 layout_mode = 2
@@ -947,7 +955,7 @@ unique_name_in_owner = true
 layout_mode = 2
 theme_override_colors/font_color = Color(0.68, 0.72, 0.78, 1)
 theme_override_font_sizes/font_size = 11
-text = "Caveat: DS CPU decompresses on CPU threads and requires ImageTexture upload; DS GPU writes directly to VRAM (Texture2DRD). Zstd tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs."
+text = "Caveat: DS CPU decompresses on CPU threads; by default its timing includes CPU-side chunk stitching and RenderingDevice::texture_update() submission (not a GPU DMA completion fence). SF CPU is an isolated FallbackBackend using buffered OS page-cached reads. DS GPU writes directly to VRAM (Texture2DRD). Zstd tier 2 (GPU_FALLBACK) can be slower than DS CPU on older GPUs."
 autowrap_mode = 3
 
 [node name="FooterBox" type="VBoxContainer" parent="Margin/Layout"]

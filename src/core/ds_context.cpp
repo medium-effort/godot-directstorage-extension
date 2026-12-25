@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -2992,6 +2993,23 @@ int64_t DSContext::_debug_zstd_enqueue_request_count_for_testing() const {
 #endif
 }
 
+void DSContext::_debug_set_codec_benchmark_editor_host_override_for_testing(int p_value) {
+	_debug_codec_benchmark_editor_host_override_for_testing = p_value;
+}
+
+void DSContext::_debug_reset_codec_benchmark_upload_rid_counts_for_testing() {
+	_debug_codec_benchmark_upload_created_for_testing = 0;
+	_debug_codec_benchmark_upload_freed_for_testing = 0;
+}
+
+int64_t DSContext::_debug_codec_benchmark_upload_rids_created_for_testing() const {
+	return _debug_codec_benchmark_upload_created_for_testing;
+}
+
+int64_t DSContext::_debug_codec_benchmark_upload_rids_freed_for_testing() const {
+	return _debug_codec_benchmark_upload_freed_for_testing;
+}
+
 void DSContext::_debug_set_gpu_decompression_config_locked_off_for_testing(bool p_value) {
 #ifdef _WIN32
 	// Test-only seam, see the header. Takes the reader lock so the forced state
@@ -3318,11 +3336,13 @@ void DSContext::_codec_benchmark_cleanup_temp_locked() {
 	job.temp_dir = String();
 }
 
-bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_elapsed_ms, String &r_error) {
-	r_elapsed_ms = 0.0;
+bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_io_ms, double &r_upload_ms,
+		String &r_error, int p_frame_override) {
+	r_io_ms = 0.0;
+	r_upload_ms = 0.0;
 	CodecBenchmarkJob &job = codec_benchmark_job;
 	const CodecBenchmarkFixture &fx = job.fixtures[p_format];
-	const int frames = job.payload_frames;
+	const int frames = p_frame_override > 0 ? std::min(p_frame_override, job.payload_frames) : job.payload_frames;
 	// Chunked fixtures (Zstd) submit one request per chunk; single-stream
 	// fixtures submit the whole mip entry once per frame.
 	const bool chunked = fx.chunk_offsets.size() > 1;
@@ -3334,6 +3354,126 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 	// chunk uncompressed sizes exactly as the loader's chunked GPU units do.
 	const int64_t rows_per_chunk = chunked ? std::max<int64_t>(1, fx.chunk_uncompressed[0] / 2048) : 512;
 
+	RenderingDevice *rd = nullptr;
+	Vector<RID> textures;
+	const bool upload_enabled = (p_route == "cpu" || p_route == "software_fallback") && job.include_vram_upload;
+	auto free_upload_textures = [&]() {
+		if (!upload_enabled || rd == nullptr) {
+			return;
+		}
+		for (int i = 0; i < textures.size(); i++) {
+			rd->free_rid(textures[i]);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			_debug_codec_benchmark_upload_freed_for_testing++;
+#endif
+		}
+		textures.clear();
+	};
+	if (p_route == "gpu" || upload_enabled) {
+		RenderingServer *rs = safe_get_rendering_server();
+		rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+		if (rd == nullptr) {
+			r_error = "RenderingDevice unavailable";
+			return false;
+		}
+		Ref<RDTextureFormat> texture_format;
+		texture_format.instantiate();
+		texture_format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+		texture_format->set_width(512);
+		texture_format->set_height(512);
+		texture_format->set_mipmaps(1);
+		const uint32_t usage_bits = upload_enabled
+				? (static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT) |
+						static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_CAN_UPDATE_BIT))
+				: static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+		texture_format->set_usage_bits(usage_bits);
+		Ref<RDTextureView> texture_view;
+		texture_view.instantiate();
+		for (int i = 0; i < frames; i++) {
+			RID tex = rd->texture_create(texture_format, texture_view, TypedArray<PackedByteArray>());
+			if (!tex.is_valid()) {
+				for (int t = 0; t < textures.size(); t++) {
+					rd->free_rid(textures[t]);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+					if (upload_enabled) {
+						_debug_codec_benchmark_upload_freed_for_testing++;
+					}
+#endif
+				}
+				textures.clear();
+				r_error = "GPU texture creation failed";
+				return false;
+			}
+			textures.push_back(tex);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+			if (upload_enabled) {
+				_debug_codec_benchmark_upload_created_for_testing++;
+			}
+#endif
+		}
+	}
+	std::vector<PackedByteArray> completed_buffers;
+	if (upload_enabled) {
+		completed_buffers.resize(static_cast<size_t>(frames) * chunk_count);
+	}
+	auto run_vram_upload = [&](const std::vector<PackedByteArray> &p_completed_buffers, double &r_upload_elapsed_ms, String &r_upload_error) -> bool {
+		r_upload_elapsed_ms = 0.0;
+		if (!upload_enabled || rd == nullptr) {
+			r_upload_error = "RenderingDevice unavailable";
+			return false;
+		}
+		const int64_t frame_bytes = static_cast<int64_t>(512) * 512 * 4;
+		PackedByteArray scratch;
+		if (chunked) {
+			scratch.resize(frame_bytes);
+		}
+		bool all_uploaded = true;
+		const auto upload_start = std::chrono::steady_clock::now();
+		for (int frame = 0; frame < frames && all_uploaded; frame++) {
+			const PackedByteArray *upload_bytes = nullptr;
+			if (chunked) {
+				uint8_t *dst = scratch.ptrw();
+				int64_t offset = 0;
+				for (size_t chunk = 0; chunk < chunk_count; chunk++) {
+					const PackedByteArray &part = p_completed_buffers[static_cast<size_t>(frame) * chunk_count + chunk];
+					const int64_t part_size = chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed);
+					if (part.size() != part_size || offset > frame_bytes || part_size > frame_bytes - offset) {
+						r_upload_error = "benchmark chunk buffer size mismatch during upload";
+						all_uploaded = false;
+						break;
+					}
+					std::memcpy(dst + offset, part.ptr(), static_cast<size_t>(part_size));
+					offset += part_size;
+				}
+				if (!all_uploaded) {
+					break;
+				}
+				if (offset != frame_bytes) {
+					r_upload_error = "benchmark chunk stitching did not produce a full frame";
+					all_uploaded = false;
+					break;
+				}
+				upload_bytes = &scratch;
+			} else {
+				const PackedByteArray &frame_buffer = p_completed_buffers[static_cast<size_t>(frame)];
+				if (frame_buffer.size() != frame_bytes) {
+					r_upload_error = "benchmark frame buffer size mismatch during upload";
+					all_uploaded = false;
+					break;
+				}
+				upload_bytes = &frame_buffer;
+			}
+			const Error upload_err = rd->texture_update(textures[frame], 0, *upload_bytes);
+			if (upload_err != OK) {
+				r_upload_error = "texture_update failed (error " + String::num_int64(static_cast<int64_t>(upload_err)) + ")";
+				all_uploaded = false;
+				break;
+			}
+		}
+		r_upload_elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_start).count();
+		return all_uploaded;
+	};
+
 	if (p_route == "software_fallback") {
 		// Isolated backend instance: the live DSContext backend is never
 		// touched. submit_async() + bounded wait keeps the measurement on
@@ -3341,6 +3481,9 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 		FallbackBackend *fallback = memnew(FallbackBackend);
 		if (!fallback->initialize()) {
 			memdelete(fallback);
+			if (upload_enabled) {
+				free_upload_textures();
+			}
 			r_error = "FallbackBackend initialize failed";
 			return false;
 		}
@@ -3370,14 +3513,14 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 			}
 		}
 		// Timed region: backend execution only. Enqueue above and
-		// collect/shutdown below stay outside r_elapsed_ms.
+		// collect/shutdown below stay outside r_io_ms.
 		const auto batch_start = std::chrono::steady_clock::now();
 		fallback->submit_async();
 		const auto deadline = batch_start + std::chrono::seconds(30);
 		while (!fallback->is_batch_complete() && std::chrono::steady_clock::now() < deadline) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
-		r_elapsed_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
+		r_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
 		fallback->collect_completed_results();
 		bool all_done = enqueue_ok && fallback->is_batch_complete();
 		if (all_done) {
@@ -3393,41 +3536,49 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 		}
 		fallback->shutdown();
 		memdelete(fallback);
+		if (all_done && upload_enabled) {
+			for (int frame = 0; frame < frames && all_done; frame++) {
+				for (size_t chunk = 0; chunk < chunk_count && all_done; chunk++) {
+					const int req_index = frame * static_cast<int>(chunk_count) + static_cast<int>(chunk);
+					if (req_index < 0 || req_index >= requests.size()) {
+						all_done = false;
+						if (r_error.is_empty()) {
+							r_error = "SoftwareFallback leg request buffer missing";
+						}
+						break;
+					}
+					const PackedByteArray buffer = requests[req_index]->get_destination_buffer();
+					const int64_t expected = chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed);
+					if (buffer.size() != expected) {
+						all_done = false;
+						if (r_error.is_empty()) {
+							r_error = "benchmark destination buffer size mismatch";
+						}
+						break;
+					}
+					completed_buffers[static_cast<size_t>(frame) * chunk_count + chunk] = buffer;
+				}
+			}
+			if (all_done) {
+				String upload_error;
+				double upload_elapsed_ms = 0.0;
+				if (!run_vram_upload(completed_buffers, upload_elapsed_ms, upload_error)) {
+					all_done = false;
+					if (r_error.is_empty()) {
+						r_error = upload_error;
+					}
+				}
+				r_upload_ms = upload_elapsed_ms;
+			}
+		}
+		if (upload_enabled) {
+			// Fallback CPU probes are isolated and not owned by DirectStorage DMA.
+			free_upload_textures();
+		}
 		if (!all_done && r_error.is_empty()) {
 			r_error = "SoftwareFallback leg did not complete";
 		}
 		return all_done;
-	}
-
-	RenderingDevice *rd = nullptr;
-	Vector<RID> textures;
-	if (p_route == "gpu") {
-		RenderingServer *rs = safe_get_rendering_server();
-		rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
-		if (rd == nullptr) {
-			r_error = "RenderingDevice unavailable";
-			return false;
-		}
-		Ref<RDTextureFormat> texture_format;
-		texture_format.instantiate();
-		texture_format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
-		texture_format->set_width(512);
-		texture_format->set_height(512);
-		texture_format->set_mipmaps(1);
-		texture_format->set_usage_bits(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
-		Ref<RDTextureView> texture_view;
-		texture_view.instantiate();
-		for (int i = 0; i < frames; i++) {
-			RID tex = rd->texture_create(texture_format, texture_view, TypedArray<PackedByteArray>());
-			if (!tex.is_valid()) {
-				for (int t = 0; t < textures.size(); t++) {
-					rd->free_rid(textures[t]);
-				}
-				r_error = "GPU texture creation failed";
-				return false;
-			}
-			textures.push_back(tex);
-		}
 	}
 
 	// One backend batch slot admits at most per_slot_request_ceiling()
@@ -3437,6 +3588,7 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 	const size_t max_requests_per_batch =
 			std::max<size_t>(1, dsgd_budget::per_slot_request_ceiling(get_queue_capacity()));
 	Vector<Ref<DSRequest>> batch_requests;
+	std::vector<std::pair<int, size_t>> batch_indices;
 	bool enqueue_ok = true;
 	bool any_request_failed = false;
 	bool all_drained = true;
@@ -3449,7 +3601,7 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 		const auto batch_start = std::chrono::steady_clock::now();
 		flush_batch();
 		const bool drained = is_batch_complete() || wait_for_completion(20000);
-		r_elapsed_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
+		r_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
 		if (!drained) {
 			all_drained = false;
 		} else {
@@ -3467,7 +3619,24 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 			}
 		}
 		collect_completed_results();
+		if (upload_enabled && drained && !any_request_failed) {
+			for (int i = 0; i < batch_requests.size(); i++) {
+				const int frame_index = batch_indices[i].first;
+				const size_t chunk_index = batch_indices[i].second;
+				const PackedByteArray buffer = batch_requests[i]->get_destination_buffer();
+				const int64_t expected = chunk_field(fx.chunk_uncompressed, chunk_index, fx.mip_uncompressed);
+				if (buffer.size() != expected) {
+					any_request_failed = true;
+					if (r_error.is_empty()) {
+						r_error = "benchmark destination buffer size mismatch";
+					}
+					break;
+				}
+				completed_buffers[static_cast<size_t>(frame_index) * chunk_count + chunk_index] = buffer;
+			}
+		}
 		batch_requests.clear();
+		batch_indices.clear();
 		return drained;
 	};
 	for (int frame = 0; frame < frames && !stop_enqueue; frame++) {
@@ -3525,6 +3694,7 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 				break;
 			}
 			batch_requests.push_back(req);
+			batch_indices.emplace_back(frame, chunk);
 			if (static_cast<size_t>(batch_requests.size()) >= max_requests_per_batch) {
 				if (!flush_sub_batch()) {
 					// DMA may still own the GPU probe textures; stop here
@@ -3538,7 +3708,18 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 	if (!batch_requests.is_empty()) {
 		flush_sub_batch();
 	}
-	const bool all_done = enqueue_ok && all_drained && !any_request_failed;
+	bool all_done = enqueue_ok && all_drained && !any_request_failed;
+	if (upload_enabled && all_done) {
+		String upload_error;
+		double upload_elapsed_ms = 0.0;
+		if (!run_vram_upload(completed_buffers, upload_elapsed_ms, upload_error)) {
+			all_done = false;
+			if (r_error.is_empty()) {
+				r_error = upload_error;
+			}
+		}
+		r_upload_ms = upload_elapsed_ms;
+	}
 	if (p_route == "gpu") {
 		if (all_drained) {
 			for (int i = 0; i < textures.size(); i++) {
@@ -3549,6 +3730,10 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 			// over freeing a RID under an in-flight fence.
 			UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark GPU leg did not drain; leaking probe textures deliberately.");
 		}
+	} else if (upload_enabled) {
+		// CPU destinations live in system memory; probe textures are never
+		// owned by in-flight DirectStorage DMA, so free them on every path.
+		free_upload_textures();
 	}
 	collect_completed_results();
 	if (!all_done && r_error.is_empty()) {
@@ -3559,6 +3744,18 @@ bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_form
 
 Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) const {
 	const CodecBenchmarkJob &job = codec_benchmark_job;
+	auto array_median = [](const Array &p_values) -> double {
+		if (p_values.is_empty()) {
+			return 0.0;
+		}
+		std::vector<double> values;
+		values.reserve(static_cast<size_t>(p_values.size()));
+		for (int i = 0; i < p_values.size(); i++) {
+			values.push_back(static_cast<double>(p_values[i]));
+		}
+		std::sort(values.begin(), values.end());
+		return values[values.size() / 2];
+	};
 	Dictionary out;
 	out["job_id"] = job.id;
 	out["status"] = p_status;
@@ -3590,6 +3787,13 @@ Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) c
 			min_ms = sorted.front();
 			max_ms = sorted.back();
 		}
+		const bool upload_timed_for_leg = (route == "cpu" || route == "software_fallback") && job.include_vram_upload;
+		const double io_median_ms = upload_timed_for_leg
+				? array_median(static_cast<Array>(leg.get("io_times_ms", Array())))
+				: median_ms;
+		const double upload_ms = upload_timed_for_leg
+				? array_median(static_cast<Array>(leg.get("upload_times_ms", Array())))
+				: 0.0;
 		const CodecBenchmarkFixture &fx = job.fixtures[format];
 		const int64_t payload_bytes = static_cast<int64_t>(job.payload_frames) * fx.mip_uncompressed;
 		const int64_t compressed_bytes = static_cast<int64_t>(job.payload_frames) * fx.mip_size;
@@ -3604,9 +3808,12 @@ Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) c
 		entry["status"] = status;
 		entry["error"] = leg.get("error", String());
 		entry["iterations_done"] = leg.get("iterations_done", int64_t(0));
+		entry["times_ms"] = leg.get("times_ms", Array());
 		entry["median_ms"] = median_ms;
 		entry["min_ms"] = min_ms;
 		entry["max_ms"] = max_ms;
+		entry["io_median_ms"] = io_median_ms;
+		entry["upload_ms"] = upload_ms;
 		entry["payload_bytes"] = payload_bytes;
 		entry["compressed_bytes"] = compressed_bytes;
 		entry["throughput_mibps"] = throughput;
@@ -3634,7 +3841,7 @@ Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) c
 		static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
 		for (int codec = 0; codec < 3; codec++) {
 			double gpu_ms = 0.0;
-			double ram_ms = 0.0;
+			double cpu_ms = 0.0;
 			for (int li = 0; li < legs_out.size(); li++) {
 				Dictionary entry = legs_out[li];
 				if (String(entry.get("codec", String())) != codec_names[codec]) {
@@ -3645,22 +3852,27 @@ Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) c
 				}
 				if (String(entry.get("route", String())) == "gpu") {
 					gpu_ms = static_cast<double>(entry.get("median_ms", 0.0));
-				} else if (String(entry.get("route", String())) == "ram") {
-					ram_ms = static_cast<double>(entry.get("median_ms", 0.0));
+				} else if (String(entry.get("route", String())) == "cpu") {
+					cpu_ms = static_cast<double>(entry.get("median_ms", 0.0));
 				}
 			}
+			const double margin_pct = 15.0;
 			Dictionary rec;
-			if (gpu_ms > 0.0 && ram_ms > 0.0) {
-				const bool gpu_wins = gpu_ms < ram_ms;
-				const double ratio = gpu_wins ? ram_ms / gpu_ms : gpu_ms / ram_ms;
-				rec["route"] = gpu_wins ? "gpu" : "ram";
+			if (gpu_ms > 0.0 && cpu_ms > 0.0) {
+				const bool gpu_wins = gpu_ms < cpu_ms;
+				const double ratio = gpu_wins ? cpu_ms / gpu_ms : gpu_ms / cpu_ms;
+				rec["route"] = gpu_wins ? "gpu" : "cpu";
 				rec["speedup_ratio"] = ratio;
-				rec["margin_met"] = ratio >= 1.15;
+				rec["margin_met"] = ratio >= 1.0 + margin_pct / 100.0;
 			} else {
 				rec["route"] = "unavailable";
 				rec["speedup_ratio"] = 0.0;
 				rec["margin_met"] = false;
 			}
+			rec["margin_pct"] = margin_pct;
+			rec["cpu_tradeoff_note"] = job.include_vram_upload
+					? String("DS CPU median includes CPU-side chunk stitching and RenderingDevice::texture_update() submission; it is not a GPU DMA completion fence.")
+					: String("DS CPU median omits RAM-to-VRAM upload; RenderingDevice::texture_update() submission was not timed.");
 			recommendations[codec_names[codec]] = rec;
 		}
 	}
@@ -3694,13 +3906,30 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 		return 0;
 	}
 
-	String target_dir = "res://.godot/dsgd";
-	if (p_options.has("target_dir")) {
-		target_dir = String(p_options["target_dir"]);
+	if (!p_options.has("target_dir")) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) +
+				"Codec benchmark requires an explicit target_dir option (for example res://.godot/dsgd or a folder on the benchmark volume).");
+		return 0;
 	}
-	target_dir = codec_benchmark_normalize_target_dir(target_dir);
+	String target_dir = codec_benchmark_normalize_target_dir(String(p_options["target_dir"]));
 	if (target_dir.is_empty()) {
-		target_dir = "res://.godot/dsgd";
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark target_dir must not be empty.");
+		return 0;
+	}
+	bool editor_host = false;
+	Engine *engine = Engine::get_singleton();
+	if (engine != nullptr) {
+		editor_host = engine->is_editor_hint();
+	}
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	if (_debug_codec_benchmark_editor_host_override_for_testing >= 0) {
+		editor_host = _debug_codec_benchmark_editor_host_override_for_testing != 0;
+	}
+#endif
+	if (!editor_host && target_dir.begins_with("res://")) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) +
+				"Codec benchmark target_dir cannot use res:// outside the editor; use user:// or an absolute path: " + target_dir);
+		return 0;
 	}
 	int64_t payload_mb = 16;
 	if (p_options.has("payload_mb")) {
@@ -3719,6 +3948,10 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 	bool clean_fixtures = false;
 	if (p_options.has("clean_fixtures")) {
 		clean_fixtures = static_cast<bool>(p_options["clean_fixtures"]);
+	}
+	bool include_vram_upload = true;
+	if (p_options.has("include_vram_upload")) {
+		include_vram_upload = static_cast<bool>(p_options["include_vram_upload"]);
 	}
 	Array codec_filter;
 	if (p_options.has("codecs")) {
@@ -3778,11 +4011,16 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 	}
 	const bool is_d3d12 = is_d3d12_backend();
 	const String active_name = get_active_backend_name();
+	job.include_vram_upload = include_vram_upload && is_d3d12 && bench_rd != nullptr;
 
 	job.warnings.push_back("warm_cache_probe");
 	if (bench_rd == nullptr) {
 		job.warnings.push_back("no_rendering_device");
 	}
+
+	const bool gdeflate_gpu_enabled = is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_GDEFLATE);
+	const bool zstd_gpu_enabled = is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD);
+	const bool raw_gpu_enabled = is_gpu_decompression_enabled() || zstd_gpu_enabled;
 
 	static const char *codec_names[3] = { "none", "gdeflate", "zstd" };
 	for (int codec = 0; codec < 3; codec++) {
@@ -3798,7 +4036,7 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 				continue;
 			}
 		}
-		const char *routes[3] = { "gpu", "ram", "software_fallback" };
+		const char *routes[3] = { "gpu", "cpu", "software_fallback" };
 		const int route_count = include_fallback ? 3 : 2;
 		for (int r = 0; r < route_count; r++) {
 			CodecBenchmarkLegState leg;
@@ -3814,9 +4052,18 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 			} else if (String(routes[r]) == "gpu" && bench_rd == nullptr) {
 				leg.status = "skipped";
 				leg.error = "RenderingDevice unavailable";
+			} else if (String(routes[r]) == "gpu" && codec == static_cast<int>(DSRequest::COMPRESSION_GDEFLATE) && !gdeflate_gpu_enabled) {
+				leg.status = "skipped";
+				leg.error = "GDeflate GPU decompression is disabled or unavailable (requires tier >= 2 and enabled GPU path)";
+			} else if (String(routes[r]) == "gpu" && codec == static_cast<int>(DSRequest::COMPRESSION_ZSTD) && !zstd_gpu_enabled) {
+				leg.status = "skipped";
+				leg.error = "Zstd GPU decompression is disabled or unavailable (requires tier >= 2 and use_gpu_zstd_decompression enabled)";
+			} else if (String(routes[r]) == "gpu" && codec == static_cast<int>(DSRequest::COMPRESSION_NONE) && !raw_gpu_enabled) {
+				leg.status = "skipped";
+				leg.error = "GPU upload path is disabled (GPU decompression disabled or unavailable)";
 			} else if (String(routes[r]) == "software_fallback" && active_name == "SoftwareFallback") {
 				leg.status = "skipped";
-				leg.error = "active backend is already SoftwareFallback (see the ram leg)";
+				leg.error = "active backend is already SoftwareFallback (see the cpu leg)";
 			} else if (String(routes[r]) == "software_fallback" && codec == static_cast<int>(DSRequest::COMPRESSION_NONE)) {
 				leg.status = "skipped";
 				leg.error = "Unmeasurable: buffered OS page-cache read (measures RAM memcpy, not disk)";
@@ -3827,6 +4074,8 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 			leg_dict["format"] = static_cast<int64_t>(leg.format);
 			leg_dict["iterations_done"] = int64_t(0);
 			leg_dict["times_ms"] = leg.times_ms;
+			leg_dict["io_times_ms"] = Array();
+			leg_dict["upload_times_ms"] = Array();
 			leg_dict["status"] = leg.status;
 			leg_dict["error"] = leg.error;
 			job.legs.push_back(leg_dict);
@@ -3852,6 +4101,7 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 	fingerprint["iterations"] = iterations;
 	fingerprint["fixtures_reused"] = job.fixtures_reused;
 	fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+	fingerprint["include_vram_upload"] = job.include_vram_upload;
 	job.fingerprint = fingerprint;
 	job.active = true;
 	job.finished = false;
@@ -3891,28 +4141,59 @@ Dictionary DSContext::poll_codec_benchmark(int64_t p_job_id) {
 			job.leg_index++;
 			continue;
 		}
-		const String route = String(leg.get("route", "ram"));
+		const String route = String(leg.get("route", "cpu"));
 		const int format = static_cast<int>(static_cast<int64_t>(leg.get("format", int64_t(0))));
+		if (iterations_done == 0 && route == "gpu") {
+			const int warmup_frames = std::max(1, std::min(4, job.payload_frames));
+			double warmup_io_ms = 0.0;
+			double warmup_upload_ms = 0.0;
+			String warmup_error;
+			if (!_codec_benchmark_run_iteration(route, format, warmup_io_ms, warmup_upload_ms, warmup_error, warmup_frames)) {
+				leg["status"] = "failed";
+				leg["error"] = warmup_error.is_empty() ? String("GPU warmup pass failed") : warmup_error;
+				job.legs[job.leg_index] = leg;
+				job.leg_index++;
+				break;
+			}
+		}
 		String error;
 		// Elapsed time comes from inside the iteration (flush-to-completion
 		// only); texture create/free, enqueue, and collect stay untimed.
-		double elapsed_ms = 0.0;
-		const bool ok = _codec_benchmark_run_iteration(route, format, elapsed_ms, error);
+		double io_ms = 0.0;
+		double upload_ms = 0.0;
+		const bool ok = _codec_benchmark_run_iteration(route, format, io_ms, upload_ms, error);
 		if (ok) {
 			Array times = leg.get("times_ms", Array());
-			times.push_back(elapsed_ms);
+			times.push_back(io_ms + upload_ms);
 			leg["times_ms"] = times;
+			Array io_times = leg.get("io_times_ms", Array());
+			io_times.push_back(io_ms);
+			leg["io_times_ms"] = io_times;
+			Array upload_times = leg.get("upload_times_ms", Array());
+			upload_times.push_back(upload_ms);
+			leg["upload_times_ms"] = upload_times;
 			leg["iterations_done"] = iterations_done + 1;
 			leg["status"] = iterations_done + 1 >= job.iterations ? "done" : "running";
 			job.legs[job.leg_index] = leg;
 			if (iterations_done + 1 >= job.iterations) {
 				job.leg_index++;
-				continue;
 			}
 		} else {
 			leg["status"] = "failed";
 			leg["error"] = error;
 			job.legs[job.leg_index] = leg;
+			job.leg_index++;
+		}
+		// Strict pacing: at most one timed iteration per poll call.
+		break;
+	}
+	// Skip trailing skipped/failed legs only. This detects completion when the
+	// final timed iteration is followed by terminal legs without starting
+	// another timed iteration in the same poll.
+	while (job.leg_index >= 0 && job.leg_index < job.legs.size()) {
+		const Dictionary leg = job.legs[job.leg_index];
+		const String status = String(leg.get("status", "pending"));
+		if (status == "skipped" || status == "failed") {
 			job.leg_index++;
 			continue;
 		}

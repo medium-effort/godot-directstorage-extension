@@ -219,6 +219,7 @@ private:
 		int iterations = 3;
 		bool include_fallback = false;
 		bool clean_fixtures = false;
+		bool include_vram_upload = false;
 		bool fixtures_reused = false;
 		double fixture_settle_ms = 0.0;
 		String temp_dir;
@@ -231,9 +232,15 @@ private:
 	CodecBenchmarkJob codec_benchmark_job;
 	int64_t next_codec_benchmark_job_id = 1;
 	mutable std::mutex codec_benchmark_mutex;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	int _debug_codec_benchmark_editor_host_override_for_testing = -1;
+	int64_t _debug_codec_benchmark_upload_created_for_testing = 0;
+	int64_t _debug_codec_benchmark_upload_freed_for_testing = 0;
+#endif
 	bool _codec_benchmark_setup_fixtures(const PackedByteArray &p_payload, String &r_error, bool &r_any_created);
 	double _codec_benchmark_settle_after_create();
-	bool _codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_elapsed_ms, String &r_error);
+	bool _codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_io_ms, double &r_upload_ms,
+			String &r_error, int p_frame_override = 0);
 	void _codec_benchmark_cleanup_temp_locked();
 	Dictionary _codec_benchmark_snapshot_locked(const String &p_status) const;
 	void _codec_benchmark_finish_locked(bool p_cancelled);
@@ -757,6 +764,15 @@ public:
 	// enqueue call. Never bound in _bind_methods().
 	void _debug_reset_zstd_enqueue_request_count_for_testing();
 	int64_t _debug_zstd_enqueue_request_count_for_testing() const;
+	// Test-only seam: overrides the editor-hint gate for codec benchmark
+	// target_dir validation (-1 = real Engine::is_editor_hint(), 0 = non-editor,
+	// 1 = editor). Never bound in _bind_methods().
+	void _debug_set_codec_benchmark_editor_host_override_for_testing(int p_value);
+	// Test-only observation: CPU-upload benchmark probe textures created and
+	// freed. Never bound in _bind_methods().
+	void _debug_reset_codec_benchmark_upload_rid_counts_for_testing();
+	int64_t _debug_codec_benchmark_upload_rids_created_for_testing() const;
+	int64_t _debug_codec_benchmark_upload_rids_freed_for_testing() const;
 	// Test-only seam: number of backends deliberately left unreleased because a drain
 	// timeout detached their completion thread. Never bound in _bind_methods().
 	int _debug_abandoned_backend_count_for_testing() const;

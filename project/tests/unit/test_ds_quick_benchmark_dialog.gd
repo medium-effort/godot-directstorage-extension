@@ -11,7 +11,7 @@ const DIALOG = preload("res://addons/directstorage_accelerator/tools/ds_quick_be
 const DIALOG_SCENE = preload("res://addons/directstorage_accelerator/tools/ds_quick_benchmark_dialog.tscn")
 
 
-func _leg(route: String, median_ms: float, status: String = "done") -> Dictionary:
+func _leg(route: String, median_ms: float, status: String = "done", io_median_ms: float = -1.0, upload_ms: float = 0.0) -> Dictionary:
 	return {
 		"codec": "zstd",
 		"route": route,
@@ -21,6 +21,8 @@ func _leg(route: String, median_ms: float, status: String = "done") -> Dictionar
 		"median_ms": median_ms,
 		"min_ms": median_ms * 0.9,
 		"max_ms": median_ms * 1.1,
+		"io_median_ms": median_ms if io_median_ms < 0.0 else io_median_ms,
+		"upload_ms": upload_ms,
 		"payload_bytes": 16 * 1024 * 1024,
 		"compressed_bytes": 8 * 1024 * 1024,
 		"throughput_mibps": 16000.0 / median_ms,
@@ -29,15 +31,15 @@ func _leg(route: String, median_ms: float, status: String = "done") -> Dictionar
 
 
 func test_fastest_routes_picks_lowest_median() -> void:
-	var legs: Array = [_leg("gpu", 120.0), _leg("ram", 80.0), _leg("software_fallback", 200.0)]
+	var legs: Array = [_leg("gpu", 120.0), _leg("cpu", 80.0), _leg("software_fallback", 200.0)]
 	var fastest: Dictionary = DIALOG.fastest_routes(legs)
-	assert_eq(String(fastest.get("zstd", "")), "ram")
+	assert_eq(String(fastest.get("zstd", "")), "cpu")
 
 
 func test_fastest_routes_ignores_failed_legs() -> void:
-	var legs: Array = [_leg("gpu", 10.0, "failed"), _leg("ram", 80.0)]
+	var legs: Array = [_leg("gpu", 10.0, "failed"), _leg("cpu", 80.0)]
 	var fastest: Dictionary = DIALOG.fastest_routes(legs)
-	assert_eq(String(fastest.get("zstd", "")), "ram")
+	assert_eq(String(fastest.get("zstd", "")), "cpu")
 
 
 func test_format_report_includes_caveats_and_recommendations() -> void:
@@ -52,23 +54,65 @@ func test_format_report_includes_caveats_and_recommendations() -> void:
 			"dedicated_vram_mb": 4096,
 			"is_uma": false,
 			"target_dir": "res://.godot/dsgd",
+			"drive": {"drive": "D:\\"},
+			"fixtures_reused": true,
+			"fixture_settle_ms": 0.0,
 			"payload_mb": 16,
 			"iterations": 3,
+			"include_vram_upload": true,
 		},
 		"warnings": ["warm_cache_probe"],
-		"legs": [_leg("gpu", 120.0), _leg("ram", 80.0)],
+		"legs": [_leg("gpu", 120.0), _leg("cpu", 80.0, "done", 70.0, 10.0), _leg("software_fallback", 40.0, "done", 32.0, 8.0)],
 		"recommendations": {
-			"zstd": {"route": "ram", "speedup_ratio": 1.5, "margin_met": true},
+			"zstd": {"route": "cpu", "speedup_ratio": 1.5, "margin_met": true},
 		},
 	}
 	var report: String = DIALOG.format_report(results)
 	assert_true(report.contains("# dsgd Quick Codec Benchmark"))
 	assert_true(report.contains("template_debug"))
+	assert_true(report.contains("- Target dir: res://.godot/dsgd | Drive: D:\\ | Payload: 16 MiB x 3 iterations"))
+	assert_true(report.contains("- Fixtures reused: true | Fixture settle: 0.0 ms | Include VRAM upload: true"))
 	assert_true(report.contains("warm_cache_probe"))
-	assert_true(report.contains("| zstd | ram |"))
-	assert_true(report.contains("zstd: ram was fastest"))
+	assert_true(report.contains("| zstd | cpu |"))
+	assert_true(report.contains("| zstd | software_fallback |"))
+	assert_true(report.contains("zstd: cpu was fastest"))
+	assert_true(report.contains("CPU / SF CPU timing splits:"))
+	assert_true(report.contains("- zstd CPU: 70.0 ms decode + 10.0 ms upload (median 80.0 ms)"))
+	assert_true(report.contains("- zstd SF CPU: 32.0 ms decode + 8.0 ms upload (median 40.0 ms); buffered OS page-cached reads"))
+	assert_true(report.contains("texture_update() submission"))
 	assert_true(report.contains("nothing was applied"))
 	assert_true(report.contains("GPU_FALLBACK"))
+
+
+func test_format_report_omitted_upload_caveat() -> void:
+	var results := {
+		"status": "done",
+		"fingerprint": {"include_vram_upload": false},
+		"legs": [_leg("gpu", 120.0), _leg("cpu", 80.0)],
+		"recommendations": {
+			"zstd": {"route": "gpu", "speedup_ratio": 1.5, "margin_met": true},
+		},
+	}
+	var report: String = DIALOG.format_report(results)
+	assert_true(report.contains("- Fixtures reused: ? | Fixture settle: ? ms | Include VRAM upload: false"))
+	assert_false(report.contains("CPU timing splits:"))
+	assert_true(report.contains("omits RAM-to-VRAM upload"))
+	assert_true(report.contains("not timed"))
+
+
+func test_format_report_software_fallback_ram_only_note() -> void:
+	var results := {
+		"status": "done",
+		"fingerprint": {"include_vram_upload": false},
+		"legs": [_leg("gpu", 120.0), _leg("cpu", 80.0), _leg("software_fallback", 60.0)],
+		"recommendations": {
+			"zstd": {"route": "gpu", "speedup_ratio": 1.5, "margin_met": true},
+		},
+	}
+	var report: String = DIALOG.format_report(results)
+	assert_true(report.contains("CPU / SF CPU timing splits:"))
+	assert_true(report.contains("- zstd SF CPU: RAM-only (upload not timed); buffered OS page-cached reads"))
+	assert_true(report.contains("SF CPU uses buffered OS page-cached reads"))
 
 
 func test_display_label_formatters() -> void:
@@ -76,8 +120,9 @@ func test_display_label_formatters() -> void:
 	assert_eq(DIALOG.format_codec_label("gdeflate"), "GDeflate")
 	assert_eq(DIALOG.format_codec_label("zstd"), "Zstd")
 	assert_eq(DIALOG.format_route_label("gpu"), "DS GPU")
-	assert_eq(DIALOG.format_route_label("ram"), "DS CPU")
+	assert_eq(DIALOG.format_route_label("cpu"), "DS CPU")
 	assert_eq(DIALOG.format_route_label("software_fallback"), "SF CPU")
+	assert_eq(DIALOG.format_route_short("cpu"), "DS CPU")
 	assert_eq(DIALOG.format_tier_short(3), "T3 Opt")
 	assert_eq(DIALOG.format_tier_short(2), "T2 Fallback")
 	assert_eq(DIALOG.format_tier_short(1), "T1 CPU")
@@ -113,6 +158,7 @@ func test_format_drive_summary_states() -> void:
 	var gdignore_summary: Dictionary = DIALOG.format_drive_summary(nvme, true)
 	assert_eq(String(gdignore_summary["state"]), "warn")
 	assert_true(String(gdignore_summary["warning"]).contains(".gdignore"))
+	assert_true(String(gdignore_summary["warning"]).contains("res://.godot/dsgd"))
 
 	var blocked := nvme.duplicate()
 	blocked["bypassio_supported"] = false
@@ -144,8 +190,11 @@ func test_format_drive_summary_states() -> void:
 
 func test_format_leg_note_caveats_and_errors() -> void:
 	assert_true(DIALOG.format_leg_note("zstd", "gpu", 2, "done", "").contains("GPU_FALLBACK"))
-	assert_true(DIALOG.format_leg_note("gdeflate", "ram", 3, "done", "").contains("ImageTexture"))
+	assert_true(DIALOG.format_leg_note("gdeflate", "cpu", 3, "done", "", 80.0, 10.0).contains("RAM + texture upload (80.0 + 10.0 ms)"))
+	assert_true(DIALOG.format_leg_note("gdeflate", "cpu", 3, "done", "").contains("upload not timed"))
 	assert_true(DIALOG.format_leg_note("gdeflate", "gpu", 3, "done", "").contains("Texture2DRD"))
+	assert_true(DIALOG.format_leg_note("gdeflate", "software_fallback", 1, "done", "", 32.0, 8.0).contains("RAM + texture upload (32.0 + 8.0 ms); SF CPU uses buffered OS page-cached reads"))
+	assert_true(DIALOG.format_leg_note("gdeflate", "software_fallback", 1, "done", "").contains("RAM-only (upload not timed); SF CPU uses buffered OS page-cached reads"))
 	assert_eq(DIALOG.format_leg_note("zstd", "gpu", 2, "failed", "boom"), "boom")
 
 
@@ -169,6 +218,13 @@ func test_dialog_scene_layout_and_snapshot_render() -> void:
 	var workload: OptionButton = dialog.get_node("%WorkloadOption") as OptionButton
 	assert_eq(workload.item_count, 2)
 	assert_eq(workload.selected, 0)
+	assert_eq(DIALOG.DEFAULT_TEMP_DIR, "res://.godot/dsgd")
+	var path_before_open: LineEdit = dialog.get_node("%PathEdit") as LineEdit
+	assert_eq(path_before_open.text, DIALOG.DEFAULT_TEMP_DIR)
+	var include_upload: CheckBox = dialog.get_node("%IncludeVramUploadCheck") as CheckBox
+	assert_not_null(include_upload)
+	assert_false(include_upload.visible)
+	assert_true(include_upload.button_pressed)
 
 	var tree: Tree = dialog.get_node("%ResultsTree") as Tree
 	assert_eq(tree.columns, 8)
@@ -186,20 +242,21 @@ func test_dialog_scene_layout_and_snapshot_render() -> void:
 	var snapshot := {
 		"status": "done",
 		"progress": 1.0,
+		"fingerprint": {"include_vram_upload": true},
 		"legs": [
-			{"codec": "none", "route": "gpu", "tier": 0, "status": "done", "error": "", "median_ms": 12.0, "min_ms": 11.0, "max_ms": 13.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 1333.3},
-			{"codec": "none", "route": "ram", "tier": 0, "status": "done", "error": "", "median_ms": 12.5, "min_ms": 12.0, "max_ms": 13.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 1280.0},
-			{"codec": "none", "route": "software_fallback", "tier": 1, "status": "skipped", "error": "Unmeasurable: buffered OS page-cache read (measures RAM memcpy, not disk)", "median_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 0.0},
-			{"codec": "gdeflate", "route": "gpu", "tier": 3, "status": "done", "error": "", "median_ms": 8.0, "min_ms": 7.5, "max_ms": 8.5, "payload_bytes": 16 * 1048576, "compressed_bytes": 6 * 1048576, "throughput_mibps": 2000.0},
-			{"codec": "gdeflate", "route": "ram", "tier": 3, "status": "done", "error": "", "median_ms": 20.0, "min_ms": 19.0, "max_ms": 21.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 6 * 1048576, "throughput_mibps": 800.0},
-			{"codec": "zstd", "route": "gpu", "tier": 2, "status": "done", "error": "", "median_ms": 24.0, "min_ms": 23.0, "max_ms": 25.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 666.7},
-			{"codec": "zstd", "route": "ram", "tier": 2, "status": "done", "error": "", "median_ms": 10.0, "min_ms": 9.5, "max_ms": 10.5, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 1600.0},
-			{"codec": "zstd", "route": "software_fallback", "tier": 1, "status": "skipped", "error": "test skip", "median_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 0.0},
+			{"codec": "none", "route": "gpu", "tier": 0, "status": "done", "error": "", "median_ms": 12.0, "min_ms": 11.0, "max_ms": 13.0, "io_median_ms": 12.0, "upload_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 1333.3},
+			{"codec": "none", "route": "cpu", "tier": 0, "status": "done", "error": "", "median_ms": 12.5, "min_ms": 12.0, "max_ms": 13.0, "io_median_ms": 12.5, "upload_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 1280.0},
+			{"codec": "none", "route": "software_fallback", "tier": 1, "status": "skipped", "error": "Unmeasurable: buffered OS page-cache read (measures RAM memcpy, not disk)", "median_ms": 0.0, "min_ms": 0.0, "max_ms": 0.0, "io_median_ms": 0.0, "upload_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 16 * 1048576, "throughput_mibps": 0.0},
+			{"codec": "gdeflate", "route": "gpu", "tier": 3, "status": "done", "error": "", "median_ms": 8.0, "min_ms": 7.5, "max_ms": 8.5, "io_median_ms": 8.0, "upload_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 6 * 1048576, "throughput_mibps": 2000.0},
+			{"codec": "gdeflate", "route": "cpu", "tier": 3, "status": "done", "error": "", "median_ms": 20.0, "min_ms": 19.0, "max_ms": 21.0, "io_median_ms": 18.0, "upload_ms": 2.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 6 * 1048576, "throughput_mibps": 800.0},
+			{"codec": "zstd", "route": "gpu", "tier": 2, "status": "done", "error": "", "median_ms": 24.0, "min_ms": 23.0, "max_ms": 25.0, "io_median_ms": 24.0, "upload_ms": 0.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 666.7},
+			{"codec": "zstd", "route": "cpu", "tier": 2, "status": "done", "error": "", "median_ms": 10.0, "min_ms": 9.5, "max_ms": 10.5, "io_median_ms": 9.0, "upload_ms": 1.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 1600.0},
+			{"codec": "zstd", "route": "software_fallback", "tier": 1, "status": "done", "error": "", "median_ms": 40.0, "min_ms": 38.0, "max_ms": 42.0, "io_median_ms": 32.0, "upload_ms": 8.0, "payload_bytes": 16 * 1048576, "compressed_bytes": 5 * 1048576, "throughput_mibps": 400.0},
 		],
 		"recommendations": {
 			"none": {"route": "gpu", "speedup_ratio": 1.04, "margin_met": false},
 			"gdeflate": {"route": "gpu", "speedup_ratio": 2.5, "margin_met": true},
-			"zstd": {"route": "ram", "speedup_ratio": 2.4, "margin_met": true},
+			"zstd": {"route": "cpu", "speedup_ratio": 2.4, "margin_met": true},
 		},
 	}
 	dialog.call("apply_snapshot", snapshot)
@@ -226,6 +283,7 @@ func test_dialog_scene_layout_and_snapshot_render() -> void:
 	assert_true(zstd_verdict.text.contains("DS CPU 2.40x faster"))
 	assert_true(zstd_hint.visible)
 	assert_true(zstd_fb_row.visible)
+	assert_true(zstd_fb_row.tooltip_text.contains("OS page-cached"))
 
 	# Default global bar scale: only the fastest leg overall (gdeflate/gpu at 2000 MiB/s) hits 1.0.
 	var gd_gpu_bar: ProgressBar = dialog.get_node("%SummaryGDeflateGpuBar") as ProgressBar
