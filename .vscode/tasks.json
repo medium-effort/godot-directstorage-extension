@@ -319,13 +319,10 @@
         {
             "label": "Generate compile_commands.json",
             "type": "shell",
-            "command": "powershell",
+            "command": "python",
             "args": [
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                "${workspaceFolder}/.vscode/generate_compile_commands.ps1",
-                "-Verbose"
+                "${workspaceFolder}/tools/generate_compile_commands.py",
+                "--verbose"
             ],
             "group": "build",
             "presentation": {

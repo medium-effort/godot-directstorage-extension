@@ -23,6 +23,33 @@ function Write-VerboseHost {
     }
 }
 
+function Filter-CompileCommands {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+    $raw = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+    $parsed = $raw | ConvertFrom-Json
+    $entries = New-Object System.Collections.Generic.List[object]
+    $kept = New-Object System.Collections.Generic.List[object]
+    foreach ($entry in $parsed) {
+        if ($null -eq $entry) { continue }
+        $entries.Add($entry)
+        $norm = ($entry.file -replace '\\', '/')
+        if ($norm -notmatch '^(?:.*/)?(godot-cpp|thirdparty)/') {
+            $kept.Add($entry)
+        }
+    }
+    if ($kept.Count -eq 0) {
+        Write-Host "Warning: Filtering left 0 entries in $Path; keeping original file." -ForegroundColor Yellow
+        return
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $json = ConvertTo-Json -InputObject $kept.ToArray() -Depth 10
+    [System.IO.File]::WriteAllText($Path, $json, $utf8NoBom)
+    Write-Host "Filtered compile_commands.json: kept $($kept.Count) of $($entries.Count) entries (dropped godot-cpp/ and thirdparty/)." -ForegroundColor Gray
+}
+
 $WorkspaceRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $CompileCommandsLocal = Join-Path $WorkspaceRoot "compile_commands.json"
 
@@ -77,6 +104,7 @@ if (-not $IsRemote) {
     }
 
     if (Test-Path -LiteralPath $CompileCommandsLocal) {
+        Filter-CompileCommands -Path $CompileCommandsLocal
         $elapsedSecs = $ScriptStopwatch.Elapsed.TotalSeconds.ToString("F1")
         Write-Host "[2/2] compile_commands.json generated locally successfully (${elapsedSecs}s)!" -ForegroundColor Green
         exit 0
@@ -235,7 +263,9 @@ try {
         $content = $content.Replace($quadBackslashes, $localJsonEscaped)
     }
 
-    [System.IO.File]::WriteAllText($CompileCommandsLocal, $content, [System.Text.Encoding]::UTF8)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($CompileCommandsLocal, $content, $utf8NoBom)
+    Filter-CompileCommands -Path $CompileCommandsLocal
 
     $elapsedSecs = $ScriptStopwatch.Elapsed.TotalSeconds.ToString("F1")
     Write-Host "compile_commands.json successfully created and configured at $CompileCommandsLocal (${elapsedSecs}s)!" -ForegroundColor Green

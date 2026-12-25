@@ -9,5 +9,11 @@
     },
     "[c]": {
         "editor.formatOnSave": false
-    }
+    },
+    "clangd.arguments": [
+        "--pch-storage=disk",
+        "-j=1",
+        "--limit-results=100",
+        "--background-index=false"
+    ]
 }
