@@ -4528,48 +4528,100 @@ bool Win32Backend::initialize(const String &p_path) {
 #endif
 		mark_stage(timings.staging_setup_usec);
 
-		DSTORAGE_QUEUE_DESC queueDesc = {};
-		queueDesc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-		queueDesc.Capacity = capacity;
 		Microsoft::WRL::ComPtr<ID3D12Device> d3d12_device = ds_win32_get_d3d12_device();
 		if (!d3d12_device) {
 			mark_stage(timings.queue_setup_usec);
 			UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not acquire a usable D3D12 device.");
 			return finish(false);
 		}
-		queueDesc.Device = d3d12_device.Get();
 
-		step_name = "CreateQueue";
-		for (int i = 0; i < QUEUE_COUNT && SUCCEEDED(hr); i++) {
-			QueueState &queue = queue_at(i);
-			queueDesc.Priority = i == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
-					i == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
-			queueDesc.Name = i == DSRequest::PRIORITY_LOW ? "DirectStorageLowPriorityQueue" :
-					i == DSRequest::PRIORITY_HIGH ? "DirectStorageHighPriorityQueue" : "DirectStorageNormalPriorityQueue";
+		// Query IDStorageFactory1 once so both queue families can use
+		// CreateQueue1() on DirectStorage 1.4+ while keeping the legacy
+		// CreateQueue() fallback for 1.3 and older runtimes.
+		Microsoft::WRL::ComPtr<IDStorageFactory1> factory1;
+		factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(factory1.GetAddressOf()));
+
+		auto create_queue_slot = [&](QueueState &queue, int priority, const char *queue_name,
+				DSTORAGE_COMPRESSION_FORMAT compression_format, BOOL uses_gacl_shuffle,
+				const IID &queue_iid, bool log_legacy_failures, HRESULT *out_hr) -> bool {
 			if (FAILED(d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&queue.completion_fence))) || !queue.completion_fence) {
-				UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not create the D3D12 completion fence.");
-				hr = E_FAIL;
-				break;
+				if (log_legacy_failures) {
+					UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not create the D3D12 completion fence.");
+				}
+				if (out_hr) {
+					*out_hr = E_FAIL;
+				}
+				return false;
 			}
 			queue.completion_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 			for (BatchSlot &slot : queue.batch_slots) {
 				slot.event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
 			}
 			if (!queue.completion_event || !queue.batch_slots[0].event || !queue.batch_slots[1].event) {
-				UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not create a queue completion event.");
-				hr = E_FAIL;
-				break;
-			}
-			hr = factory->CreateQueue(&queueDesc, IID_PPV_ARGS(&queue.queue));
-			if (SUCCEEDED(hr) && queue.queue) {
-				// Queue-owned: waited on by the completion thread, never CloseHandle()d.
-				// RetrieveErrorRecord is only legal once this has signalled, so a null
-				// handle would leave failures unobservable - refuse to run that way.
-				queue.error_event = queue.queue->GetErrorEvent();
-				if (queue.error_event == nullptr) {
-					UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: IDStorageQueue::GetErrorEvent() returned no handle for '" + String(queueDesc.Name) + "'.");
-					hr = E_FAIL;
+				if (log_legacy_failures) {
+					UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: Could not create a queue completion event.");
 				}
+				if (out_hr) {
+					*out_hr = E_FAIL;
+				}
+				return false;
+			}
+
+			HRESULT create_hr = E_FAIL;
+			if (factory1) {
+				DSTORAGE_QUEUE_DESC1 queue_desc1 = {};
+				queue_desc1.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+				queue_desc1.Capacity = capacity;
+				queue_desc1.Device = d3d12_device.Get();
+				queue_desc1.Priority = priority == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
+						priority == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
+				queue_desc1.Name = queue_name;
+				queue_desc1.CompressionFormat = compression_format;
+				queue_desc1.UsesGaclShuffleTransform = uses_gacl_shuffle;
+				create_hr = factory1->CreateQueue1(&queue_desc1, queue_iid, reinterpret_cast<void **>(&queue.queue));
+			} else {
+				DSTORAGE_QUEUE_DESC queue_desc = {};
+				queue_desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+				queue_desc.Capacity = capacity;
+				queue_desc.Device = d3d12_device.Get();
+				queue_desc.Priority = priority == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
+						priority == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
+				queue_desc.Name = queue_name;
+				create_hr = factory->CreateQueue(&queue_desc, queue_iid, reinterpret_cast<void **>(&queue.queue));
+			}
+			if (out_hr) {
+				*out_hr = create_hr;
+			}
+			if (FAILED(create_hr) || !queue.queue) {
+				return false;
+			}
+
+			// Queue-owned: waited on by the completion thread, never CloseHandle()d.
+			// RetrieveErrorRecord is only legal once this has signalled, so a null
+			// handle would leave failures unobservable - refuse to run that way.
+			queue.error_event = queue.queue->GetErrorEvent();
+			if (queue.error_event == nullptr) {
+				if (log_legacy_failures) {
+					UtilityFunctions::print("[DirectStorage] Win32Backend initialization failed: IDStorageQueue::GetErrorEvent() returned no handle for '" + String(queue_name) + "'.");
+				}
+				if (out_hr) {
+					*out_hr = E_FAIL;
+				}
+				return false;
+			}
+			return true;
+		};
+
+		step_name = factory1 ? "CreateQueue1" : "CreateQueue";
+		for (int i = 0; i < QUEUE_COUNT && SUCCEEDED(hr); i++) {
+			QueueState &queue = queue_at(i);
+			const char *queue_name = i == DSRequest::PRIORITY_LOW ? "DirectStorageLowPriorityQueue" :
+					i == DSRequest::PRIORITY_HIGH ? "DirectStorageHighPriorityQueue" : "DirectStorageNormalPriorityQueue";
+			// Declaring GDEFLATE accepts both uncompressed and GDeflate requests
+			// without reserving unused custom-format state on DS 1.4+.
+			if (!create_queue_slot(queue, i, queue_name, DSTORAGE_COMPRESSION_FORMAT_GDEFLATE, FALSE,
+					__uuidof(IDStorageQueue3), true, &hr)) {
+				break;
 			}
 		}
 
@@ -4584,48 +4636,22 @@ bool Win32Backend::initialize(const String &p_path) {
 		ProjectSettings *zstd_ps = ProjectSettings::get_singleton();
 		const bool enable_zstd_gpu_queues = (zstd_ps ? bool(zstd_ps->get_setting("dsgd_extension/enable_zstd_gpu_queues", true)) : true) &&
 				!zstd_forced_disabled;
-		if (enable_zstd_gpu_queues) {
-			Microsoft::WRL::ComPtr<IDStorageFactory1> factory1;
-			if (SUCCEEDED(factory->QueryInterface(__uuidof(IDStorageFactory1), reinterpret_cast<void **>(factory1.GetAddressOf()))) && factory1) {
-				DSTORAGE_QUEUE_DESC1 zstd_desc = {};
-				zstd_desc.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
-				zstd_desc.Capacity = capacity;
-				zstd_desc.Device = d3d12_device.Get();
-				zstd_desc.CompressionFormat = DSTORAGE_COMPRESSION_FORMAT_ZSTD;
-				zstd_desc.UsesGaclShuffleTransform = FALSE;
-				zstd_ready = true;
-				for (int i = 0; i < QUEUE_COUNT; i++) {
-					QueueState &queue = queue_at(queue_index_of(i, true));
-					zstd_desc.Priority = i == DSRequest::PRIORITY_LOW ? DSTORAGE_PRIORITY_LOW :
-							i == DSRequest::PRIORITY_HIGH ? DSTORAGE_PRIORITY_HIGH : DSTORAGE_PRIORITY_NORMAL;
-					zstd_desc.Name = i == DSRequest::PRIORITY_LOW ? "DirectStorageZstdLowPriorityQueue" :
-							i == DSRequest::PRIORITY_HIGH ? "DirectStorageZstdHighPriorityQueue" : "DirectStorageZstdNormalPriorityQueue";
-					if (FAILED(d3d12_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&queue.completion_fence))) || !queue.completion_fence) {
-						zstd_ready = false;
-						break;
-					}
-					queue.completion_event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-					for (BatchSlot &slot : queue.batch_slots) {
-						slot.event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-					}
-					if (!queue.completion_event || !queue.batch_slots[0].event || !queue.batch_slots[1].event) {
-						zstd_ready = false;
-						break;
-					}
-					IDStorageQueue4 *zstd_queue = nullptr;
-					const HRESULT zstd_hr = factory1->CreateQueue1(&zstd_desc, __uuidof(IDStorageQueue4), reinterpret_cast<void **>(&zstd_queue));
-					if (FAILED(zstd_hr) || !zstd_queue) {
-						UtilityFunctions::print("[DirectStorage] Zstd queue creation failed (HRESULT: 0x" + String::num_uint64(static_cast<uint32_t>(zstd_hr), 16) + "); continuing without GPU Zstd.");
-						zstd_ready = false;
-						break;
-					}
-					queue.queue = zstd_queue;
-					queue.error_event = queue.queue->GetErrorEvent();
-					if (queue.error_event == nullptr) {
+		if (enable_zstd_gpu_queues && factory1) {
+			zstd_ready = true;
+			for (int i = 0; i < QUEUE_COUNT; i++) {
+				QueueState &queue = queue_at(queue_index_of(i, true));
+				const char *queue_name = i == DSRequest::PRIORITY_LOW ? "DirectStorageZstdLowPriorityQueue" :
+						i == DSRequest::PRIORITY_HIGH ? "DirectStorageZstdHighPriorityQueue" : "DirectStorageZstdNormalPriorityQueue";
+				HRESULT zstd_hr = S_OK;
+				if (!create_queue_slot(queue, i, queue_name, DSTORAGE_COMPRESSION_FORMAT_ZSTD, FALSE,
+						__uuidof(IDStorageQueue4), false, &zstd_hr)) {
+					if (queue.queue && queue.error_event == nullptr) {
 						UtilityFunctions::print("[DirectStorage] Zstd queue has no error event; continuing without GPU Zstd.");
-						zstd_ready = false;
-						break;
+					} else {
+						UtilityFunctions::print("[DirectStorage] Zstd queue creation failed (HRESULT: 0x" + String::num_uint64(static_cast<uint32_t>(zstd_hr), 16) + "); continuing without GPU Zstd.");
 					}
+					zstd_ready = false;
+					break;
 				}
 			}
 		}
