@@ -172,6 +172,82 @@ bool loader_codec_route_is_default_zstd_tier2(int p_compression_format, const DS
 			p_ctx->get_compression_support_tier(DSRequest::COMPRESSION_ZSTD) < 3;
 }
 
+// Bounded wait for loader-submitted memory requests. D3D12 uses a kernel fence
+// wait; FallbackBackend drains with a bounded polling loop.
+bool wait_for_async_requests_bounded(DSContext *p_context, const Vector<Ref<DSRequest>> &p_requests) {
+	if (!p_context) {
+		return false;
+	}
+	if (p_context->is_d3d12_backend()) {
+		if (!p_context->wait_for_completion(5000)) {
+			return false;
+		}
+		p_context->collect_completed_results();
+		for (int i = 0; i < p_requests.size(); ++i) {
+			if (p_requests[i].is_valid() && p_requests[i]->get_status() == DSRequest::STATUS_FAILED) {
+				return false;
+			}
+		}
+		return true;
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (std::chrono::steady_clock::now() < deadline) {
+		p_context->collect_completed_results();
+		bool all_complete = true;
+		for (int i = 0; i < p_requests.size(); ++i) {
+			if (p_requests[i].is_valid() && p_requests[i]->get_status() != DSRequest::STATUS_COMPLETED && p_requests[i]->get_status() != DSRequest::STATUS_FAILED) {
+				all_complete = false;
+				break;
+			}
+		}
+		if (all_complete) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return false;
+}
+
+bool submit_loader_memory_wave(DSContext *p_context, const Vector<Ref<DSRequest>> &p_requests,
+		uint64_t p_tag, bool p_use_sub_threads, const String &p_cache_key, const char *p_label) {
+	if (p_context == nullptr) {
+		return false;
+	}
+	if (p_requests.size() == 0) {
+		return true;
+	}
+	if (p_use_sub_threads) {
+		const Error err = p_context->flush_batch_async();
+		if (err != OK) {
+			p_context->cancel_requests_with_tag(p_tag);
+			UtilityFunctions::push_warning("DSResourceFormatLoader: Asynchronous ", p_label,
+					" DirectStorage submission failed (", static_cast<int64_t>(err), ") for ",
+					p_cache_key, "; using CPU decompression fallback.");
+			return false;
+		}
+		if (!wait_for_async_requests_bounded(p_context, p_requests)) {
+			p_context->cancel_requests_with_tag(p_tag);
+			UtilityFunctions::push_warning("DSResourceFormatLoader: Asynchronous ", p_label,
+					" DirectStorage memory load did not complete for ", p_cache_key,
+					"; using CPU decompression fallback.");
+			return false;
+		}
+	} else {
+		p_context->flush_batch();
+	}
+	for (int i = 0; i < p_requests.size(); ++i) {
+		if (p_requests[i].is_null() ||
+				p_requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
+			p_context->cancel_requests_with_tag(p_tag);
+			UtilityFunctions::push_warning("DSResourceFormatLoader: ", p_label,
+					" DirectStorage memory load did not complete for ", p_cache_key,
+					"; using CPU decompression fallback.");
+			return false;
+		}
+	}
+	return true;
+}
+
 } // namespace
 
 void DSResourceFormatLoader::_bind_methods() {
@@ -919,41 +995,6 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 
 	if (result_texture.is_null()) {
 		uint32_t mip_count = p_mip_count;
-		auto wait_for_async_requests = [](DSContext *p_context, const Vector<Ref<DSRequest>> &p_requests) -> bool {
-			if (!p_context) {
-				return false;
-			}
-			// On D3D12, do a kernel-level fence wait (0% CPU, immediate wakeup)
-			if (p_context->is_d3d12_backend()) {
-				if (!p_context->wait_for_completion(5000)) {
-					return false;
-				}
-				p_context->collect_completed_results();
-				for (int i = 0; i < p_requests.size(); ++i) {
-					if (p_requests[i].is_valid() && p_requests[i]->get_status() == DSRequest::STATUS_FAILED) {
-						return false;
-					}
-				}
-				return true;
-			}
-			// Fallback backend (non-Windows / software): bounded drain loop
-			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-			while (std::chrono::steady_clock::now() < deadline) {
-				p_context->collect_completed_results();
-				bool all_complete = true;
-				for (int i = 0; i < p_requests.size(); ++i) {
-					if (p_requests[i].is_valid() && p_requests[i]->get_status() != DSRequest::STATUS_COMPLETED && p_requests[i]->get_status() != DSRequest::STATUS_FAILED) {
-						all_complete = false;
-						break;
-					}
-				}
-				if (all_complete) {
-					return true;
-				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(1));
-			}
-			return false;
-		};
 		auto submit_memory_requests = [&](const Vector<Ref<DSRequest>> &p_requests) -> bool {
 			if (p_requests.size() == 0) {
 				return true;
@@ -963,7 +1004,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				if (err != OK) {
 					return false;
 				}
-				return wait_for_async_requests(ds_ctx, p_requests);
+				return wait_for_async_requests_bounded(ds_ctx, p_requests);
 			}
 			ds_ctx->flush_batch();
 			return true;
@@ -1112,20 +1153,21 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				UtilityFunctions::push_error("DSResourceFormatLoader: Invalid chunked payload table for '", p_cache_key, "'.");
 			} else {
 				bool chunk_ds_eligible = is_physical_source && ds_ctx != nullptr &&
-						ds_ctx->is_initialized() && !ds_ctx->is_d3d12_backend() &&
+						ds_ctx->is_initialized() &&
 						(!is_zstd || ds_ctx->is_zstd_request_path_allowed());
 				if (chunk_ds_eligible && p_use_sub_threads && ds_ctx != nullptr) {
 					if (!ds_ctx->is_batch_complete() || ds_ctx->has_stream_pending()) {
 						chunk_ds_eligible = false;
 					}
 				}
+				size_t chunk_wave_budget = 0;
 				if (chunk_ds_eligible && ds_ctx != nullptr) {
 					const uint16_t queue_capacity = ds_ctx->get_queue_capacity();
 					const size_t capacity_budget = queue_capacity > 2
 							? static_cast<size_t>(queue_capacity) - 2u : 0u;
-					const size_t max_chunk_requests = std::min<size_t>(capacity_budget,
+					chunk_wave_budget = std::min<size_t>(capacity_budget,
 							dsgd_budget::per_flush_request_budget(queue_capacity, false));
-					if (chunk_plans.size() > max_chunk_requests) {
+					if (chunk_wave_budget == 0) {
 						chunk_ds_eligible = false;
 					}
 				}
@@ -1135,9 +1177,6 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 				if (chunk_ds_eligible && ds_ctx != nullptr) {
 					const uint64_t load_tag = alloc_loader_load_tag();
 					chunk_requests.resize(static_cast<int64_t>(chunk_plans.size()));
-					bool all_enqueued = true;
-					int enqueued_count = 0;
-					int64_t first_failed = -1;
 					for (size_t pi = 0; pi < chunk_plans.size(); ++pi) {
 						const ChunkRequestPlan &plan = chunk_plans[pi];
 						Ref<DSRequest> req;
@@ -1151,54 +1190,38 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 						req->set_cancellation_tag(load_tag);
 						// FallbackBackend workers allocate and resize the
 						// destination in parallel; no serial loader pre-resize.
-						if (ds_ctx->enqueue_request(req, false)) {
-							chunk_requests.write[static_cast<int>(pi)] = req;
-							enqueued_count++;
-						} else {
-							all_enqueued = false;
-							first_failed = static_cast<int64_t>(pi);
+						chunk_requests.write[static_cast<int>(pi)] = req;
+					}
+					bool all_submitted = true;
+					for (size_t wave_start = 0; wave_start < chunk_plans.size(); wave_start += chunk_wave_budget) {
+						const size_t wave_count = std::min(chunk_wave_budget, chunk_plans.size() - wave_start);
+						Vector<Ref<DSRequest>> wave_requests;
+						wave_requests.resize(static_cast<int64_t>(wave_count));
+						bool wave_enqueued = true;
+						for (size_t wi = 0; wi < wave_count; ++wi) {
+							const size_t pi = wave_start + wi;
+							Ref<DSRequest> req = chunk_requests[static_cast<int>(pi)];
+							if (ds_ctx->enqueue_request(req, false)) {
+								wave_requests.write[static_cast<int>(wi)] = req;
+							} else {
+								wave_enqueued = false;
+								ds_ctx->cancel_requests_with_tag(load_tag);
+								UtilityFunctions::push_warning("DSResourceFormatLoader: Chunked DirectStorage enqueue failed at request ",
+										static_cast<int64_t>(pi), " for ", p_cache_key, "; using CPU decompression fallback.");
+								break;
+							}
+						}
+						if (!wave_enqueued) {
+							all_submitted = false;
+							break;
+						}
+						if (!submit_loader_memory_wave(ds_ctx, wave_requests, load_tag, p_use_sub_threads,
+									p_cache_key, "chunked")) {
+							all_submitted = false;
 							break;
 						}
 					}
-					if (!all_enqueued) {
-						ds_ctx->cancel_requests_with_tag(load_tag);
-						UtilityFunctions::push_warning("DSResourceFormatLoader: Chunked DirectStorage enqueue failed at request ",
-								first_failed, " for ", p_cache_key, "; using CPU decompression fallback.");
-					} else if (enqueued_count > 0) {
-						bool submitted = true;
-						if (p_use_sub_threads) {
-							const Error err = ds_ctx->flush_batch_async();
-							if (err != OK) {
-								ds_ctx->cancel_requests_with_tag(load_tag);
-								UtilityFunctions::push_warning("DSResourceFormatLoader: Asynchronous chunked DirectStorage submission failed (",
-										static_cast<int64_t>(err), ") for ", p_cache_key, "; using CPU decompression fallback.");
-								submitted = false;
-							} else if (!wait_for_async_requests(ds_ctx, chunk_requests)) {
-								ds_ctx->cancel_requests_with_tag(load_tag);
-								UtilityFunctions::push_warning("DSResourceFormatLoader: Asynchronous chunked DirectStorage memory load timed out for ",
-										p_cache_key, "; using CPU decompression fallback.");
-								submitted = false;
-							}
-						} else {
-							ds_ctx->flush_batch();
-							bool all_completed = true;
-							for (int qi = 0; qi < chunk_requests.size(); ++qi) {
-								if (chunk_requests[qi].is_null() ||
-										chunk_requests[qi]->get_status() != DSRequest::STATUS_COMPLETED) {
-									all_completed = false;
-									break;
-								}
-							}
-							if (!all_completed) {
-								// Sync flush returned without every request completing:
-								// clear any staged remainder before the CPU fallback.
-								ds_ctx->cancel_requests_with_tag(load_tag);
-								UtilityFunctions::push_warning("DSResourceFormatLoader: Chunked DirectStorage memory load did not complete for ",
-										p_cache_key, "; using CPU decompression fallback.");
-							}
-						}
-						chunk_ds_submitted = submitted;
-					}
+					chunk_ds_submitted = all_submitted;
 				}
 
 				Ref<GDeflateDecompressor> chunk_gdeflate_decompressor;
@@ -1952,6 +1975,127 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		UtilityFunctions::push_error("DSResourceFormatLoader: Could not open layered payload for '", p_cache_key, "'.");
 		return Variant();
 	}
+
+	struct LayeredRequestPlan {
+		uint32_t layer = 0;
+		uint32_t mip = 0;
+		uint64_t offset = 0;
+		uint32_t compressed_size = 0;
+		uint32_t uncompressed_size = 0;
+		uint64_t row_offset = 0;
+	};
+	std::vector<LayeredRequestPlan> layered_plans;
+	std::vector<int> layered_first(static_cast<size_t>(subresources), -1);
+	std::vector<int> layered_plan_count(static_cast<size_t>(subresources), 0);
+	std::vector<int> layered_layer_first(p_array_layers, -1);
+	std::vector<int> layered_layer_count(p_array_layers, 0);
+	bool layered_plan_ok = p_is_v2 && layered_layouts_ok;
+	int64_t plan_chunk_cursor = 0;
+	if (layered_plan_ok) {
+		for (uint32_t layer = 0; layer < p_array_layers && layered_plan_ok; ++layer) {
+			layered_layer_first[layer] = static_cast<int>(layered_plans.size());
+			for (uint32_t mip = 0; mip < p_mip_count; ++mip) {
+				const int64_t sub = static_cast<int64_t>(layer) * p_mip_count + mip;
+				const DSTexMipLayout &layout = layered_layouts[mip];
+				const int32_t count = p_mip_chunk_counts[sub];
+				const int64_t expected = static_cast<int64_t>(p_mip_uncompressed_sizes[sub]);
+				const int32_t pitch = p_mip_row_pitches[sub];
+				if (count < 1 || count > static_cast<int32_t>(DSTEX_MAX_CHUNKS_PER_MIP) ||
+						expected <= 0 || static_cast<uint64_t>(expected) != layout.footprint_size ||
+						pitch <= 0 || static_cast<uint32_t>(pitch) != layout.row_pitch) {
+					layered_plan_ok = false;
+					break;
+				}
+				const int first = static_cast<int>(layered_plans.size());
+				if (p_chunked && count > 1) {
+					if (plan_chunk_cursor > p_chunk_offsets.size() - static_cast<int64_t>(count)) {
+						layered_plan_ok = false;
+						break;
+					}
+					uint64_t rows = 0;
+					uint64_t uncompressed_sum = 0;
+					for (int32_t c = 0; c < count; ++c, ++plan_chunk_cursor) {
+						const int64_t raw_offset = p_chunk_offsets[plan_chunk_cursor];
+						const int32_t raw_compressed = p_chunk_compressed_sizes[plan_chunk_cursor];
+						const int32_t raw_uncompressed = p_chunk_uncompressed_sizes[plan_chunk_cursor];
+						if (raw_offset < 0 || raw_compressed <= 0 || raw_uncompressed <= 0) {
+							layered_plan_ok = false;
+							break;
+						}
+						const uint64_t chunk_uncompressed = static_cast<uint64_t>(raw_uncompressed);
+						if (chunk_uncompressed % static_cast<uint64_t>(pitch) != 0) {
+							layered_plan_ok = false;
+							break;
+						}
+						const uint64_t chunk_rows = chunk_uncompressed / static_cast<uint64_t>(pitch);
+						if (chunk_rows == 0 || rows > layout.row_count ||
+								chunk_rows > layout.row_count - rows ||
+								uncompressed_sum > layout.footprint_size ||
+								chunk_uncompressed > layout.footprint_size - uncompressed_sum) {
+							layered_plan_ok = false;
+							break;
+						}
+						const uint32_t compressed_size = static_cast<uint32_t>(raw_compressed);
+						if ((is_none && compressed_size != static_cast<uint32_t>(chunk_uncompressed)) ||
+								static_cast<uint64_t>(raw_offset) > UINT64_MAX - compressed_size) {
+							layered_plan_ok = false;
+							break;
+						}
+						layered_plans.push_back({ layer, mip, static_cast<uint64_t>(raw_offset),
+								compressed_size, static_cast<uint32_t>(chunk_uncompressed), rows });
+						rows += chunk_rows;
+						uncompressed_sum += chunk_uncompressed;
+					}
+					if (!layered_plan_ok) {
+						break;
+					}
+					if (rows != layout.row_count || uncompressed_sum != layout.footprint_size) {
+						layered_plan_ok = false;
+						break;
+					}
+				} else {
+					if (p_mip_offsets[sub] < 0 || p_mip_sizes[sub] <= 0) {
+						layered_plan_ok = false;
+						break;
+					}
+					const uint32_t compressed_size = static_cast<uint32_t>(p_mip_sizes[sub]);
+					if ((is_none && compressed_size != static_cast<uint32_t>(expected)) ||
+							static_cast<uint64_t>(p_mip_offsets[sub]) > UINT64_MAX - compressed_size) {
+						layered_plan_ok = false;
+						break;
+					}
+					layered_plans.push_back({ layer, mip, static_cast<uint64_t>(p_mip_offsets[sub]),
+							compressed_size, static_cast<uint32_t>(expected), 0 });
+				}
+				layered_first[static_cast<size_t>(sub)] = first;
+				layered_plan_count[static_cast<size_t>(sub)] =
+						static_cast<int>(layered_plans.size()) - first;
+				layered_layer_count[layer] += layered_plan_count[static_cast<size_t>(sub)];
+			}
+		}
+		if (layered_plan_ok && p_chunked && plan_chunk_cursor != p_chunk_offsets.size()) {
+			layered_plan_ok = false;
+		}
+	}
+	bool layered_ds_eligible = layered_plan_ok && source_gate.is_physical_source &&
+			ds_ctx != nullptr && ds_ctx->is_initialized() &&
+			(!is_zstd || ds_ctx->is_zstd_request_path_allowed());
+	if (layered_ds_eligible && p_use_sub_threads) {
+		if (!ds_ctx->is_batch_complete() || ds_ctx->has_stream_pending()) {
+			layered_ds_eligible = false;
+		}
+	}
+	size_t layered_wave_budget = 0;
+	if (layered_ds_eligible) {
+		const uint16_t queue_capacity = ds_ctx->get_queue_capacity();
+		const size_t capacity_budget = queue_capacity > 2
+				? static_cast<size_t>(queue_capacity) - 2u : 0u;
+		layered_wave_budget = std::min<size_t>(capacity_budget,
+				dsgd_budget::per_flush_request_budget(queue_capacity, false));
+		if (layered_wave_budget == 0) {
+			layered_ds_eligible = false;
+		}
+	}
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	{
 		std::lock_guard<std::mutex> lock(debug_layered_capture_mutex);
@@ -1966,6 +2110,62 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 		PackedByteArray layer_data;
 		layer_data.resize(layer_natural_size);
 		bool layer_ok = true;
+		Vector<Ref<DSRequest>> layer_requests;
+		bool layer_ds_submitted = false;
+		int layer_plan_start = -1;
+		if (layered_ds_eligible) {
+			layer_plan_start = layered_layer_first[layer];
+			const int layer_plan_total = layered_layer_count[layer];
+			if (layer_plan_start >= 0 && layer_plan_total > 0) {
+				const uint64_t layer_tag = alloc_loader_load_tag();
+				layer_requests.resize(layer_plan_total);
+				for (int i = 0; i < layer_plan_total; ++i) {
+					const LayeredRequestPlan &plan = layered_plans[static_cast<size_t>(layer_plan_start + i)];
+					Ref<DSRequest> req;
+					req.instantiate();
+					req->set_file_path(p_file_path);
+					req->set_offset(plan.offset);
+					req->set_size(plan.compressed_size);
+					req->set_uncompressed_size(plan.uncompressed_size);
+					req->set_compression_format(dsgd_texture_pipeline::ds_compression_to_request_format(
+							static_cast<DSCompressionFormat>(p_compression_format)));
+					req->set_cancellation_tag(layer_tag);
+					layer_requests.write[i] = req;
+				}
+				bool layer_submitted = true;
+				const int wave_budget = static_cast<int>(layered_wave_budget);
+				for (int wave_start = 0; wave_start < layer_plan_total; wave_start += wave_budget) {
+					const int wave_count = std::min(wave_budget, layer_plan_total - wave_start);
+					Vector<Ref<DSRequest>> wave_requests;
+					wave_requests.resize(wave_count);
+					bool wave_enqueued = true;
+					for (int wi = 0; wi < wave_count; ++wi) {
+						const int local_idx = wave_start + wi;
+						Ref<DSRequest> req = layer_requests[local_idx];
+						if (ds_ctx->enqueue_request(req, false)) {
+							wave_requests.write[wi] = req;
+						} else {
+							wave_enqueued = false;
+							ds_ctx->cancel_requests_with_tag(layer_tag);
+							UtilityFunctions::push_warning("DSResourceFormatLoader: Layered DirectStorage enqueue failed at layer ",
+									static_cast<int64_t>(layer), " request ", static_cast<int64_t>(local_idx),
+									" for ", p_cache_key, "; using CPU decompression fallback.");
+							break;
+						}
+					}
+					if (!wave_enqueued) {
+						layer_submitted = false;
+						break;
+					}
+					if (!submit_loader_memory_wave(ds_ctx, wave_requests, layer_tag, p_use_sub_threads,
+								p_cache_key, "layered")) {
+						layer_submitted = false;
+						break;
+					}
+				}
+				layer_ds_submitted = layer_submitted;
+			}
+		}
 		for (uint32_t mip = 0; mip < p_mip_count; ++mip) {
 			const int64_t sub = static_cast<int64_t>(layer) * p_mip_count + mip;
 			const DSTexMipLayout &layout = layered_layouts[mip];
@@ -1986,7 +2186,48 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 							static_cast<size_t>(layout.source_row_bytes));
 				}
 			};
-			if (p_chunked && count > 1) {
+			bool used_ds_buffer = false;
+			if (layer_ds_submitted) {
+				const int first = layered_first[static_cast<size_t>(sub)];
+				const int req_count = layered_plan_count[static_cast<size_t>(sub)];
+				if (layer_plan_start >= 0 && first >= layer_plan_start && req_count > 0) {
+					bool buffers_ok = true;
+					for (int r = 0; r < req_count && buffers_ok; ++r) {
+						const LayeredRequestPlan &plan = layered_plans[static_cast<size_t>(first + r)];
+						const int local_index = first - layer_plan_start + r;
+						if (local_index < 0 || local_index >= static_cast<int>(layer_requests.size())) {
+							buffers_ok = false;
+							break;
+						}
+						const Ref<DSRequest> &req = layer_requests[local_index];
+						if (req.is_null() || req->get_status() != DSRequest::STATUS_COMPLETED) {
+							buffers_ok = false;
+							break;
+						}
+						const PackedByteArray data = req->get_destination_buffer();
+						if (data.size() != static_cast<int64_t>(plan.uncompressed_size)) {
+							buffers_ok = false;
+							break;
+						}
+						const uint64_t rows = static_cast<uint64_t>(plan.uncompressed_size) /
+								static_cast<uint64_t>(layout.row_pitch);
+						if (plan.row_offset > layout.row_count ||
+								rows > layout.row_count - plan.row_offset) {
+							buffers_ok = false;
+							break;
+						}
+						copy_rows(data.ptr(), plan.row_offset, rows);
+					}
+					if (buffers_ok) {
+						used_ds_buffer = true;
+					}
+				}
+			}
+			if (used_ds_buffer) {
+				if (p_chunked && count > 1) {
+					layered_chunk_cursor += count;
+				}
+			} else if (p_chunked && count > 1) {
 				if (layered_chunk_cursor > p_chunk_offsets.size() - static_cast<int64_t>(count)) {
 					layer_ok = false;
 					break;

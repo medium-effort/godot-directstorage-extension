@@ -887,6 +887,10 @@ public:
 	// enqueue call. Never bound in _bind_methods().
 	void _debug_reset_zstd_enqueue_request_count_for_testing();
 	int64_t _debug_zstd_enqueue_request_count_for_testing() const;
+	// Test-only observation: count accepted DESTINATION_MEMORY requests across
+	// all codecs. Never bound in _bind_methods().
+	void _debug_reset_memory_enqueue_request_count_for_testing();
+	int64_t _debug_memory_enqueue_request_count_for_testing() const;
 	// Test-only seam: overrides the editor-hint gate for codec benchmark
 	// target_dir validation (-1 = real Engine::is_editor_hint(), 0 = non-editor,
 	// 1 = editor). Never bound in _bind_methods().

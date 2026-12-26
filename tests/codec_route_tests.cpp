@@ -34,8 +34,17 @@
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/variant.hpp>
 
+#include "core/ds_request_budget.h"
+#include <godot_cpp/classes/texture_layered.hpp>
+#include <godot_cpp/variant/packed_int32_array.hpp>
+#include <godot_cpp/variant/packed_int64_array.hpp>
+#include <godot_cpp/variant/typed_array.hpp>
+
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -962,4 +971,516 @@ GDEX_TEST_T(codec_route, prewarm_gpu_async_respects_context_prefer_gpu, TAG_INTE
 	GDEX_EXPECT_FALSE(memory_rd.is_valid());
 	godot::Ref<godot::ImageTexture> memory_img = memory_tex;
 	GDEX_EXPECT_TRUE(memory_img.is_valid());
+}
+
+namespace {
+
+godot::PackedByteArray route_make_rgba8_chain(int p_width, int p_height, int p_mips, int p_salt) {
+	godot::PackedByteArray data;
+	int w = p_width;
+	int h = p_height;
+	for (int mip = 0; mip < p_mips; ++mip) {
+		const int64_t old_size = data.size();
+		const int64_t mip_bytes = static_cast<int64_t>(w) * static_cast<int64_t>(h) * 4;
+		data.resize(old_size + mip_bytes);
+		uint8_t *dst = data.ptrw() + old_size;
+		for (int y = 0; y < h; ++y) {
+			for (int x = 0; x < w; ++x) {
+				uint8_t *px = dst + (static_cast<int64_t>(y) * w + x) * 4;
+				px[0] = static_cast<uint8_t>((x * 3 + y * 7 + mip * 31 + p_salt * 17) & 0xFF);
+				px[1] = static_cast<uint8_t>((x * 5 + y * 11 + mip * 13 + p_salt * 29) & 0xFF);
+				px[2] = static_cast<uint8_t>((x * 13 + y * 17 + mip * 7 + p_salt * 41) & 0xFF);
+				px[3] = 255;
+			}
+		}
+		w = std::max(1, w / 2);
+		h = std::max(1, h / 2);
+	}
+	return data;
+}
+
+bool route_write_chunked_dstex(const char *p_path, int p_width, int p_height, int p_mips,
+		int p_chunk_kb, int p_compression_format, bool p_as_image = false) {
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	if (dstex.is_null()) {
+		return false;
+	}
+	const godot::PackedByteArray raw = route_make_rgba8_chain(p_width, p_height, p_mips, 3);
+	return dstex->write_to_file(godot::String(p_path), raw, p_width, p_height,
+			godot::Image::FORMAT_RGBA8, p_mips, 3, false, p_as_image, 0, 0, 0, p_chunk_kb,
+			p_compression_format) == godot::OK;
+}
+
+bool route_write_layered_dstex(const char *p_path, int p_width, int p_height, int p_mips,
+		int p_layers, int p_chunk_kb, int p_compression_format) {
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	if (dstex.is_null()) {
+		return false;
+	}
+	godot::TypedArray<godot::PackedByteArray> layers;
+	for (int layer = 0; layer < p_layers; ++layer) {
+		layers.push_back(route_make_rgba8_chain(p_width, p_height, p_mips, layer + 1));
+	}
+	return dstex->write_layered_to_file(godot::String(p_path), layers, p_width, p_height,
+			godot::Image::FORMAT_RGBA8, p_mips, 3, false, false, p_chunk_kb,
+			p_compression_format) == godot::OK;
+}
+
+bool route_read_header(const char *p_path, godot::Dictionary &r_header) {
+	godot::Ref<godot::DSTex> dstex;
+	dstex.instantiate();
+	if (dstex.is_null()) {
+		return false;
+	}
+	r_header = dstex->read_header(godot::String(p_path));
+	return !r_header.is_empty();
+}
+
+int64_t route_total_requests(const godot::Dictionary &p_header) {
+	const godot::PackedInt32Array counts = p_header.get("mip_chunk_counts", godot::PackedInt32Array());
+	int64_t total = 0;
+	for (int i = 0; i < counts.size(); ++i) {
+		total += counts[i] > 1 ? static_cast<int64_t>(counts[i]) : 1;
+	}
+	return total;
+}
+
+bool route_image_matches_bytes(const godot::Ref<godot::Texture2D> &p_texture,
+		const godot::PackedByteArray &p_expected, int p_width, int p_height,
+		bool p_expect_mipmaps, std::string &r_detail) {
+	godot::Ref<godot::ImageTexture> img_tex = p_texture;
+	if (img_tex.is_null()) {
+		r_detail = "result is not an ImageTexture";
+		return false;
+	}
+	godot::Ref<godot::Image> image = img_tex->get_image();
+	if (image.is_null() || image->is_empty()) {
+		r_detail = "ImageTexture has no image";
+		return false;
+	}
+	if (image->get_width() != p_width || image->get_height() != p_height) {
+		r_detail = "dimensions " + std::to_string(image->get_width()) + "x" +
+				std::to_string(image->get_height());
+		return false;
+	}
+	if (image->has_mipmaps() != p_expect_mipmaps) {
+		r_detail = std::string("has_mipmaps=") + (image->has_mipmaps() ? "true" : "false");
+		return false;
+	}
+	const godot::PackedByteArray decoded = image->get_data();
+	if (decoded.size() != p_expected.size()) {
+		r_detail = "data size " + std::to_string(decoded.size()) + " vs expected " +
+				std::to_string(p_expected.size());
+		return false;
+	}
+	if (memcmp(decoded.ptr(), p_expected.ptr(), static_cast<size_t>(p_expected.size())) != 0) {
+		r_detail = "decoded bytes differ";
+		return false;
+	}
+	return true;
+}
+
+} // namespace
+
+GDEX_TEST_T(codec_route, chunked_loader_cpu_routes_submit_destination_memory, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR) || (!defined(DEBUG_ENABLED) && !defined(DEV_ENABLED))
+	(void)ctx;
+	GDEX_SKIP("CPU-route chunked loader case requires the Zstd encoder and DEBUG/DEV seams.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	const int live_zstd_tier = ds->get_zstd_support_tier();
+	if (!ds->is_d3d12_backend() || ds->get_active_backend_name() != "Win32DirectStorage") {
+		GDEX_SKIP("CPU-route chunked loader case requires Win32 DirectStorage on D3D12.");
+	}
+	if (!has_live_d3d12_render_device()) {
+		GDEX_SKIP("CPU-route chunked loader case requires a live D3D12 RenderingDevice on the render thread.");
+	}
+	if (live_zstd_tier < 2) {
+		GDEX_SKIP("CPU-route chunked loader case requires DirectStorage 1.4 Zstd queue support.");
+	}
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String gate_key("dsgd_extension/use_gpu_zstd_decompression");
+	const bool had_gate = ps->has_setting(gate_key);
+	const godot::Variant prev_gate = had_gate ? ps->get_setting(gate_key) : godot::Variant();
+	const bool prev_prefer = ds->get_prefer_gpu();
+	const bool prev_disable = ds->get_disable_gpu_decompression();
+	const uint16_t prev_capacity = ds->get_queue_capacity();
+	const bool was_initialized = ds->is_initialized();
+	const char *zstd_path = "user://gdextest_codec_route_chunked_zstd.dstex";
+	const char *gdef_path = "user://gdextest_codec_route_chunked_gdeflate.dstex";
+	const char *wave_path = "user://gdextest_codec_route_chunked_wave.dstex";
+	ctx.add_teardown([ds, ps, gate_key, had_gate, prev_gate, prev_prefer, prev_disable, prev_capacity,
+							 was_initialized, zstd_path, gdef_path, wave_path]() {
+		ds->clear_codec_routes();
+		ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+		ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+		ds->set_prefer_gpu(prev_prefer);
+		ds->set_disable_gpu_decompression(prev_disable);
+		ds->set_queue_capacity(prev_capacity);
+		if (had_gate) {
+			ps->set_setting(gate_key, prev_gate);
+		} else {
+			ps->clear(gate_key);
+		}
+		if (ds->is_initialized()) {
+			ds->shutdown_ds();
+		}
+		remove_user_file(zstd_path);
+		remove_user_file(gdef_path);
+		remove_user_file(wave_path);
+		if (was_initialized) {
+			(void)ds->initialize_ds();
+		}
+	});
+
+	const int kWidth = 256;
+	const int kHeight = 512;
+	const int kMips = 10;
+	const godot::PackedByteArray source = route_make_rgba8_chain(kWidth, kHeight, kMips, 3);
+	if (!route_write_chunked_dstex(zstd_path, kWidth, kHeight, kMips, 0,
+				static_cast<int>(godot::DSCompressionFormat::ZSTD)) ||
+			!route_write_chunked_dstex(gdef_path, kWidth, kHeight, kMips, 64,
+					static_cast<int>(godot::DSCompressionFormat::GDEFLATE))) {
+		GDEX_ABORT_TEST("chunked CPU-route fixtures write failed");
+	}
+	godot::Dictionary zstd_header;
+	godot::Dictionary gdef_header;
+	GDEX_ASSERT_TRUE(route_read_header(zstd_path, zstd_header));
+	GDEX_ASSERT_TRUE(route_read_header(gdef_path, gdef_header));
+	GDEX_EXPECT_TRUE(static_cast<bool>(zstd_header.get("chunked", false)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(static_cast<int>(zstd_header.get("compression_format", 0))),
+			static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+	GDEX_EXPECT_TRUE(static_cast<bool>(gdef_header.get("chunked", false)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(static_cast<int>(gdef_header.get("compression_format", 0))),
+			static_cast<int64_t>(godot::DSCompressionFormat::GDEFLATE));
+	const int64_t expected_zstd = route_total_requests(zstd_header);
+	const int64_t expected_gdef = route_total_requests(gdef_header);
+	GDEX_EXPECT_GT(expected_zstd, static_cast<int64_t>(1));
+	GDEX_EXPECT_GT(expected_gdef, static_cast<int64_t>(1));
+
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+
+	// Tier-2 Zstd default submits each chunk through the DirectStorage CPU-worker path.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+	ds->set_prefer_gpu(true);
+	ds->set_disable_gpu_decompression(false);
+	ps->set_setting(gate_key, true);
+	const int64_t tier2_before = loader_fallback_count(ds, "zstd_tier2_cpu");
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant zstd_result = loader->_load(godot::String(zstd_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::Texture2D> zstd_tex(zstd_result);
+	GDEX_ASSERT_TRUE(zstd_tex.is_valid());
+	godot::Ref<godot::ImageTexture> zstd_img = zstd_tex;
+	GDEX_EXPECT_TRUE(zstd_img.is_valid());
+	godot::Ref<godot::Texture2DRD> zstd_rd = zstd_tex;
+	GDEX_EXPECT_FALSE(zstd_rd.is_valid());
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	GDEX_EXPECT_EQ(loader_fallback_count(ds, "zstd_tier2_cpu"), tier2_before + 1);
+	std::string detail;
+	if (!route_image_matches_bytes(zstd_tex, source, kWidth, kHeight, true, detail)) {
+		GDEX_FAIL("chunked Zstd Tier-2 CPU route image mismatch: " + detail);
+	}
+
+	// Explicit CODEC_ROUTE_CPU on GDeflate submits memory requests without Zstd.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE, godot::DSContext::CODEC_ROUTE_CPU)),
+			static_cast<int64_t>(godot::OK));
+	const int64_t route_cpu_before = loader_fallback_count(ds, "codec_route_cpu");
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant gdef_result = loader->_load(godot::String(gdef_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::Texture2D> gdef_tex(gdef_result);
+	GDEX_ASSERT_TRUE(gdef_tex.is_valid());
+	godot::Ref<godot::ImageTexture> gdef_img = gdef_tex;
+	GDEX_EXPECT_TRUE(gdef_img.is_valid());
+	godot::Ref<godot::Texture2DRD> gdef_rd = gdef_tex;
+	GDEX_EXPECT_FALSE(gdef_rd.is_valid());
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_gdef);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	GDEX_EXPECT_EQ(loader_fallback_count(ds, "codec_route_cpu"), route_cpu_before + 1);
+	if (!route_image_matches_bytes(gdef_tex, source, kWidth, kHeight, true, detail)) {
+		GDEX_FAIL("chunked GDeflate explicit CPU route image mismatch: " + detail);
+	}
+
+	// Closed Zstd request gate still decodes locally with no DirectStorage submissions.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(true);
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant gated_result = loader->_load(godot::String(zstd_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::Texture2D> gated_tex(gated_result);
+	GDEX_ASSERT_TRUE(gated_tex.is_valid());
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	if (!route_image_matches_bytes(gated_tex, source, kWidth, kHeight, true, detail)) {
+		GDEX_FAIL("chunked Zstd gate-closed fallback image mismatch: " + detail);
+	}
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+
+	// Wave batching: a request plan above the per-flush budget submits in multiple waves.
+	const int kWaveWidth = 1024;
+	const int kWaveHeight = 1024;
+	const int kWaveMips = 11;
+	const godot::PackedByteArray wave_source = route_make_rgba8_chain(kWaveWidth, kWaveHeight, kWaveMips, 3);
+	if (!route_write_chunked_dstex(wave_path, kWaveWidth, kWaveHeight, kWaveMips, 64,
+				static_cast<int>(godot::DSCompressionFormat::GDEFLATE))) {
+		GDEX_ABORT_TEST("chunked wave-split fixture write failed");
+	}
+	godot::Dictionary wave_header;
+	GDEX_ASSERT_TRUE(route_read_header(wave_path, wave_header));
+	const int64_t expected_wave = route_total_requests(wave_header);
+	GDEX_EXPECT_GT(expected_wave, static_cast<int64_t>(62));
+	ds->set_queue_capacity(128);
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE, godot::DSContext::CODEC_ROUTE_CPU)),
+			static_cast<int64_t>(godot::OK));
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant wave_result = loader->_load(godot::String(wave_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::Texture2D> wave_tex(wave_result);
+	GDEX_ASSERT_TRUE(wave_tex.is_valid());
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_wave);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	if (!route_image_matches_bytes(wave_tex, wave_source, kWaveWidth, kWaveHeight, true, detail)) {
+		GDEX_FAIL("chunked wave-split image mismatch: " + detail);
+	}
+	ds->set_queue_capacity(prev_capacity);
+#endif
+}
+
+GDEX_TEST_T(codec_route, layered_loader_cpu_routes_submit_destination_memory, TAG_INTEGRATION) {
+#if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR) || (!defined(DEBUG_ENABLED) && !defined(DEV_ENABLED))
+	(void)ctx;
+	GDEX_SKIP("CPU-route layered loader case requires the Zstd encoder and DEBUG/DEV seams.");
+#else
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	const int live_zstd_tier = ds->get_zstd_support_tier();
+	if (!ds->is_d3d12_backend() || ds->get_active_backend_name() != "Win32DirectStorage") {
+		GDEX_SKIP("CPU-route layered loader case requires Win32 DirectStorage on D3D12.");
+	}
+	if (!has_live_d3d12_render_device()) {
+		GDEX_SKIP("CPU-route layered loader case requires a live D3D12 RenderingDevice on the render thread.");
+	}
+	if (live_zstd_tier < 2) {
+		GDEX_SKIP("CPU-route layered loader case requires DirectStorage 1.4 Zstd queue support.");
+	}
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	GDEX_ASSERT_TRUE(ps != nullptr);
+	const godot::String gate_key("dsgd_extension/use_gpu_zstd_decompression");
+	const bool had_gate = ps->has_setting(gate_key);
+	const godot::Variant prev_gate = had_gate ? ps->get_setting(gate_key) : godot::Variant();
+	const bool prev_prefer = ds->get_prefer_gpu();
+	const bool prev_disable = ds->get_disable_gpu_decompression();
+	const uint16_t prev_capacity = ds->get_queue_capacity();
+	const bool was_initialized = ds->is_initialized();
+	const char *zstd_path = "user://gdextest_codec_route_layered_zstd.dstex";
+	const char *gdef_path = "user://gdextest_codec_route_layered_gdeflate.dstex";
+	const char *wave_path = "user://gdextest_codec_route_layered_wave.dstex";
+	godot::Ref<godot::DSResourceFormatLoader> loader;
+	loader.instantiate();
+	GDEX_ASSERT_TRUE(loader.is_valid());
+	ctx.add_teardown([ds, ps, loader, gate_key, had_gate, prev_gate, prev_prefer, prev_disable,
+							 prev_capacity, was_initialized, zstd_path, gdef_path, wave_path]() {
+		loader->_debug_set_layered_capture_for_testing(false);
+		ds->clear_codec_routes();
+		ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+		ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+		ds->set_prefer_gpu(prev_prefer);
+		ds->set_disable_gpu_decompression(prev_disable);
+		ds->set_queue_capacity(prev_capacity);
+		if (had_gate) {
+			ps->set_setting(gate_key, prev_gate);
+		} else {
+			ps->clear(gate_key);
+		}
+		if (ds->is_initialized()) {
+			ds->shutdown_ds();
+		}
+		remove_user_file(zstd_path);
+		remove_user_file(gdef_path);
+		remove_user_file(wave_path);
+		if (was_initialized) {
+			(void)ds->initialize_ds();
+		}
+	});
+	loader->_debug_set_layered_capture_for_testing(true);
+
+	const int kWidth = 256;
+	const int kHeight = 512;
+	const int kMips = 10;
+	const int kLayers = 2;
+	if (!route_write_layered_dstex(zstd_path, kWidth, kHeight, kMips, kLayers, 0,
+				static_cast<int>(godot::DSCompressionFormat::ZSTD)) ||
+			!route_write_layered_dstex(gdef_path, kWidth, kHeight, kMips, kLayers, 64,
+					static_cast<int>(godot::DSCompressionFormat::GDEFLATE))) {
+		GDEX_ABORT_TEST("layered CPU-route fixtures write failed");
+	}
+	godot::Dictionary zstd_header;
+	godot::Dictionary gdef_header;
+	GDEX_ASSERT_TRUE(route_read_header(zstd_path, zstd_header));
+	GDEX_ASSERT_TRUE(route_read_header(gdef_path, gdef_header));
+	GDEX_EXPECT_TRUE(static_cast<bool>(zstd_header.get("chunked", false)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(static_cast<int>(zstd_header.get("compression_format", 0))),
+			static_cast<int64_t>(godot::DSCompressionFormat::ZSTD));
+	GDEX_EXPECT_TRUE(static_cast<bool>(gdef_header.get("chunked", false)));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(static_cast<int>(gdef_header.get("compression_format", 0))),
+			static_cast<int64_t>(godot::DSCompressionFormat::GDEFLATE));
+	const int64_t expected_zstd = route_total_requests(zstd_header);
+	const int64_t expected_gdef = route_total_requests(gdef_header);
+	GDEX_EXPECT_EQ(expected_zstd, static_cast<int64_t>(22));
+	GDEX_EXPECT_GT(expected_gdef, static_cast<int64_t>(22));
+
+	auto check_layers = [&](const godot::Ref<godot::TextureLayered> &p_layered, int p_width,
+			int p_height, int p_mips, const char *p_case) -> bool {
+		if (p_layered.is_null() || p_layered->is_class("Texture2DArrayRD")) {
+			GDEX_FAIL(std::string(p_case) + ": expected CPU Texture2DArray");
+		}
+		if (p_layered->get_layers() != kLayers || p_layered->get_width() != p_width ||
+				p_layered->get_height() != p_height) {
+			GDEX_FAIL(std::string(p_case) + ": layered dimensions mismatch");
+		}
+		for (int layer = 0; layer < kLayers; ++layer) {
+			const godot::PackedByteArray expected = route_make_rgba8_chain(p_width, p_height, p_mips, layer + 1);
+			const godot::PackedByteArray actual = loader->_debug_layered_bytes_for_testing(layer);
+			if (actual.size() != expected.size() ||
+					memcmp(actual.ptr(), expected.ptr(), static_cast<size_t>(expected.size())) != 0) {
+				GDEX_FAIL(std::string(p_case) + ": layer " + std::to_string(layer) + " bytes mismatch");
+			}
+		}
+		return true;
+	};
+
+	// Tier-2 Zstd default submits layered subresource requests as memory requests.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+	ds->set_prefer_gpu(true);
+	ds->set_disable_gpu_decompression(false);
+	ps->set_setting(gate_key, true);
+	const int64_t tier2_before = loader_fallback_count(ds, "zstd_tier2_cpu");
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant zstd_result = loader->_load(godot::String(zstd_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> zstd_layered(zstd_result);
+	GDEX_ASSERT_TRUE(zstd_layered.is_valid());
+	check_layers(zstd_layered, kWidth, kHeight, kMips, "layered Zstd Tier-2 CPU route");
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	GDEX_EXPECT_EQ(loader_fallback_count(ds, "zstd_tier2_cpu"), tier2_before + 1);
+
+	// Explicit CODEC_ROUTE_CPU on layered GDeflate submits memory requests without Zstd.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE, godot::DSContext::CODEC_ROUTE_CPU)),
+			static_cast<int64_t>(godot::OK));
+	const int64_t route_cpu_before = loader_fallback_count(ds, "codec_route_cpu");
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant gdef_result = loader->_load(godot::String(gdef_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> gdef_layered(gdef_result);
+	GDEX_ASSERT_TRUE(gdef_layered.is_valid());
+	check_layers(gdef_layered, kWidth, kHeight, kMips, "layered GDeflate explicit CPU route");
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_gdef);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	GDEX_EXPECT_EQ(loader_fallback_count(ds, "codec_route_cpu"), route_cpu_before + 1);
+
+	// prefer_gpu=false keeps the CPU layered path and still uses memory requests.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	ds->set_prefer_gpu(false);
+	const int64_t prefer_before = loader_fallback_count(ds, "prefer_gpu_disabled");
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant prefer_result = loader->_load(godot::String(zstd_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> prefer_layered(prefer_result);
+	GDEX_ASSERT_TRUE(prefer_layered.is_valid());
+	check_layers(prefer_layered, kWidth, kHeight, kMips, "layered Zstd prefer_gpu=false");
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_zstd);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	GDEX_EXPECT_EQ(loader_fallback_count(ds, "prefer_gpu_disabled"), prefer_before + 1);
+	ds->set_prefer_gpu(true);
+
+	// Closed Zstd gate still decodes locally with no DirectStorage submissions.
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(2);
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(true);
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant gated_result = loader->_load(godot::String(zstd_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> gated_layered(gated_result);
+	GDEX_ASSERT_TRUE(gated_layered.is_valid());
+	check_layers(gated_layered, kWidth, kHeight, kMips, "layered Zstd gate-closed fallback");
+	GDEX_EXPECT_EQ(ds->_debug_zstd_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), static_cast<int64_t>(0));
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	ds->_debug_set_zstd_request_path_disallowed_for_testing(false);
+
+	// Wave batching: a layer above the per-flush budget submits in multiple waves.
+	const int kWaveWidth = 1024;
+	const int kWaveHeight = 1024;
+	const int kWaveMips = 11;
+	if (!route_write_layered_dstex(wave_path, kWaveWidth, kWaveHeight, kWaveMips, kLayers, 64,
+				static_cast<int>(godot::DSCompressionFormat::GDEFLATE))) {
+		GDEX_ABORT_TEST("layered wave-split fixture write failed");
+	}
+	godot::Dictionary wave_header;
+	GDEX_ASSERT_TRUE(route_read_header(wave_path, wave_header));
+	const int64_t expected_wave = route_total_requests(wave_header);
+	GDEX_EXPECT_GT(expected_wave, static_cast<int64_t>(124));
+	ds->set_queue_capacity(128);
+	ds->clear_codec_routes();
+	ds->_debug_set_zstd_support_tier_override_for_testing(-1);
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE, godot::DSContext::CODEC_ROUTE_CPU)),
+			static_cast<int64_t>(godot::OK));
+	ds->_debug_reset_zstd_enqueue_request_count_for_testing();
+	ds->_debug_reset_memory_enqueue_request_count_for_testing();
+	godot::Variant wave_result = loader->_load(godot::String(wave_path), godot::String(""), false,
+			godot::ResourceFormatLoader::CACHE_MODE_IGNORE);
+	godot::Ref<godot::TextureLayered> wave_layered(wave_result);
+	GDEX_ASSERT_TRUE(wave_layered.is_valid());
+	check_layers(wave_layered, kWaveWidth, kWaveHeight, kWaveMips, "layered wave-split");
+	GDEX_EXPECT_EQ(ds->_debug_memory_enqueue_request_count_for_testing(), expected_wave);
+	GDEX_EXPECT_EQ(ds->get_pending_request_count(), 0);
+	ds->set_queue_capacity(prev_capacity);
+#endif
 }

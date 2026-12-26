@@ -643,6 +643,7 @@ static DSDXGIVramBudget query_dxgi_vram_budget() {
 static std::atomic<int> s_zstd_support_tier_override{ -1 };
 static std::atomic<int64_t> s_zstd_tier_public_lock_calls{ 0 };
 static std::atomic<int64_t> s_zstd_enqueue_requests{ 0 };
+static std::atomic<int64_t> s_memory_enqueue_requests{ 0 };
 static std::atomic<bool> s_zstd_request_path_forced_disallowed{ false };
 #endif
 
@@ -2180,6 +2181,11 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 #endif
 	bool enqueued = active_backend->enqueue_request(p_request, r_outcome);
 	if (enqueued) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		if (p_request->get_destination_type() == DSRequest::DESTINATION_MEMORY) {
+			s_memory_enqueue_requests.fetch_add(1, std::memory_order_relaxed);
+		}
+#endif
 		std::lock_guard<std::mutex> lock(context_mutex);
 		if (gpu_destination) {
 			gpu_requests_pending = true;
@@ -3176,6 +3182,20 @@ void DSContext::_debug_reset_zstd_enqueue_request_count_for_testing() {
 int64_t DSContext::_debug_zstd_enqueue_request_count_for_testing() const {
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	return s_zstd_enqueue_requests.load(std::memory_order_acquire);
+#else
+	return 0;
+#endif
+}
+
+void DSContext::_debug_reset_memory_enqueue_request_count_for_testing() {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_memory_enqueue_requests.store(0, std::memory_order_release);
+#endif
+}
+
+int64_t DSContext::_debug_memory_enqueue_request_count_for_testing() const {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	return s_memory_enqueue_requests.load(std::memory_order_acquire);
 #else
 	return 0;
 #endif
