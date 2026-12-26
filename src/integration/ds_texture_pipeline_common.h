@@ -134,6 +134,11 @@ bool build_gpu_upload_requests(const GpuUploadPlanInput &p_input,
 // stream header matches its declared uncompressed size.
 bool prevalidate_gdeflate_upload_streams(const GpuUploadPlanInput &p_input, String &r_error);
 
+// Validates every Zstd frame referenced by p_input using a single open
+// FileAccess handle. Returns true for non-Zstd codecs or when every frame
+// satisfies the single-frame contract at its declared uncompressed size.
+bool prevalidate_zstd_upload_streams(const GpuUploadPlanInput &p_input, String &r_error);
+
 // True when Godot is running on the headless Dummy renderer (godot#124139).
 bool is_dummy_renderer();
 

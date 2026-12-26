@@ -121,22 +121,15 @@ public:
 		PackedInt64Array chunk_offsets;
 		PackedInt32Array chunk_compressed_sizes;
 		PackedInt32Array chunk_uncompressed_sizes;
-		// Set when every GDeflate stream header this payload will enqueue was
-		// already validated off-thread in collect_prewarm_payloads(). Requests
-		// expanded from this payload get a C++-only validation record so the
-		// Win32 backend can skip its own synchronous per-mip file probe.
+		// Set only after every GDeflate stream header this payload will enqueue was
+		// validated at runtime in collect_prewarm_payloads(). Requests expanded from
+		// this payload get a C++-only validation record so the Win32 backend can
+		// skip its own synchronous per-mip file probe.
 		bool gdeflate_prevalidated = false;
-		// Set when every Zstd frame this payload will enqueue was validated
-		// off-thread by the bounded header/block walk. Win32Backend skips its
-		// own synchronous frame walk when the request identity matches.
+		// Set only after every Zstd frame this payload will enqueue was validated
+		// at runtime by the bounded header/block walk. Win32Backend skips its own
+		// synchronous frame walk when the request identity matches.
 		bool zstd_prevalidated = false;
-		// Set when resolved from a DSPkg archive whose header carries
-		// DSPKG_FLAG_GDEFLATE_VALIDATED (pack-time stream header validation).
-		bool archive_gdeflate_validated = false;
-		// Set when resolved from a v5 DSPkg archive whose header carries
-		// DSPKG_FLAG_ZSTD_VALIDATED (pack-time Zstd frame validation). Collect
-		// stamps requests from it without a disk-side prevalidation walk.
-		bool archive_zstd_validated = false;
 	};
 
 	// Header cache entry for one .dstex file. Plain struct — no Dictionary,

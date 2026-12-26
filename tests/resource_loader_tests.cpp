@@ -1633,11 +1633,10 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 }
 
 // Option 4 follow-up: a v5 archive carrying DSPKG_FLAG_ZSTD_VALIDATED loads
-// through DSResourceFormatLoader with stamped requests (GPU plan and memory
-// loop), and the same archive with the bit cleared loads through the
-// validating path. Observable contract here is end-to-end load success plus a
-// Zstd enqueue on both legs; stamp identity itself is unit-proven by
-// build_gpu_upload_requests and the backend gate tests.
+// through DSResourceFormatLoader; the header bit is writer metadata only, so
+// both the flagged and unflagged archives validate payload frames at runtime
+// (loader plan / enqueue) and still succeed. Observable contract here is
+// end-to-end load success plus a Zstd enqueue on both legs.
 GDEX_TEST_T(loader, zstd_archive_flag_loads_flagged_and_unflagged, TAG_INTEGRATION) {
 #if !defined(DSGD_ENABLE_ZSTD_COMPRESSOR)
 	(void)ctx;
@@ -1712,7 +1711,7 @@ GDEX_TEST_T(loader, zstd_archive_flag_loads_flagged_and_unflagged, TAG_INTEGRATI
 		verify.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(verify->open(godot::String(archive_path))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_ASSERT_TRUE(verify->has_zstd_validated());
+		GDEX_ASSERT_TRUE((static_cast<int>(verify->get_archive_info()["flags"]) & static_cast<int>(godot::DSPKG_FLAG_ZSTD_VALIDATED)) != 0);
 		GDEX_ASSERT_EQ(static_cast<int>(verify->get_entry_info(godot::String(entry_path))["compression_format"]),
 				static_cast<int>(godot::DSCompressionFormat::ZSTD));
 	}

@@ -10,6 +10,7 @@
 #include "../core/ds_gdeflate_stream.h"
 #include "../core/ds_request.h"
 #include "../core/ds_settings.h"
+#include "../compression/zstd_codec.h"
 #include "../formats/dspkg_format.h"
 #include "../formats/dstex_format.h"
 
@@ -486,6 +487,78 @@ bool prevalidate_gdeflate_upload_streams(const GpuUploadPlanInput &p_input, Stri
 		const int32_t mip_uncomp = (*p_input.mip_uncompressed_sizes)[i];
 		if (mip_offset < 0 || mip_uncomp <= 0 ||
 				!check_stream(static_cast<uint64_t>(mip_offset), static_cast<uint64_t>(mip_uncomp))) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool prevalidate_zstd_upload_streams(const GpuUploadPlanInput &p_input, String &r_error) {
+	r_error = String();
+	if (p_input.compression_format != static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
+		return true;
+	}
+	if (!p_input.file_path || p_input.file_path->is_empty() || p_input.mip_count == 0) {
+		r_error = "Invalid Zstd prevalidation input.";
+		return false;
+	}
+	const int64_t layers = p_input.array_layers > 0 ? static_cast<int64_t>(p_input.array_layers) : 1;
+	const int64_t subresources = static_cast<int64_t>(p_input.mip_count) * layers;
+	if (!p_input.mip_offsets || !p_input.mip_sizes || !p_input.mip_uncompressed_sizes ||
+			p_input.mip_offsets->size() < subresources || p_input.mip_sizes->size() < subresources ||
+			p_input.mip_uncompressed_sizes->size() < subresources) {
+		r_error = "Zstd prevalidation mip table is truncated.";
+		return false;
+	}
+
+	Ref<FileAccess> file = FileAccess::open(*p_input.file_path, FileAccess::READ);
+	if (file.is_null() || !file->is_open()) {
+		r_error = "Failed to open '" + *p_input.file_path + "' for Zstd frame validation.";
+		return false;
+	}
+
+	auto check_stream = [&](int64_t p_offset, int32_t p_compressed_size, int32_t p_uncompressed_size) -> bool {
+		if (p_offset < 0 || p_compressed_size <= 0 || p_uncompressed_size <= 0) {
+			r_error = "Invalid Zstd stream range during prevalidation.";
+			return false;
+		}
+		String frame_error;
+		if (zstd_codec::validate_file_frame(file, static_cast<uint64_t>(p_offset),
+					static_cast<uint64_t>(p_compressed_size), static_cast<uint64_t>(p_uncompressed_size),
+					&frame_error) != OK) {
+			r_error = frame_error;
+			return false;
+		}
+		return true;
+	};
+
+	if (p_input.chunked) {
+		std::vector<GpuUploadUnit> units;
+		if (!enumerate_gpu_upload_units(p_input, units) || units.empty()) {
+			r_error = "Malformed chunk table during Zstd prevalidation.";
+			return false;
+		}
+		for (const GpuUploadUnit &unit : units) {
+			if (unit.chunk_index < 0) {
+				const int64_t sub_idx = static_cast<int64_t>(unit.subresource);
+				if (!check_stream((*p_input.mip_offsets)[sub_idx], (*p_input.mip_sizes)[sub_idx],
+							(*p_input.mip_uncompressed_sizes)[sub_idx])) {
+					return false;
+				}
+			} else {
+				const int64_t chunk_idx = static_cast<int64_t>(unit.chunk_index);
+				if (!check_stream((*p_input.chunk_offsets)[chunk_idx], (*p_input.chunk_compressed_sizes)[chunk_idx],
+							(*p_input.chunk_uncompressed_sizes)[chunk_idx])) {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	for (int64_t i = 0; i < subresources; ++i) {
+		if (!check_stream((*p_input.mip_offsets)[i], (*p_input.mip_sizes)[i],
+					(*p_input.mip_uncompressed_sizes)[i])) {
 			return false;
 		}
 	}

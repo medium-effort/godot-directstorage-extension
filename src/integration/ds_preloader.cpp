@@ -459,8 +459,6 @@ bool DSPreloader::fill_from_dspkg(const String &p_engine_path, Payload &r_out) {
 	String path_override = info.get("path", p_engine_path);
 	r_out.payload_key = path_override.is_empty() ? p_engine_path : path_override;
 	r_out.in_dspkg = true;
-	r_out.archive_gdeflate_validated = archive->has_gdeflate_validated();
-	r_out.archive_zstd_validated = archive->has_zstd_validated();
 	// entry_info["archive_path"] is the physical archive this entry was read
 	// from (same file we opened above); the backend opens it like the sync
 	// loader does, so keep that exact string.
@@ -1535,24 +1533,21 @@ void DSPreloader::collect_prewarm_payloads(const PackedStringArray &p_paths, std
 			continue;
 		}
 		if (payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::GDEFLATE)) {
-			if (payload.archive_gdeflate_validated) {
-				payload.gdeflate_prevalidated = true;
-			} else {
-				if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
-					validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
-					validation_path = payload.file_path;
-				}
-				if (validation_file.is_null() || !validation_file->is_open() ||
-						!prevalidate_gdeflate_payload(payload, validation_file)) {
-					r_skipped_unresolvable++;
-					continue;
-				}
-				payload.gdeflate_prevalidated = true;
+			// Archive header validation bits are unauthenticated metadata (the TOC
+			// MAC does not cover plaintext payload bytes either), so always check
+			// the actual stream headers before stamping requests as prevalidated.
+			if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
+				validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
+				validation_path = payload.file_path;
 			}
+			if (validation_file.is_null() || !validation_file->is_open() ||
+					!prevalidate_gdeflate_payload(payload, validation_file)) {
+				r_skipped_unresolvable++;
+				continue;
+			}
+			payload.gdeflate_prevalidated = true;
 		} else if (payload.compression_format == static_cast<uint8_t>(DSCompressionFormat::ZSTD)) {
-			if (payload.archive_zstd_validated) {
-				payload.zstd_prevalidated = true;
-			} else if (zstd_gpu_prevalidate) {
+			if (zstd_gpu_prevalidate) {
 				if (validation_file.is_null() || !validation_file->is_open() || validation_path != payload.file_path) {
 					validation_file = FileAccess::open(payload.file_path, FileAccess::READ);
 					validation_path = payload.file_path;

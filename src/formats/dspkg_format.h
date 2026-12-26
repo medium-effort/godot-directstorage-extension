@@ -300,8 +300,6 @@ private:
 	HashMap<String, PackedStringArray> scene_dependencies;
 	bool has_scene_deps_index = false;
 	bool is_opened = false;
-	bool gdeflate_validated = false;
-	bool zstd_validated = false;
 
 	const DSPkgEntry *find_entry_for_path(const String &p_resource_path) const;
 
@@ -383,8 +381,6 @@ public:
 
 	// Archive Reader
 	Error open(const String &p_path, uint64_t p_expected_id = 0);
-	bool has_gdeflate_validated() const { return is_opened && gdeflate_validated; }
-	bool has_zstd_validated() const { return is_opened && zstd_validated; }
 	uint64_t get_archive_fingerprint() const;
 	bool has_texture(const String &p_resource_path) const;
 	Dictionary read_texture(const String &p_resource_path) const;

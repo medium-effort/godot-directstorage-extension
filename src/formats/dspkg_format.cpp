@@ -3578,8 +3578,6 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 	scene_dependencies.clear();
 	has_scene_deps_index = false;
 	is_opened = false;
-	gdeflate_validated = false;
-	zstd_validated = false;
 	opened_path = "";
 	loaded_header = DSPkgHeader{};
 	loaded_header_size = DSPKG_HEADER_SIZE_V4;
@@ -3606,8 +3604,6 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 		scene_dependencies.clear();
 		has_scene_deps_index = false;
 		is_opened = false;
-		gdeflate_validated = false;
-		zstd_validated = false;
 		opened_path = "";
 		loaded_header = DSPkgHeader{};
 		loaded_header_size = DSPKG_HEADER_SIZE_V4;
@@ -3944,9 +3940,11 @@ Error DSPkg::open(const String &p_path, uint64_t p_expected_id) {
 				(is_v5 && (loaded_header.flags & ~(DSPKG_FLAG_GPU_MIP_METADATA | DSPKG_FLAG_ENCRYPTED_TOC | DSPKG_FLAG_EXTENSION_TABLE | DSPKG_FLAG_GDEFLATE_VALIDATED | DSPKG_FLAG_ZSTD_VALIDATED)) != 0)) {
 			return fail(ERR_FILE_CORRUPT, "Invalid flags in header.");
 		}
-		gdeflate_validated = (loaded_header.version >= DSPKG_VERSION_V4) &&
-				((loaded_header.flags & DSPKG_FLAG_GDEFLATE_VALIDATED) != 0);
-		zstd_validated = is_v5 && ((loaded_header.flags & DSPKG_FLAG_ZSTD_VALIDATED) != 0);
+		// DSPKG_FLAG_GDEFLATE_VALIDATED / DSPKG_FLAG_ZSTD_VALIDATED are pack-time
+		// writer metadata only. The header is unauthenticated for plaintext
+		// archives, and even an encrypted TOC MAC does not cover the plaintext
+		// payload bytes, so readers must validate payloads at runtime instead of
+		// exposing a skip-validation state from these flags.
 		if (!is_encrypted && loaded_header.key_id != 0) {
 			return fail(ERR_FILE_CORRUPT, "Unencrypted archive header has non-zero key_id.");
 		}

@@ -3727,7 +3727,6 @@ GDEX_TEST(dspkg, gdeflate_validated_flag_set_when_valid_and_cleared_on_mismatch)
 		godot::Ref<godot::DSPkg> reader;
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))), static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
 		godot::Dictionary info = reader->get_archive_info();
 		GDEX_EXPECT_TRUE((static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0);
 	}
@@ -3756,7 +3755,6 @@ GDEX_TEST(dspkg, gdeflate_validated_flag_set_when_valid_and_cleared_on_mismatch)
 		godot::Ref<godot::DSPkg> reader;
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(mismatch_pkg_path))), static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
 		godot::Dictionary info = reader->get_archive_info();
 		GDEX_EXPECT_EQ(static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED), 0);
 	}
@@ -3799,7 +3797,6 @@ GDEX_TEST_T(dspkg, zstd_validated_flag_set_when_valid_and_cleared_on_mismatch, T
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(p_pkg))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_EQ(reader->has_zstd_validated(), p_want);
 		godot::Dictionary info = reader->get_archive_info();
 		GDEX_EXPECT_EQ((static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_ZSTD_VALIDATED)) != 0, p_want);
 	};
@@ -3979,7 +3976,7 @@ GDEX_TEST_T(dspkg, zstd_validated_flag_rejected_on_v4, TAG_INTEGRATION) {
 				static_cast<int64_t>(godot::OK));
 		godot::Dictionary info = reader->get_archive_info();
 		GDEX_ASSERT_EQ(static_cast<int>(info["format_version"]), static_cast<int>(godot::DSPKG_VERSION_V4));
-		GDEX_EXPECT_FALSE(reader->has_zstd_validated());
+		GDEX_EXPECT_EQ(static_cast<int>(info["flags"]) & static_cast<int>(godot::DSPKG_FLAG_ZSTD_VALIDATED), 0);
 	}
 	// Set the v5-only bit (1 << 4) in the low flags byte at header offset 6.
 	{
@@ -4235,7 +4232,7 @@ GDEX_TEST(dspkg, seal_probe_records_nonce_aad_and_final_bytes) {
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(bad_pkg_path))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
+		GDEX_EXPECT_EQ(static_cast<int>(reader->get_archive_info()["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED), 0);
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		const uint64_t calls = godot::DSPkg::_get_seal_probe_call_count_for_testing();
@@ -4287,7 +4284,7 @@ GDEX_TEST(dspkg, seal_probe_records_nonce_aad_and_final_bytes) {
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
+		GDEX_EXPECT_TRUE((static_cast<int>(reader->get_archive_info()["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0);
 		const godot::PackedByteArray ok_bytes = godot::FileAccess::get_file_as_bytes(godot::String(valid_pkg_path));
 		godot::UtilityFunctions::print(godot::String("[seal-probe] control_final_sha256=") +
 				seal_probe_sha256_hex(ok_bytes));
@@ -4360,7 +4357,7 @@ GDEX_TEST(dspkg, encrypted_toc_sealed_once_when_gdeflate_flag_cleared) {
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(bad_pkg_path))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_FALSE(reader->has_gdeflate_validated());
+		GDEX_EXPECT_EQ(static_cast<int>(reader->get_archive_info()["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED), 0);
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 		GDEX_EXPECT_EQ(godot::DSPkg::_get_seal_probe_call_count_for_testing(), static_cast<uint64_t>(1));
 #endif
@@ -4393,7 +4390,7 @@ GDEX_TEST(dspkg, encrypted_toc_sealed_once_when_gdeflate_flag_cleared) {
 		reader.instantiate();
 		GDEX_ASSERT_EQ(static_cast<int64_t>(reader->open(godot::String(valid_pkg_path))),
 				static_cast<int64_t>(godot::OK));
-		GDEX_EXPECT_TRUE(reader->has_gdeflate_validated());
+		GDEX_EXPECT_TRUE((static_cast<int>(reader->get_archive_info()["flags"]) & static_cast<int>(godot::DSPKG_FLAG_GDEFLATE_VALIDATED)) != 0);
 		const godot::PackedByteArray ok_bytes = godot::FileAccess::get_file_as_bytes(godot::String(valid_pkg_path));
 		GDEX_EXPECT_STR_EQ(seal_probe_sha256_hex(ok_bytes),
 				godot::String("1909aa6179e099917609373acf6a22062d47495c7f8c44d11268ce2c30f961db"));
