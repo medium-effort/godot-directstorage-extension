@@ -626,6 +626,26 @@ GDEX_TEST_T(dspkg_v5, valid_header_tlv_opens, TAG_INTEGRATION) {
 	remove_file(path);
 }
 
+// Experimental 1.3 builds emitted DS_TLV_TAG_PREWARM_SEQUENCE (0x0008) in the
+// v5 header extension table. The tag is now never written; an archive that
+// carries it must still open through the generic unknown-tag TLV skip.
+GDEX_TEST_T(dspkg_v5, legacy_prewarm_sequence_tag_opens, TAG_INTEGRATION) {
+	const godot::String path = scratch_path("legacy_prewarm_seq.dspkg");
+	V5Spec spec;
+	godot::PackedByteArray legacy_payload;
+	legacy_payload.resize(5);
+	std::memset(legacy_payload.ptrw(), 0, 5);
+	legacy_payload.set(0, 1); // format_version
+	spec.header_tlv = make_tlv(godot::DS_TLV_TAG_PREWARM_SEQUENCE, legacy_payload);
+	spec.header_flags = godot::DSPKG_FLAG_GPU_MIP_METADATA | godot::DSPKG_FLAG_EXTENSION_TABLE;
+	V5Built built = build_v5(spec);
+	GDEX_ASSERT_TRUE(write_bytes(path, built.bytes));
+	godot::Ref<godot::DSPkg> pkg = open_v5(path);
+	GDEX_EXPECT_EQ(pkg->get_entry_count(), 1);
+	GDEX_EXPECT_TRUE(pkg->has_texture(spec.path));
+	remove_file(path);
+}
+
 // A table's validation cost must track its byte size. Two tables of the same
 // shape, 16x apart in records: a per-record scan over the tags already seen
 // costs roughly n(n-1)/2 comparisons, so the large table costs about 250x the

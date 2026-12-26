@@ -202,19 +202,13 @@ public:
 	int poll_completed(uint64_t p_tag = 0, int p_max_items = 0, int p_max_usec = 4000, bool p_gpu_only = false);
 	int get_pending_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_prewarm_count(uint64_t p_tag = 0) const;
-	// Tier the last scene-dependency resolution used: "sequence", "index", or
-	// "crawl"; empty before the first resolution. Release-safe A/B proof.
+	// Tier the last scene-dependency resolution used: "index" or "crawl"; empty
+	// before the first resolution. Release-safe proof.
 	String get_last_prewarm_source() const;
-	// Resolved sequence split for a scene: {paths, boot_count, source}.
-	Dictionary get_scene_prewarm_boot_info(const String &p_scene_path) const;
 	int get_unbuilt_cpu_prewarm_count(uint64_t p_tag = 0) const;
 	int get_unbuilt_gpu_prewarm_count(uint64_t p_tag = 0) const;
 	int get_in_flight_gpu_chunk_count(uint64_t p_tag = 0) const;
 	bool has_gpu_requests_in_flight(uint64_t p_tag = 0) const;
-	void begin_prewarm_capture(int p_frames = 2);
-	void advance_prewarm_capture_frame();
-	bool is_prewarm_capture_active() const;
-	Dictionary take_prewarm_capture() const;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// C++-only test seams; deliberately not bound (no new GDScript surface).
 	int64_t _get_prewarm_eviction_count_for_testing() const;

@@ -94,8 +94,8 @@ constexpr uint32_t DS_TLV_TAG_TEXTURE_LAYERED = 0x0006;
 // Prebuilt scene->texture dependency index in v5 header extension table.
 // Requires DSPKG_CAP_SCENE_DEPS.
 constexpr uint32_t DS_TLV_TAG_SCENE_DEPS = 0x0007;
-// Optional per-scene prewarm sequence: ordered TOC indices plus the boot-set split.
-// No capability bit: old readers skip unknown header TLV tags.
+// Reserved legacy tag: formerly an optional per-scene prewarm sequence stored by
+// experimental builds. Never emitted; readers skip unknown header TLV tags.
 constexpr uint32_t DS_TLV_TAG_PREWARM_SEQUENCE = 0x0008;
 constexpr uint32_t DS_TLV_TAG_EXPERIMENTAL_MIN = 0x8000;
 constexpr uint32_t DS_TLV_HEADER_SIZE = 8;

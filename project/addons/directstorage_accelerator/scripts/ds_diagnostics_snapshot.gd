@@ -464,7 +464,6 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 		_add(lines, "DSContext singleton unavailable")
 	else:
 		_add(lines, "prewarm_source: %s" % str(_call(cache, "get_last_prewarm_source", "")))
-		_add(lines, "setting prewarm_resolution: %s" % str(_setting("dsgd_extension/prewarm_resolution", "auto")))
 		if not report.is_empty():
 			_add(lines, "loader_gpu_loads: %s" % str(report.get("loader_gpu_loads", 0)))
 			_add(lines, "loader_hits: %s" % str(report.get("loader_cache_hits", 0)))
