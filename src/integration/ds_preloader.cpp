@@ -2578,14 +2578,16 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 	collect_prewarm_payloads(p_paths, payloads, skipped_cached, skipped_unresolvable);
 	truncate_prewarm_payloads_for_cache_budget(prewarm_cache, payloads);
 
-	// Evaluated once up front: render-side alloc re-validates per chunk, and
-	// anything ineligible (or late-unavailable GPU) stays on the memory path.
-	bool prefer_gpu = p_prefer_gpu;
-	if (prefer_gpu && ctx->get_auto_tune_for_integrated_gpu() && ctx->is_integrated_gpu()) {
-		prefer_gpu = false;
-		UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "Integrated/UMA GPU detected: prewarm_gpu_async auto-routed to System RAM prewarm to eliminate loading screen hitches (dsgd_extension/auto_tune_for_integrated_gpu=true).");
+	bool default_prefer_gpu = p_prefer_gpu;
+	bool integrated_auto_tuned = false;
+	if (default_prefer_gpu && ctx->get_auto_tune_for_integrated_gpu() && ctx->is_integrated_gpu()) {
+		default_prefer_gpu = false;
+		integrated_auto_tuned = true;
 	}
-	const bool gpu_ok = prefer_gpu && is_gpu_prewarm_available();
+	const bool gpu_prewarm_available = is_gpu_prewarm_available();
+	const bool gpu_system_available = p_prefer_gpu && gpu_prewarm_available;
+	const bool default_gpu_ok = default_prefer_gpu && gpu_prewarm_available;
+	bool warned_integrated_auto_tune = false;
 	const int chunk_size = p_chunk_size > 0 ? p_chunk_size : 16;
 
 	// Tag first with an empty list (total 0); each stream enqueue bumps the
@@ -2613,7 +2615,22 @@ uint64_t DSPreloader::prewarm_gpu_async(const PackedStringArray &p_paths, int p_
 				skipped_unsupported_codec++;
 				continue;
 			}
-			if (gpu_ok && is_gpu_prewarm_eligible(payloads[i])) {
+			// Per-payload route: explicit GPU/CPU overrides win; DEFAULT applies
+			// the tier-aware policy and keeps integrated-GPU auto-tune unless an
+			// explicit GPU route overrides it.
+			const int route = ctx->resolve_codec_route_for_payload(
+					static_cast<int>(payloads[i].compression_format), gpu_system_available);
+			bool allow_gpu = false;
+			if (route == DSContext::CODEC_ROUTE_GPU) {
+				allow_gpu = true;
+			} else if (route == DSContext::CODEC_ROUTE_DEFAULT) {
+				allow_gpu = default_gpu_ok;
+				if (integrated_auto_tuned && !warned_integrated_auto_tune) {
+					warned_integrated_auto_tune = true;
+					UtilityFunctions::print(String(dsgd_log::EXTENSION_PREFIX) + "Integrated/UMA GPU detected: prewarm_gpu_async auto-routed to System RAM prewarm to eliminate loading screen hitches (dsgd_extension/auto_tune_for_integrated_gpu=true).");
+				}
+			}
+			if (allow_gpu && is_gpu_prewarm_eligible(payloads[i])) {
 				GpuChunkItem item;
 				item.meta = payloads[i];
 				item.pending_id = 0; // assigned at publish below

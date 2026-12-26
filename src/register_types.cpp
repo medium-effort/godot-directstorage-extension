@@ -130,12 +130,17 @@ static void register_directstorage_project_settings() {
 	// switch stays user-visible.
 	register_setting(dsgd_settings::key("enable_zstd_gpu_queues"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	// Lets the resource loader and GPU prewarm hand Zstd payloads to the
-	// DirectStorage GPU path when the active backend reports tier 2 (shader
-	// fallback) or tier 3 (driver optimized). On by default: tier 3 is the
-	// preferred path, and tier 2 still beats libzstd CPU decode; set false to
-	// force CPU decode when the shader fallback contends with rendering.
+	// DirectStorage GPU path on GPU-capable tiers. The tier-aware default uses
+	// GPU only on tier 3 (optimized) and DirectStorage CPU Mode 4 on tier 2;
+	// set codec_route_zstd="gpu" to use the tier-2 shader fallback, or set this
+	// false to disable GPU-capable Zstd routing entirely.
 	register_setting(dsgd_settings::key("use_gpu_zstd_decompression"), Variant::BOOL, true, PROPERTY_HINT_NONE, "");
 	ps->set_as_basic(dsgd_settings::key("use_gpu_zstd_decompression"), true);
+	// Per-codec decode route override: default applies the tier-aware policy;
+	// gpu forces the GPU destination when eligible; cpu uses the DirectStorage
+	// CPU-worker path (DESTINATION_MEMORY).
+	register_setting(dsgd_settings::key("codec_route_gdeflate"), Variant::STRING, String("default"), PROPERTY_HINT_ENUM, "default,gpu,cpu");
+	register_setting(dsgd_settings::key("codec_route_zstd"), Variant::STRING, String("default"), PROPERTY_HINT_ENUM, "default,gpu,cpu");
 	// Startup configuration for the texture cache: DSTextureCache is constructed
 	// at MODULE_INITIALIZATION_LEVEL_SCENE and reads texture_cache_enabled,
 	// texture_cache_max_entries, and texture_cache_max_vram_mb in its constructor;

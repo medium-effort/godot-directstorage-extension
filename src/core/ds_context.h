@@ -48,6 +48,16 @@ public:
 		INIT_STATUS_FAILED = 3,
 	};
 
+	// Per-codec decode route. The route names the decoder, not the buffer:
+	// GPU = GPU decompression into a GPU texture; CPU = DirectStorage CPU worker
+	// decompression into system memory. DEFAULT uses the tier-aware default
+	// policy for that codec.
+	enum CodecRoute : int {
+		CODEC_ROUTE_DEFAULT = 0,
+		CODEC_ROUTE_GPU = 1,
+		CODEC_ROUTE_CPU = 2,
+	};
+
 	// Reasons DSResourceFormatLoader::_load_texture_payload() takes the CPU path
 	// instead of DirectStorage GPU decompression. Declared here,
 	// before the counters that index by it, because a data member's array bound is
@@ -69,6 +79,8 @@ public:
 		LOADER_FALLBACK_GPU_FAILED,
 		LOADER_FALLBACK_SINGLE_LAYER_ARRAY,
 		LOADER_FALLBACK_ZSTD_GPU_UNAVAILABLE,
+		LOADER_FALLBACK_CODEC_ROUTE_CPU,
+		LOADER_FALLBACK_ZSTD_TIER2_CPU,
 		LOADER_FALLBACK_COUNT
 	};
 
@@ -84,6 +96,15 @@ private:
 	// neighbours: the teardown getter takes no lock.
 	std::atomic<bool> last_shutdown_clean{ true };
 	std::atomic<bool> prefer_gpu{ true };
+
+	// Internal "unset" sentinel for runtime_codec_routes; never exposed in the
+	// GDScript CodecRoute enum. 0 is a real explicit value (CODEC_ROUTE_DEFAULT).
+	static constexpr int CODEC_ROUTE_UNSET = -1;
+	// Per-codec route layers, indexed by codec slot (NONE=0, GDEFLATE=1,
+	// ZSTD=2). Runtime values win over ProjectSettings configured values.
+	// Both arrays are initialized explicitly in the constructor.
+	std::array<std::atomic<int>, 3> runtime_codec_routes;
+	std::array<std::atomic<int>, 3> configured_codec_routes;
 
 	// Load-outcome counters, written by DSResourceFormatLoader::_load_texture_payload
 	// on whichever thread performs the load (main, worker, render).
@@ -493,6 +514,26 @@ public:
 	bool is_gpu_decompression_enabled() const;
 	void set_prefer_gpu(bool p_prefer_gpu);
 	bool get_prefer_gpu() const;
+	// Explicit per-codec decode route (GPU vs CPU). Runtime explicit values
+	// win over ProjectSettings, which win over CODEC_ROUTE_DEFAULT. Route
+	// changes affect subsequent submissions.
+	Error set_codec_route(int p_compression_format, int p_route);
+	int get_codec_route(int p_compression_format) const;
+	// Clears one codec slot back to unset so ProjectSettings applies again.
+	Error clear_codec_route(int p_compression_format);
+	// Clears all runtime explicit routes; ProjectSettings values still apply.
+	void clear_codec_routes();
+	// Resolved route after context-wide gates: never DEFAULT for a valid
+	// format, always GPU or CPU.
+	int get_effective_codec_route(int p_compression_format) const;
+	// C++-only: context-wide check whether a GPU route may be taken for the
+	// codec (initialized D3D12 backend plus per-codec GPU gate).
+	bool is_gpu_route_available_for(int p_compression_format) const;
+	// C++ helper for prewarm/loader: resolves tier-aware default and explicit
+	// overrides. Returns GPU when explicitly routed to GPU and allowed,
+	// CPU when routed/blocked/defaulted to CPU, and DEFAULT when default
+	// behavior should proceed with caller-specific gates (auto-tune/loader).
+	int resolve_codec_route_for_payload(int p_compression_format, bool p_context_allows_gpu) const;
 	int get_gpu_decompression_support_tier() const;
 	// Legacy Zstd queue-family support tier. 0 = absent/unsupported,
 	// 1 = CPU fallback, 2 = GPU fallback, 3 = GPU optimized. FallbackBackend
@@ -800,5 +841,6 @@ public:
 } // namespace godot
 
 VARIANT_ENUM_CAST(DSContext::InitStatus);
+VARIANT_ENUM_CAST(DSContext::CodecRoute);
 
 #endif // DS_CONTEXT_H

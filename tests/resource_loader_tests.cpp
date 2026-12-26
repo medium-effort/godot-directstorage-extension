@@ -1589,6 +1589,7 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 			ps->clear(loader_gate_key);
 		}
 	});
+	ctx.add_teardown([ds]() { ds->clear_codec_routes(); });
 
 	auto reason_count = [ds](const char *p_reason) -> int64_t {
 		const godot::Dictionary counts = ds->get_loader_stats()["loader_cpu_fallbacks"];
@@ -1612,9 +1613,12 @@ GDEX_TEST_T(loader, zstd_gpu_attempt_observation, TAG_INTEGRATION) {
 	GDEX_EXPECT_EQ(gpu_loads_after, gpu_loads_before);
 	GDEX_EXPECT_EQ(reason_count("zstd_gpu_unavailable"), zstd_unavailable_before + 1);
 
-	// With the opt-in and a GPU-capable Zstd tier, the same payload takes the
-	// GPU DirectStorage path and records a GPU load.
+	// With the opt-in and a GPU-capable Zstd tier, the tier-aware default sends
+	// Tier 2 to the CPU-worker path; explicitly route this fixture to GPU so the
+	// test keeps exercising the GPU Zstd upload contract on Tier 2 hardware.
 	if (ds->get_zstd_support_tier() >= 2) {
+		GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_ZSTD, godot::DSContext::CODEC_ROUTE_GPU)),
+				static_cast<int64_t>(godot::OK));
 		ps->set_setting(loader_gate_key, true);
 		const int64_t gpu_before = static_cast<int64_t>(ds->get_loader_stats()["loader_gpu_loads"]);
 		godot::Ref<godot::Texture2D> gpu_texture = loader->_load(

@@ -151,6 +151,10 @@ DSContext::DSContext() {
 	for (std::atomic<uint64_t> &slot : loader_fallbacks) {
 		slot.store(0, std::memory_order_relaxed);
 	}
+	for (size_t i = 0; i < runtime_codec_routes.size(); i++) {
+		runtime_codec_routes[i].store(CODEC_ROUTE_UNSET, std::memory_order_relaxed);
+		configured_codec_routes[i].store(CODEC_ROUTE_DEFAULT, std::memory_order_relaxed);
+	}
 }
 
 DSContext::~DSContext() {
@@ -634,6 +638,62 @@ static std::atomic<int64_t> s_zstd_enqueue_requests{ 0 };
 static std::atomic<bool> s_zstd_request_path_forced_disallowed{ false };
 #endif
 
+// Per-codec route slot index (NONE=0, GDEFLATE=1, ZSTD=2), or -1 for invalid.
+static int codec_route_slot_for_format(int p_format) {
+	switch (p_format) {
+		case DSRequest::COMPRESSION_NONE:
+			return 0;
+		case DSRequest::COMPRESSION_GDEFLATE:
+			return 1;
+		case DSRequest::COMPRESSION_ZSTD:
+			return 2;
+		default:
+			return -1;
+	}
+}
+
+static bool codec_route_is_valid(int p_route) {
+	return p_route >= DSContext::CODEC_ROUTE_DEFAULT && p_route <= DSContext::CODEC_ROUTE_CPU;
+}
+
+// Reads dsgd_extension/<p_suffix> as "default"/"gpu"/"cpu" or 0/1/2.
+// Invalid values are warned once per init read and fall back to DEFAULT.
+static int codec_route_setting(const char *p_suffix) {
+	if (!dsgd_settings::has_setting(p_suffix, p_suffix)) {
+		return DSContext::CODEC_ROUTE_DEFAULT;
+	}
+	const Variant value = dsgd_settings::get_setting(p_suffix, p_suffix);
+	if (value.get_type() == Variant::INT) {
+		const int64_t route = static_cast<int64_t>(value);
+		if (route >= DSContext::CODEC_ROUTE_DEFAULT && route <= DSContext::CODEC_ROUTE_CPU) {
+			return static_cast<int>(route);
+		}
+		UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Invalid " +
+				dsgd_settings::key(p_suffix) + " value " + String::num_int64(route) +
+				"; expected default/gpu/cpu. Using default.");
+		return DSContext::CODEC_ROUTE_DEFAULT;
+	}
+	if (value.get_type() == Variant::STRING) {
+		const String route = String(value).strip_edges().to_lower();
+		if (route == "default") {
+			return DSContext::CODEC_ROUTE_DEFAULT;
+		}
+		if (route == "gpu") {
+			return DSContext::CODEC_ROUTE_GPU;
+		}
+		if (route == "cpu") {
+			return DSContext::CODEC_ROUTE_CPU;
+		}
+		UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Invalid " +
+				dsgd_settings::key(p_suffix) + " value '" + String(value) +
+				"'; expected default/gpu/cpu. Using default.");
+		return DSContext::CODEC_ROUTE_DEFAULT;
+	}
+	UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) + "Invalid " +
+			dsgd_settings::key(p_suffix) + " type; expected string default/gpu/cpu. Using default.");
+	return DSContext::CODEC_ROUTE_DEFAULT;
+}
+
 } // namespace
 
 void DSContext::clear_gpu_decompression_support_cache() {
@@ -666,6 +726,101 @@ void DSContext::set_prefer_gpu(bool p_prefer_gpu) {
 
 bool DSContext::get_prefer_gpu() const {
 	return prefer_gpu.load(std::memory_order_acquire);
+}
+
+Error DSContext::set_codec_route(int p_compression_format, int p_route) {
+	const int slot = codec_route_slot_for_format(p_compression_format);
+	if (slot < 0 || !codec_route_is_valid(p_route)) {
+		return ERR_INVALID_PARAMETER;
+	}
+	runtime_codec_routes[slot].store(p_route, std::memory_order_release);
+	return OK;
+}
+
+int DSContext::get_codec_route(int p_compression_format) const {
+	const int slot = codec_route_slot_for_format(p_compression_format);
+	if (slot < 0) {
+		return CODEC_ROUTE_DEFAULT;
+	}
+	const int runtime = runtime_codec_routes[slot].load(std::memory_order_acquire);
+	if (runtime != CODEC_ROUTE_UNSET) {
+		return runtime;
+	}
+	return configured_codec_routes[slot].load(std::memory_order_acquire);
+}
+
+Error DSContext::clear_codec_route(int p_compression_format) {
+	const int slot = codec_route_slot_for_format(p_compression_format);
+	if (slot < 0) {
+		return ERR_INVALID_PARAMETER;
+	}
+	runtime_codec_routes[slot].store(CODEC_ROUTE_UNSET, std::memory_order_release);
+	return OK;
+}
+
+void DSContext::clear_codec_routes() {
+	for (size_t i = 0; i < runtime_codec_routes.size(); i++) {
+		runtime_codec_routes[i].store(CODEC_ROUTE_UNSET, std::memory_order_release);
+	}
+}
+
+bool DSContext::is_gpu_route_available_for(int p_compression_format) const {
+	if (!is_initialized() || !is_d3d12_backend()) {
+		return false;
+	}
+	if (p_compression_format == DSRequest::COMPRESSION_NONE) {
+		return is_gpu_decompression_enabled() ||
+				is_gpu_decompression_enabled_for(DSRequest::COMPRESSION_ZSTD);
+	}
+	if (p_compression_format == DSRequest::COMPRESSION_GDEFLATE ||
+			p_compression_format == DSRequest::COMPRESSION_ZSTD) {
+		return is_gpu_decompression_enabled_for(p_compression_format);
+	}
+	return false;
+}
+
+int DSContext::get_effective_codec_route(int p_compression_format) const {
+	if (codec_route_slot_for_format(p_compression_format) < 0) {
+		return CODEC_ROUTE_DEFAULT;
+	}
+	if (!is_initialized() || !is_d3d12_backend() || !get_prefer_gpu() ||
+			!is_gpu_route_available_for(p_compression_format)) {
+		return CODEC_ROUTE_CPU;
+	}
+	const int route = get_codec_route(p_compression_format);
+	if (route == CODEC_ROUTE_CPU) {
+		return CODEC_ROUTE_CPU;
+	}
+	if (route == CODEC_ROUTE_GPU) {
+		return CODEC_ROUTE_GPU;
+	}
+	if (p_compression_format == DSRequest::COMPRESSION_ZSTD &&
+			get_compression_support_tier(DSRequest::COMPRESSION_ZSTD) < 3) {
+		return CODEC_ROUTE_CPU;
+	}
+	return CODEC_ROUTE_GPU;
+}
+
+int DSContext::resolve_codec_route_for_payload(int p_compression_format, bool p_context_allows_gpu) const {
+	if (codec_route_slot_for_format(p_compression_format) < 0) {
+		return CODEC_ROUTE_DEFAULT;
+	}
+	const int route = get_codec_route(p_compression_format);
+	if (route == CODEC_ROUTE_CPU) {
+		return CODEC_ROUTE_CPU;
+	}
+	const bool gpu_available = is_gpu_route_available_for(p_compression_format);
+	if (route == CODEC_ROUTE_GPU) {
+		return (p_context_allows_gpu && gpu_available) ? CODEC_ROUTE_GPU : CODEC_ROUTE_CPU;
+	}
+	if (!p_context_allows_gpu || !gpu_available) {
+		return CODEC_ROUTE_CPU;
+	}
+	if (p_compression_format == DSRequest::COMPRESSION_ZSTD &&
+			get_compression_support_tier(DSRequest::COMPRESSION_ZSTD) < 3) {
+		return CODEC_ROUTE_CPU;
+	}
+	return CODEC_ROUTE_DEFAULT;
 }
 
 int DSContext::get_gpu_decompression_support_tier() const {
@@ -915,6 +1070,8 @@ static const char *ds_loader_fallback_name(int p_reason) {
 		"gpu_failed",
 		"single_layer_array",
 		"zstd_gpu_unavailable",
+		"codec_route_cpu",
+		"zstd_tier2_cpu",
 	};
 	static_assert(sizeof(names) / sizeof(names[0]) == DSContext::LOADER_FALLBACK_COUNT, "loader fallback name table must cover every reason");
 	if (p_reason < 0 || p_reason >= DSContext::LOADER_FALLBACK_COUNT) {
@@ -1133,6 +1290,8 @@ Dictionary DSContext::get_capability_report() const {
 		entry["label"] = ds_compression_tier_label(tier);
 		entry["gpu_available"] = tier >= 2;
 		entry["enabled"] = is_gpu_decompression_enabled_for(p_format);
+		entry["route"] = static_cast<int64_t>(get_codec_route(p_format));
+		entry["effective_route"] = static_cast<int64_t>(get_effective_codec_route(p_format));
 		entry["queue_type"] = get_compression_queue_type(p_format);
 		entry["backend"] = active_backend_name;
 		return entry;
@@ -1574,6 +1733,10 @@ bool DSContext::initialize_ds_locked() {
 		if (!(overrides & OVERRIDE_AUTO_TUNE_LOW_VRAM_GPU) && dsgd_settings::has_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")) {
 			auto_tune_for_low_vram_gpu.store(static_cast<bool>(dsgd_settings::get_setting("auto_tune_for_low_vram_gpu", "auto_tune_for_low_vram_gpu")));
 		}
+		// Per-codec routes are reloaded from ProjectSettings on every init;
+		// explicit runtime set_codec_route() slots remain separate and win.
+		configured_codec_routes[1].store(codec_route_setting("codec_route_gdeflate"), std::memory_order_release);
+		configured_codec_routes[2].store(codec_route_setting("codec_route_zstd"), std::memory_order_release);
 	}
 	mark_phase(init_timings.settings_usec);
 
@@ -4225,6 +4388,11 @@ void DSContext::_bind_methods() {
 	ClassDB::bind_method(D_METHOD("is_gpu_decompression_enabled"), &DSContext::is_gpu_decompression_enabled);
 	ClassDB::bind_method(D_METHOD("set_prefer_gpu", "prefer_gpu"), &DSContext::set_prefer_gpu);
 	ClassDB::bind_method(D_METHOD("get_prefer_gpu"), &DSContext::get_prefer_gpu);
+	ClassDB::bind_method(D_METHOD("set_codec_route", "format", "route"), &DSContext::set_codec_route);
+	ClassDB::bind_method(D_METHOD("get_codec_route", "format"), &DSContext::get_codec_route);
+	ClassDB::bind_method(D_METHOD("clear_codec_route", "format"), &DSContext::clear_codec_route);
+	ClassDB::bind_method(D_METHOD("clear_codec_routes"), &DSContext::clear_codec_routes);
+	ClassDB::bind_method(D_METHOD("get_effective_codec_route", "format"), &DSContext::get_effective_codec_route);
 	ClassDB::bind_method(D_METHOD("get_gpu_decompression_support_tier"), &DSContext::get_gpu_decompression_support_tier);
 	ClassDB::bind_method(D_METHOD("get_zstd_support_tier"), &DSContext::get_zstd_support_tier);
 	ClassDB::bind_method(D_METHOD("get_compression_support_tier", "format"), &DSContext::get_compression_support_tier);
@@ -4336,6 +4504,10 @@ void DSContext::_bind_methods() {
 	BIND_ENUM_CONSTANT(INIT_STATUS_DIRECTSTORAGE_D3D12);
 	BIND_ENUM_CONSTANT(INIT_STATUS_SOFTWARE_FALLBACK);
 	BIND_ENUM_CONSTANT(INIT_STATUS_FAILED);
+
+	BIND_ENUM_CONSTANT(CODEC_ROUTE_DEFAULT);
+	BIND_ENUM_CONSTANT(CODEC_ROUTE_GPU);
+	BIND_ENUM_CONSTANT(CODEC_ROUTE_CPU);
 
 	ADD_SIGNAL(MethodInfo("batch_completed",
 		PropertyInfo(Variant::INT, "fence_value"),

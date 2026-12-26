@@ -374,16 +374,19 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 			var codecs_report_variant: Variant = report.get("codecs", {})
 			if codecs_report_variant is Dictionary:
 				codecs_report = codecs_report_variant
+			var codec_route_names := {0: "default", 1: "gpu", 2: "cpu"}
 			for codec_key in ["gdeflate", "zstd"]:
 				var entry_variant: Variant = codecs_report.get(codec_key, {})
 				if entry_variant is Dictionary:
 					var entry: Dictionary = entry_variant
-					_add(lines, "codec.%s: tier=%s label=%s gpu_available=%s enabled=%s queue_type=%s backend=%s" % [
+					_add(lines, "codec.%s: tier=%s label=%s gpu_available=%s enabled=%s route=%s effective_route=%s queue_type=%s backend=%s" % [
 						codec_key,
 						str(entry.get("tier", 0)),
 						str(entry.get("label", "NONE")),
 						str(entry.get("gpu_available", false)),
 						str(entry.get("enabled", false)),
+						str(codec_route_names.get(int(entry.get("route", 0)), "default")),
+						str(codec_route_names.get(int(entry.get("effective_route", 0)), "default")),
 						str(entry.get("queue_type", "none")),
 						str(entry.get("backend", "None")),
 					])
@@ -396,6 +399,8 @@ static func _build_report_from(singletons: Dictionary, report: Dictionary, drive
 		_add(lines, "setting disable_gpu_decompression: %s" % str(_setting("dsgd_extension/disable_gpu_decompression", false)))
 		_add(lines, "setting enable_zstd_gpu_queues: %s" % str(_setting("dsgd_extension/enable_zstd_gpu_queues", true)))
 		_add(lines, "setting use_gpu_zstd_decompression: %s" % str(_setting("dsgd_extension/use_gpu_zstd_decompression", true)))
+		_add(lines, "setting codec_route_gdeflate: %s" % str(_setting("dsgd_extension/codec_route_gdeflate", "default")))
+		_add(lines, "setting codec_route_zstd: %s" % str(_setting("dsgd_extension/codec_route_zstd", "default")))
 
 	_section(lines, "2. Adapter, UMA and drives")
 	if ctx == null:

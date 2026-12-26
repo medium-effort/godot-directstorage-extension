@@ -155,6 +155,23 @@ bool loader_gpu_path_active(int p_compression_format, const DSContext *p_ctx) {
 	return p_ctx->is_gpu_decompression_enabled() || zstd_enabled;
 }
 
+bool loader_codec_route_is_explicit_cpu(int p_compression_format, const DSContext *p_ctx) {
+	return p_ctx != nullptr && p_ctx->get_codec_route(p_compression_format) == DSContext::CODEC_ROUTE_CPU;
+}
+
+// True only for the tier-aware default that sends a Tier-2 Zstd payload to the
+// DirectStorage CPU-worker path while the codec GPU route is otherwise usable.
+bool loader_codec_route_is_default_zstd_tier2(int p_compression_format, const DSContext *p_ctx) {
+	if (p_ctx == nullptr || p_compression_format != static_cast<int>(DSCompressionFormat::ZSTD)) {
+		return false;
+	}
+	if (p_ctx->get_codec_route(p_compression_format) != DSContext::CODEC_ROUTE_DEFAULT) {
+		return false;
+	}
+	return p_ctx->is_gpu_route_available_for(DSRequest::COMPRESSION_ZSTD) &&
+			p_ctx->get_compression_support_tier(DSRequest::COMPRESSION_ZSTD) < 3;
+}
+
 } // namespace
 
 void DSResourceFormatLoader::_bind_methods() {
@@ -658,7 +675,9 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	bool gpu_active = loader_gpu_path_active(p_compression_format, ds_ctx);
+	const bool gpu_codec_active = loader_gpu_path_active(p_compression_format, ds_ctx);
+	const int codec_route_decision = ds_ctx ? ds_ctx->resolve_codec_route_for_payload(p_compression_format, true) : DSContext::CODEC_ROUTE_DEFAULT;
+	const bool route_allows_gpu = codec_route_decision != DSContext::CODEC_ROUTE_CPU;
 
 	// Thread-affinity gate for GPU DirectStorage decompression.
 	// Direct GPU decompression requires the render thread because
@@ -706,10 +725,14 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	} else if (!is_physical_source) {
 		UtilityFunctions::print_verbose("DSResourceFormatLoader: Source file is embedded in PCK archive for '" + p_cache_key + "'; bypassing DirectStorage GPU upload.");
 		note_fallback(DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK);
-	} else if (!gpu_active) {
+	} else if (!gpu_codec_active) {
 		note_fallback(DSContext::LOADER_FALLBACK_GPU_DISABLED);
 	} else if (ds_ctx && !ds_ctx->get_prefer_gpu()) {
 		note_fallback(DSContext::LOADER_FALLBACK_PREFER_GPU_FALSE);
+	} else if (loader_codec_route_is_explicit_cpu(p_compression_format, ds_ctx)) {
+		note_fallback(DSContext::LOADER_FALLBACK_CODEC_ROUTE_CPU);
+	} else if (loader_codec_route_is_default_zstd_tier2(p_compression_format, ds_ctx)) {
+		note_fallback(DSContext::LOADER_FALLBACK_ZSTD_TIER2_CPU);
 	} else if (!p_is_v2) {
 		note_fallback(DSContext::LOADER_FALLBACK_LEGACY_V1);
 	} else if (p_use_sub_threads) {
@@ -732,7 +755,7 @@ Variant DSResourceFormatLoader::_load_texture_payload(
 	} else if (!gpu_codec_ok) {
 		note_fallback(is_zstd ? DSContext::LOADER_FALLBACK_ZSTD_GPU_UNAVAILABLE : DSContext::LOADER_FALLBACK_GPU_FAILED);
 	} else {
-		can_attempt_gpu = true;
+		can_attempt_gpu = gpu_codec_active && route_allows_gpu;
 	}
 
 	if (can_attempt_gpu) {
@@ -1679,7 +1702,9 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 	_maybe_initialize_context(ds_ctx);
 	RenderingServer *rs = RenderingServer::get_singleton();
 	RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
-	const bool gpu_active = loader_gpu_path_active(p_compression_format, ds_ctx);
+	const bool gpu_codec_active = loader_gpu_path_active(p_compression_format, ds_ctx);
+	const int codec_route_decision = ds_ctx ? ds_ctx->resolve_codec_route_for_payload(p_compression_format, true) : DSContext::CODEC_ROUTE_DEFAULT;
+	const bool gpu_active = gpu_codec_active && codec_route_decision != DSContext::CODEC_ROUTE_CPU;
 	// Chunked layered chains are supported by build_gpu_upload_requests(); only
 	// an explicit as_image_texture request forces the CPU ImageTexture path.
 	// Godot's TextureLayeredRD rejects TEXTURE_TYPE_2D_ARRAY with one layer
@@ -1799,10 +1824,14 @@ Variant DSResourceFormatLoader::_load_layered_texture_payload(
 			reason = DSContext::LOADER_FALLBACK_IMAGE_TEXTURE_OPT_IN;
 		} else if (!source_gate.is_physical_source) {
 			reason = DSContext::LOADER_FALLBACK_EMBEDDED_IN_PCK;
-		} else if (!gpu_active) {
+		} else if (!gpu_codec_active) {
 			reason = DSContext::LOADER_FALLBACK_GPU_DISABLED;
 		} else if (!ds_ctx->get_prefer_gpu()) {
 			reason = DSContext::LOADER_FALLBACK_PREFER_GPU_FALSE;
+		} else if (loader_codec_route_is_explicit_cpu(p_compression_format, ds_ctx)) {
+			reason = DSContext::LOADER_FALLBACK_CODEC_ROUTE_CPU;
+		} else if (loader_codec_route_is_default_zstd_tier2(p_compression_format, ds_ctx)) {
+			reason = DSContext::LOADER_FALLBACK_ZSTD_TIER2_CPU;
 		} else if (!p_is_v2) {
 			reason = DSContext::LOADER_FALLBACK_LEGACY_V1;
 		} else if (source_gate.use_sub_threads) {
