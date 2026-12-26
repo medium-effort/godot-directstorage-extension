@@ -671,6 +671,26 @@ public:
 	// effective setting actually reached the runtime. Never bound in
 	// _bind_methods().
 	static int64_t _debug_last_applied_staging_bytes();
+	// Test-only seam: overrides the candidate directories
+	// probe_compression_support_matrix() searches and forces owned module
+	// acquisition (bypassing preloaded-module handles), so a core-only fixture
+	// directory reproduces the partial-deployment path deterministically. Empty
+	// clears the override. Never bound in _bind_methods().
+	static void _debug_set_probe_search_dirs_override_for_testing(const PackedStringArray &p_dirs);
+	// Test-only seams: probe-local counts of core runtime module references
+	// acquired and released by probe_compression_support_matrix(). Compare deltas
+	// around one probe call. Never bound in _bind_methods().
+	static int _debug_probe_core_module_load_count();
+	static int _debug_probe_core_module_release_count();
+	// Test-only seams: read/write the desired I/O mode flags fed to
+	// DStorageSetConfiguration, so tests can prove the capability probe seeds
+	// them from the res:// volume before configuration. Never bound in _bind_methods().
+	static void _debug_set_io_mode_flags_for_testing(bool p_buffering, bool p_bypassio_unavailable);
+	static void _debug_get_io_mode_flags_for_testing(bool &r_buffering, bool &r_bypassio_unavailable);
+	// Test-only seam: allows drive-info seeding to write the desired I/O flags
+	// even when a live configuration marker already exists, so seeding order is
+	// testable in a shared process. Never bound in _bind_methods().
+	static void _debug_set_force_drive_seed_for_testing(bool p_force);
 	// Test-only seam: path and search flags of the most recent runtime-DLL load
 	// attempt, failed attempts included, so the hardened search policy can be
 	// pinned without a second copy of the runtime loaded into the process.

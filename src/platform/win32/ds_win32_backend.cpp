@@ -200,6 +200,15 @@ static std::atomic<int64_t> s_last_applied_staging_bytes{ 0 };
 // Test-only: forces the next backend initialize() to skip the optional 1.4 Zstd
 // queue family, reproducing the 1.3 downgrade path on a 1.4 machine.
 static std::atomic<bool> s_zstd_family_forced_disabled{ false };
+// Test-only: matrix-probe search-dir override and probe-local core module counters.
+// Native types only: no file-scope Godot object may exist before DllMain completes.
+static std::mutex s_debug_probe_search_dirs_mutex;
+static std::vector<std::wstring> s_debug_probe_search_dirs;
+static std::atomic<int> s_debug_probe_core_module_load_count{ 0 };
+static std::atomic<int> s_debug_probe_core_module_release_count{ 0 };
+// Test-only: lets drive-info seeding write desired I/O flags in a shared process
+// where a live configuration marker already exists.
+static std::atomic<bool> s_debug_force_drive_seed{ false };
 #endif
 // Desired I/O mode for the one-shot DStorageSetConfiguration call. Set from
 // the asset volume's media class immediately before the runtime is configured,
@@ -3480,6 +3489,24 @@ bool Win32Backend::_debug_zstd_request_source_gate_for_testing(const Ref<DSReque
 #endif
 
 #ifdef _WIN32
+static void seed_desired_io_configuration_from_drive_info(const Dictionary &p_drive_info) {
+	// The runtime configuration is one-shot and a capability probe may be the first
+	// caller, so record the media-derived I/O mode before DStorageGetFactory.
+	// Never overwrite a mode initialize() already applied: a capability query
+	// after startup would otherwise re-evaluate res:// and contradict the active
+	// configuration. A marker that no longer names the loaded instance is not a
+	// live configuration.
+	bool force_seed = false;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	force_seed = s_debug_force_drive_seed.load();
+#endif
+	std::lock_guard<std::mutex> config_lock(s_dstorage_config_mutex);
+	if (force_seed || !has_live_dstorage_configuration_locked()) {
+		s_desired_file_buffering.store(static_cast<bool>(p_drive_info.get("rotational", false)));
+		s_bypassio_unavailable.store(!static_cast<bool>(p_drive_info.get("bypassio_supported", true)));
+	}
+}
+
 void Win32Backend::apply_dstorage_configuration() {
 	DSContext *ctx = DSContext::get_singleton();
 	DSBackendConfigOptions options;
@@ -3753,20 +3780,7 @@ Dictionary Win32Backend::get_runtime_info() {
 
 bool Win32Backend::probe_system_support() {
 	Dictionary drive_info = get_drive_info_for_path("res://");
-	// The runtime configuration is one-shot and the probe may be the first
-	// caller, so record the media-derived I/O mode before DStorageGetFactory.
-	// Never overwrite a mode initialize() already applied: a capability query
-	// after startup would otherwise re-evaluate res:// and contradict the active
-	// configuration.
-	{
-		std::lock_guard<std::mutex> config_lock(s_dstorage_config_mutex);
-		// Never overwrite a mode initialize() already applied; a marker that no longer
-		// names the loaded instance is not a live configuration.
-		if (!has_live_dstorage_configuration_locked()) {
-			s_desired_file_buffering.store(static_cast<bool>(drive_info.get("rotational", false)));
-			s_bypassio_unavailable.store(!static_cast<bool>(drive_info.get("bypassio_supported", true)));
-		}
-	}
+	seed_desired_io_configuration_from_drive_info(drive_info);
 	if (!drive_info.get("directstorage_supported", false)) {
 		UtilityFunctions::print("[DirectStorage] Backend unavailable: " + String(drive_info["reason"]));
 		return false;
@@ -4052,23 +4066,65 @@ PackedStringArray Win32Backend::probe_compression_support_matrix() {
 		return result;
 	}
 
-	HMODULE core_module = GetModuleHandleW(L"dstoragecore.dll");
-	HMODULE dstorage_module = GetModuleHandleW(L"dstorage.dll");
-	bool release_core_module = false;
-	bool release_dstorage_module = false;
+	bool use_override = false;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	{
+		std::lock_guard<std::mutex> lock(s_debug_probe_search_dirs_mutex);
+		use_override = !s_debug_probe_search_dirs.empty();
+	}
+#endif
+	// Runtime module references acquired by this call. The destructor releases them on
+	// every return path, including a partial deployment where dstoragecore.dll loaded
+	// but dstorage.dll did not. Pre-existing handles from GetModuleHandleW are not owned.
+	struct ProbeRuntimeModules {
+		HMODULE core = nullptr;
+		HMODULE dstorage = nullptr;
+		~ProbeRuntimeModules() {
+			if (dstorage) {
+				Win32Backend::release_runtime_module(dstorage);
+			}
+			if (core) {
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+				s_debug_probe_core_module_release_count.fetch_add(1);
+#endif
+				FreeLibrary(core);
+			}
+		}
+	} owned_modules;
+
+	HMODULE core_module = use_override ? nullptr : GetModuleHandleW(L"dstoragecore.dll");
+	HMODULE dstorage_module = use_override ? nullptr : GetModuleHandleW(L"dstorage.dll");
 	if (!core_module || !dstorage_module) {
-		const PackedStringArray search_dirs = get_runtime_search_dirs();
+		PackedStringArray search_dirs = get_runtime_search_dirs();
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		{
+			std::lock_guard<std::mutex> lock(s_debug_probe_search_dirs_mutex);
+			if (!s_debug_probe_search_dirs.empty()) {
+				search_dirs = PackedStringArray();
+				for (const std::wstring &dir : s_debug_probe_search_dirs) {
+					search_dirs.push_back(String::utf16(reinterpret_cast<const char16_t *>(dir.c_str())));
+				}
+			}
+		}
+#endif
 		for (int i = 0; i < search_dirs.size(); i++) {
 			if (core_module && dstorage_module) {
 				break;
 			}
 			if (!core_module) {
 				core_module = load_runtime_module(search_dirs[i], "dstoragecore.dll");
-				release_core_module = core_module != nullptr;
+				if (core_module) {
+					owned_modules.core = core_module;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+					s_debug_probe_core_module_load_count.fetch_add(1);
+#endif
+				}
 			}
 			if (!dstorage_module) {
 				dstorage_module = load_runtime_module(search_dirs[i], "dstorage.dll");
-				release_dstorage_module = dstorage_module != nullptr;
+				if (dstorage_module) {
+					owned_modules.dstorage = dstorage_module;
+				}
 			}
 		}
 	}
@@ -4077,6 +4133,10 @@ PackedStringArray Win32Backend::probe_compression_support_matrix() {
 		return result;
 	}
 
+	// This probe may be the first DirectStorage caller; derive the one-shot I/O mode
+	// from res:// before DStorageSetConfiguration/DStorageGetFactory are reached.
+	const Dictionary drive_info = get_drive_info_for_path("res://");
+	seed_desired_io_configuration_from_drive_info(drive_info);
 	apply_dstorage_configuration();
 	using DStorageGetFactoryFunction = HRESULT(WINAPI *)(REFIID, void **);
 	DStorageGetFactoryFunction get_factory =
@@ -4190,13 +4250,6 @@ PackedStringArray Win32Backend::probe_compression_support_matrix() {
 			factory1->Release();
 		}
 		factory->Release();
-	}
-
-	if (release_dstorage_module) {
-		release_runtime_module(dstorage_module);
-	}
-	if (release_core_module) {
-		FreeLibrary(core_module);
 	}
 #else
 	(void)0;
@@ -7007,6 +7060,69 @@ int64_t Win32Backend::_debug_last_applied_staging_bytes() {
 	return s_last_applied_staging_bytes.load();
 #else
 	return 0;
+#endif
+}
+
+void Win32Backend::_debug_set_probe_search_dirs_override_for_testing(const PackedStringArray &p_dirs) {
+#ifdef _WIN32
+	std::lock_guard<std::mutex> lock(s_debug_probe_search_dirs_mutex);
+	s_debug_probe_search_dirs.clear();
+	for (int i = 0; i < p_dirs.size(); i++) {
+		const String dir = p_dirs[i];
+		if (dir.is_empty()) {
+			continue;
+		}
+		const std::wstring w_dir(reinterpret_cast<const wchar_t *>(dir.utf16().get_data()));
+		if (!w_dir.empty()) {
+			s_debug_probe_search_dirs.push_back(w_dir);
+		}
+	}
+#else
+	(void)p_dirs;
+#endif
+}
+
+int Win32Backend::_debug_probe_core_module_load_count() {
+#ifdef _WIN32
+	return s_debug_probe_core_module_load_count.load();
+#else
+	return 0;
+#endif
+}
+
+int Win32Backend::_debug_probe_core_module_release_count() {
+#ifdef _WIN32
+	return s_debug_probe_core_module_release_count.load();
+#else
+	return 0;
+#endif
+}
+
+void Win32Backend::_debug_set_io_mode_flags_for_testing(bool p_buffering, bool p_bypassio_unavailable) {
+#ifdef _WIN32
+	s_desired_file_buffering.store(p_buffering);
+	s_bypassio_unavailable.store(p_bypassio_unavailable);
+#else
+	(void)p_buffering;
+	(void)p_bypassio_unavailable;
+#endif
+}
+
+void Win32Backend::_debug_get_io_mode_flags_for_testing(bool &r_buffering, bool &r_bypassio_unavailable) {
+#ifdef _WIN32
+	r_buffering = s_desired_file_buffering.load();
+	r_bypassio_unavailable = s_bypassio_unavailable.load();
+#else
+	r_buffering = false;
+	r_bypassio_unavailable = false;
+#endif
+}
+
+void Win32Backend::_debug_set_force_drive_seed_for_testing(bool p_force) {
+#ifdef _WIN32
+	s_debug_force_drive_seed.store(p_force);
+#else
+	(void)p_force;
 #endif
 }
 

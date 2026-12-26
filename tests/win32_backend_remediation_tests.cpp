@@ -2296,6 +2296,199 @@ GDEX_TEST_T(win32_remediation, runtime_module_load_uses_hardened_search_flags, T
 #endif
 }
 
+GDEX_TEST_T(win32_remediation, probe_compression_support_matrix_releases_core_on_partial_deploy, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    // probe_compression_support_matrix() must release every runtime module reference it
+    // acquired before returning on every path. A partial deployment (core present, dstorage
+    // absent) returns early; the RAII owner must still drop the core reference.
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    if (rs == nullptr || rs->get_rendering_device() == nullptr ||
+            rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+        GDEX_SKIP("D3D12 GPU device unavailable (headless or non-D3D12 driver).");
+    }
+    godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+    if (ps == nullptr) {
+        GDEX_SKIP("ProjectSettings unavailable in this fixture.");
+    }
+
+    godot::String source_dir;
+    const godot::PackedStringArray search_dirs = godot::Win32Backend::get_runtime_search_dirs();
+    for (int i = 0; i < search_dirs.size(); i++) {
+        const godot::String dir = search_dirs[i];
+        const godot::Ref<godot::FileAccess> core = godot::FileAccess::open(dir.path_join("dstoragecore.dll"), godot::FileAccess::READ);
+        const godot::Ref<godot::FileAccess> runtime = godot::FileAccess::open(dir.path_join("dstorage.dll"), godot::FileAccess::READ);
+        if (core.is_valid() && runtime.is_valid()) {
+            source_dir = dir;
+            break;
+        }
+    }
+    if (source_dir.is_empty()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+
+    const godot::String partial_dir = ps->globalize_path("user://gdextest_probe_partial_deploy");
+    const godot::String full_dir = ps->globalize_path("user://gdextest_probe_full_deploy");
+    const godot::String partial_core = partial_dir.path_join("dstoragecore.dll");
+    const godot::String full_core = full_dir.path_join("dstoragecore.dll");
+    const godot::String full_runtime = full_dir.path_join("dstorage.dll");
+    // Teardowns are LIFO. This one clears the probe override and removes the fixture
+    // copies; the probe owns and releases its module references itself.
+    ctx.add_teardown([partial_core, partial_dir, full_core, full_runtime, full_dir]() {
+        godot::Win32Backend::_debug_set_probe_search_dirs_override_for_testing(godot::PackedStringArray());
+        godot::DirAccess::remove_absolute(partial_core);
+        godot::DirAccess::remove_absolute(partial_dir);
+        godot::DirAccess::remove_absolute(full_runtime);
+        godot::DirAccess::remove_absolute(full_core);
+        godot::DirAccess::remove_absolute(full_dir);
+    });
+
+    godot::DirAccess::remove_absolute(partial_core);
+    godot::DirAccess::remove_absolute(full_runtime);
+    godot::DirAccess::remove_absolute(full_core);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::make_dir_recursive_absolute(partial_dir)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::make_dir_recursive_absolute(full_dir)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::copy_absolute(source_dir.path_join("dstoragecore.dll"), partial_core)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::copy_absolute(source_dir.path_join("dstoragecore.dll"), full_core)),
+            static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::DirAccess::copy_absolute(source_dir.path_join("dstorage.dll"), full_runtime)),
+            static_cast<int64_t>(godot::OK));
+    {
+        const godot::Ref<godot::FileAccess> copied_core = godot::FileAccess::open(partial_core, godot::FileAccess::READ);
+        GDEX_EXPECT_TRUE(copied_core.is_valid());
+        if (copied_core.is_valid()) {
+            GDEX_EXPECT_TRUE(copied_core->get_length() > 0);
+            copied_core->close();
+        }
+        const godot::Ref<godot::FileAccess> copied_runtime = godot::FileAccess::open(full_runtime, godot::FileAccess::READ);
+        GDEX_EXPECT_TRUE(copied_runtime.is_valid());
+        if (copied_runtime.is_valid()) {
+            GDEX_EXPECT_TRUE(copied_runtime->get_length() > 0);
+            copied_runtime->close();
+        }
+    }
+
+    // Control: same fixture mechanism with both DLLs present must report support rows and
+    // acquire/release one owned core reference.
+    const int64_t full_loads_before = static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_load_count());
+    const int64_t full_releases_before = static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_release_count());
+    godot::PackedStringArray full_dirs;
+    full_dirs.push_back(full_dir);
+    godot::Win32Backend::_debug_set_probe_search_dirs_override_for_testing(full_dirs);
+    const godot::PackedStringArray full_result = godot::Win32Backend::probe_compression_support_matrix();
+    bool full_missing_runtime = false;
+    for (int i = 0; i < full_result.size(); i++) {
+        const godot::String line(full_result[i]);
+        if (line == "dstorage.dll=<unavailable>") {
+            full_missing_runtime = true;
+        }
+    }
+    GDEX_EXPECT_FALSE(full_missing_runtime);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_load_count()) - full_loads_before,
+            static_cast<int64_t>(1));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_release_count()) - full_releases_before,
+            static_cast<int64_t>(1));
+
+    // Partial deployment: dstorage.dll is absent, so the probe returns through the
+    // "dstorage.dll=<unavailable>" branch. It still acquired the core reference and must
+    // release it before returning.
+    const int64_t partial_loads_before = static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_load_count());
+    const int64_t partial_releases_before = static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_release_count());
+    godot::PackedStringArray partial_dirs;
+    partial_dirs.push_back(partial_dir);
+    godot::Win32Backend::_debug_set_probe_search_dirs_override_for_testing(partial_dirs);
+    const godot::PackedStringArray partial_result = godot::Win32Backend::probe_compression_support_matrix();
+    bool partial_missing_runtime = false;
+    for (int i = 0; i < partial_result.size(); i++) {
+        const godot::String line(partial_result[i]);
+        if (line == "dstorage.dll=<unavailable>") {
+            partial_missing_runtime = true;
+        }
+    }
+    GDEX_EXPECT_TRUE(partial_missing_runtime);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_load_count()) - partial_loads_before,
+            static_cast<int64_t>(1));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(godot::Win32Backend::_debug_probe_core_module_release_count()) - partial_releases_before,
+            static_cast<int64_t>(1));
+#else
+    (void)ctx;
+    GDEX_SKIP("The capability-probe seams are compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, probe_compression_support_matrix_seeds_io_mode_before_configuration, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    // The matrix probe may be the first DirectStorage caller and then fixes the one-shot
+    // I/O mode from res:// before DStorageSetConfiguration/DStorageGetFactory. It must seed
+    // the desired I/O flags from drive info exactly like probe_system_support().
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    if (rs == nullptr || rs->get_rendering_device() == nullptr ||
+            rs->get_current_rendering_driver_name().to_lower() != "d3d12") {
+        GDEX_SKIP("D3D12 GPU device unavailable (headless or non-D3D12 driver).");
+    }
+    const godot::Dictionary drive = godot::Win32Backend::get_drive_info_for_path("res://");
+    const bool expected_buffering = static_cast<bool>(drive.get("rotational", false));
+    const bool expected_bypassio_unavailable = !static_cast<bool>(drive.get("bypassio_supported", true));
+    bool previous_buffering = false;
+    bool previous_bypassio_unavailable = false;
+    godot::Win32Backend::_debug_get_io_mode_flags_for_testing(previous_buffering, previous_bypassio_unavailable);
+    ctx.add_teardown([previous_buffering, previous_bypassio_unavailable]() {
+        godot::Win32Backend::_debug_set_force_drive_seed_for_testing(false);
+        godot::Win32Backend::_debug_set_io_mode_flags_for_testing(previous_buffering, previous_bypassio_unavailable);
+        godot::Win32Backend::_debug_set_probe_search_dirs_override_for_testing(godot::PackedStringArray());
+    });
+    // The seeding writer guards against overwriting a live configuration applied for
+    // another path. Arm the test override so this seeding-order check is deterministic
+    // even when an earlier suite configured the loaded runtime instance.
+    godot::Win32Backend::_debug_set_force_drive_seed_for_testing(true);
+
+    // Control: probe_system_support() already seeds from drive info before configuration.
+    godot::Win32Backend::_debug_set_io_mode_flags_for_testing(!expected_buffering, !expected_bypassio_unavailable);
+    if (!godot::Win32Backend::probe_system_support()) {
+        GDEX_SKIP("DirectStorage runtime or a supported drive is absent on this machine.");
+    }
+    bool control_buffering = false;
+    bool control_bypassio_unavailable = false;
+    godot::Win32Backend::_debug_get_io_mode_flags_for_testing(control_buffering, control_bypassio_unavailable);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(control_buffering), static_cast<int64_t>(expected_buffering));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(control_bypassio_unavailable), static_cast<int64_t>(expected_bypassio_unavailable));
+
+    // Failing leg: the matrix probe must perform the same seed before configuring.
+    godot::Win32Backend::_debug_set_io_mode_flags_for_testing(!expected_buffering, !expected_bypassio_unavailable);
+    const godot::PackedStringArray result = godot::Win32Backend::probe_compression_support_matrix();
+    bool runtime_unavailable = false;
+    for (int i = 0; i < result.size(); i++) {
+        const godot::String line(result[i]);
+        if (line == "dstorage.dll=<unavailable>") {
+            runtime_unavailable = true;
+        }
+    }
+    if (runtime_unavailable) {
+        GDEX_FAIL("probe_compression_support_matrix reported dstorage.dll=<unavailable> after probe_system_support() succeeded");
+    }
+    bool probed_buffering = false;
+    bool probed_bypassio_unavailable = false;
+    godot::Win32Backend::_debug_get_io_mode_flags_for_testing(probed_buffering, probed_bypassio_unavailable);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(probed_buffering), static_cast<int64_t>(expected_buffering));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(probed_bypassio_unavailable), static_cast<int64_t>(expected_bypassio_unavailable));
+#else
+    (void)ctx;
+    GDEX_SKIP("The capability-probe seams are compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
 GDEX_TEST_T(win32_remediation, cancel_during_enqueue_window_completes_batch, TAG_INTEGRATION) {
 #ifdef _WIN32
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
