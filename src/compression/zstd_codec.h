@@ -65,6 +65,8 @@ Error decompress_validated(DecodeContext *p_context, const uint8_t *p_src, size_
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 uint64_t debug_get_validate_frame_call_count();
 void debug_reset_validate_frame_call_count();
+uint64_t debug_get_validate_block_walk_count();
+void debug_reset_validate_block_walk_count();
 #endif
 
 #if defined(DSGD_ENABLE_ZSTD_COMPRESSOR)

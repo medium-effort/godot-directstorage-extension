@@ -15,6 +15,7 @@
 #include <godot_cpp/core/memory.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 // C++ mirror of project/headless_tests/test_gdeflate.gd (authoritative).
@@ -1099,4 +1100,299 @@ GDEX_TEST_T(zstd_frame, block_size_limit_enforced_by_both_paths, TAG_INTEGRATION
     GDEX_EXPECT_EQ(static_cast<int64_t>(validate_file(f6, 589825, error)),
             static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
     GDEX_EXPECT_STR_CONTAINS(error, "block size");
+}
+
+// Bounded block-header walk and header-derived regenerated-size bounds on both
+// validation paths: raw/RLE blocks carry exact regenerated sizes, compressed
+// blocks carry compressed lengths (bounded by block_size_max) and are verified
+// by the decoder. Healthy and non-canonical frames must stay accepted.
+GDEX_TEST_T(zstd_frame, block_walk_bounded_and_regen_bounds, TAG_INTEGRATION) {
+    const godot::String path("user://gdextest_zstd_walk_bounds.bin");
+    ctx.add_teardown([path]() { godot::DirAccess::remove_absolute(path); });
+
+    struct BlockSpec {
+        uint32_t type;
+        uint32_t size;
+        bool last;
+    };
+    auto make_frame = [](uint64_t p_content_size, const std::vector<BlockSpec> &p_blocks) {
+        godot::PackedByteArray frame;
+        const uint8_t magic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
+        for (int i = 0; i < 4; ++i) {
+            frame.push_back(magic[i]);
+        }
+        frame.push_back(0xA0);
+        for (int i = 0; i < 4; ++i) {
+            frame.push_back(static_cast<uint8_t>((p_content_size >> (8 * i)) & 0xFFu));
+        }
+        auto append_header = [&](uint32_t p_value) {
+            frame.push_back(static_cast<uint8_t>(p_value & 0xFFu));
+            frame.push_back(static_cast<uint8_t>((p_value >> 8) & 0xFFu));
+            frame.push_back(static_cast<uint8_t>((p_value >> 16) & 0xFFu));
+        };
+        for (const BlockSpec &b : p_blocks) {
+            append_header((b.size << 3) | ((b.type & 3u) << 1) | (b.last ? 1u : 0u));
+            if (b.type == 1u) {
+                frame.push_back(0xAB);
+            } else {
+                const int64_t old_size = frame.size();
+                frame.resize(old_size + static_cast<int64_t>(b.size));
+                memset(frame.ptrw() + old_size, 0, static_cast<size_t>(b.size));
+            }
+        }
+        return frame;
+    };
+    auto write_blob = [&](const godot::PackedByteArray &p_blob) -> bool {
+        godot::Ref<godot::FileAccess> out = godot::FileAccess::open(path, godot::FileAccess::WRITE);
+        if (out.is_null() || !out->is_open()) {
+            return false;
+        }
+        out->store_buffer(p_blob);
+        const bool ok = out->get_error() == godot::OK;
+        out->close();
+        return ok;
+    };
+    struct Result {
+        godot::Error error = godot::OK;
+        godot::String message;
+        int64_t walk_count = 0;
+        double milliseconds = 0.0;
+    };
+    auto validate_memory = [&](const godot::PackedByteArray &p_blob, uint64_t p_expected) -> Result {
+        Result r;
+        godot::zstd_codec::debug_reset_validate_block_walk_count();
+        const auto t0 = std::chrono::steady_clock::now();
+        r.error = godot::zstd_codec::validate_frame(p_blob.ptr(),
+                static_cast<size_t>(p_blob.size()), p_expected, &r.message);
+        const auto t1 = std::chrono::steady_clock::now();
+        r.walk_count = static_cast<int64_t>(
+                godot::zstd_codec::debug_get_validate_block_walk_count());
+        r.milliseconds = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return r;
+    };
+    auto validate_file = [&](const godot::PackedByteArray &p_blob, uint64_t p_expected) -> Result {
+        Result r;
+        if (!write_blob(p_blob)) {
+            r.error = godot::ERR_FILE_CANT_WRITE;
+            return r;
+        }
+        godot::Ref<godot::FileAccess> in = godot::FileAccess::open(path, godot::FileAccess::READ);
+        if (in.is_null() || !in->is_open()) {
+            r.error = godot::ERR_FILE_CANT_OPEN;
+            return r;
+        }
+        godot::zstd_codec::debug_reset_validate_block_walk_count();
+        const auto t0 = std::chrono::steady_clock::now();
+        r.error = godot::zstd_codec::validate_file_frame(in, 0,
+                static_cast<uint64_t>(p_blob.size()), p_expected, &r.message);
+        const auto t1 = std::chrono::steady_clock::now();
+        r.walk_count = static_cast<int64_t>(
+                godot::zstd_codec::debug_get_validate_block_walk_count());
+        r.milliseconds = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return r;
+    };
+
+    std::vector<BlockSpec> f1_blocks;
+    for (int i = 0; i < 8; ++i) {
+        f1_blocks.push_back({ 0, 131072, i == 7 });
+    }
+    const godot::PackedByteArray f1 = make_frame(1048576, f1_blocks);
+    GDEX_ASSERT_TRUE(f1.size() > 512 * 1024);
+
+    const godot::PackedByteArray f2 = make_frame(524288, {
+            { 0, 131072, false }, { 0, 131072, false }, { 0, 131072, false },
+            { 0, 131072, false }, { 1, 131072, true } });
+    GDEX_ASSERT_TRUE(f2.size() > 512 * 1024);
+
+    const godot::PackedByteArray f3 = make_frame(524289, {
+            { 0, 131072, false }, { 0, 131072, false }, { 0, 131072, false },
+            { 0, 131072, true } });
+    GDEX_ASSERT_TRUE(f3.size() > 512 * 1024);
+
+    std::vector<BlockSpec> f4_blocks;
+    f4_blocks.reserve(131073);
+    for (int i = 0; i < 131073; ++i) {
+        f4_blocks.push_back({ 1, 4, i == 131072 });
+    }
+    const godot::PackedByteArray f4 = make_frame(524292, f4_blocks);
+    GDEX_ASSERT_TRUE(f4.size() > 512 * 1024);
+
+    std::vector<BlockSpec> f4b_blocks;
+    f4b_blocks.reserve(65536);
+    for (int i = 0; i < 65536; ++i) {
+        f4b_blocks.push_back({ 1, 4, i == 65535 });
+    }
+    const godot::PackedByteArray f4b = make_frame(262144, f4b_blocks);
+    GDEX_ASSERT_TRUE(f4b.size() <= 512 * 1024);
+
+    godot::PackedByteArray zeros_small_original;
+    zeros_small_original.resize(1024);
+    memset(zeros_small_original.ptrw(), 0, 1024);
+    const godot::PackedByteArray f5_small = make_zstd_frame(zeros_small_original, false);
+    godot::PackedByteArray zeros_large_original;
+    zeros_large_original.resize(4 * 1024 * 1024);
+    memset(zeros_large_original.ptrw(), 0, 4 * 1024 * 1024);
+    const godot::PackedByteArray f5_large = make_zstd_frame(zeros_large_original, false);
+    GDEX_ASSERT_TRUE(f5_small.size() > 5);
+    GDEX_ASSERT_TRUE(f5_large.size() > 5);
+
+    const int64_t stream_size = 1024 * 1024;
+    const int64_t flush_chunk = 4096;
+    godot::PackedByteArray stream_source;
+    stream_source.resize(stream_size);
+    memset(stream_source.ptrw(), 0, static_cast<size_t>(stream_size));
+    ZSTD_CCtx *cctx = ZSTD_createCCtx();
+    GDEX_ASSERT_TRUE(cctx != nullptr);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, 3);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_contentSizeFlag, 1);
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_checksumFlag, 0);
+    ZSTD_CCtx_setPledgedSrcSize(cctx, static_cast<unsigned long long>(stream_size));
+    godot::PackedByteArray f6;
+    f6.resize(static_cast<int>(ZSTD_compressBound(static_cast<size_t>(stream_size)) + 8192));
+    ZSTD_outBuffer ob = { f6.ptrw(), static_cast<size_t>(f6.size()), 0 };
+    bool stream_ok = true;
+    for (int64_t offset = 0; offset < stream_size && stream_ok; offset += flush_chunk) {
+        const size_t chunk = static_cast<size_t>(std::min<int64_t>(flush_chunk, stream_size - offset));
+        ZSTD_inBuffer in = { stream_source.ptr() + offset, chunk, 0 };
+        while (in.pos < in.size) {
+            const size_t r = ZSTD_compressStream2(cctx, &ob, &in, ZSTD_e_flush);
+            if (ZSTD_isError(r)) {
+                stream_ok = false;
+                break;
+            }
+        }
+    }
+    if (stream_ok) {
+        ZSTD_inBuffer empty = { nullptr, 0, 0 };
+        size_t r = 1;
+        while (r != 0) {
+            r = ZSTD_compressStream2(cctx, &ob, &empty, ZSTD_e_end);
+            if (ZSTD_isError(r)) {
+                stream_ok = false;
+                break;
+            }
+        }
+    }
+    ZSTD_freeCCtx(cctx);
+    f6.resize(static_cast<int>(ob.pos));
+    GDEX_ASSERT_TRUE(stream_ok);
+    GDEX_ASSERT_TRUE(f6.size() > 5);
+
+    const godot::PackedByteArray f7_rle = make_frame(600008, {
+            { 0, 131072, false }, { 0, 131072, false }, { 0, 131072, false },
+            { 0, 131072, false }, { 0, 75712, false }, { 1, 8, true } });
+    GDEX_ASSERT_TRUE(f7_rle.size() > 512 * 1024);
+
+    godot::PackedByteArray f7_gen_original;
+    f7_gen_original.resize(600 * 1024);
+    uint32_t state = 0x12345678u;
+    for (int64_t i = 0; i < f7_gen_original.size(); ++i) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        f7_gen_original[i] = static_cast<uint8_t>(state & 0xFFu);
+    }
+    const godot::PackedByteArray f7_gen = make_zstd_frame(f7_gen_original, false);
+    GDEX_ASSERT_TRUE(f7_gen.size() > 512 * 1024);
+
+    // A1: healthy raw walk control.
+    const Result m1 = validate_memory(f1, 1048576);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m1.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m1.message);
+    GDEX_EXPECT_EQ(m1.walk_count, static_cast<int64_t>(8));
+    const Result f1_res = validate_file(f1, 1048576);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f1_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f1_res.message);
+    GDEX_EXPECT_EQ(f1_res.walk_count, static_cast<int64_t>(8));
+    GDEX_EXPECT_TRUE(f1_res.milliseconds < 100.0);
+
+    // A2: over-sum raw+RLE frame rejected on both paths.
+    const Result m2 = validate_memory(f2, 524288);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m2.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(m2.message, "declared uncompressed size");
+    GDEX_EXPECT_EQ(m2.walk_count, static_cast<int64_t>(5));
+    const Result f2_res = validate_file(f2, 524288);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f2_res.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(f2_res.message, "declared uncompressed size");
+    GDEX_EXPECT_EQ(f2_res.walk_count, static_cast<int64_t>(5));
+
+    // A3: under-sum raw frame rejected on both paths.
+    const Result m3 = validate_memory(f3, 524289);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m3.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(m3.message, "declared uncompressed size");
+    GDEX_EXPECT_EQ(m3.walk_count, static_cast<int64_t>(4));
+    const Result f3_res = validate_file(f3, 524289);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f3_res.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(f3_res.message, "declared uncompressed size");
+    GDEX_EXPECT_EQ(f3_res.walk_count, static_cast<int64_t>(4));
+
+    // A4: tiny-block walk frame rejected within the block-header budget.
+    const Result m4 = validate_memory(f4, 524292);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m4.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(m4.message, "too many blocks");
+    GDEX_EXPECT_TRUE(m4.walk_count > 0);
+    GDEX_EXPECT_TRUE(m4.walk_count <= 1024);
+    const Result f4_res = validate_file(f4, 524292);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f4_res.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(f4_res.message, "too many blocks");
+    GDEX_EXPECT_TRUE(f4_res.walk_count > 0);
+    GDEX_EXPECT_TRUE(f4_res.walk_count <= 1024);
+
+    // A4b: tiny-block buffered/memory parity.
+    const Result m4b = validate_memory(f4b, 262144);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m4b.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(m4b.message, "too many blocks");
+    GDEX_EXPECT_TRUE(m4b.walk_count > 0);
+    GDEX_EXPECT_TRUE(m4b.walk_count <= 1024);
+    const Result f4b_res = validate_file(f4b, 262144);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f4b_res.error), static_cast<int64_t>(godot::ERR_FILE_CORRUPT));
+    GDEX_EXPECT_STR_CONTAINS(f4b_res.message, "too many blocks");
+    GDEX_EXPECT_TRUE(f4b_res.walk_count > 0);
+    GDEX_EXPECT_TRUE(f4b_res.walk_count <= 1024);
+
+    // A5: valid compressed-block frames stay accepted on both paths.
+    const Result m5_small = validate_memory(f5_small, 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m5_small.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m5_small.message);
+    const Result f5_small_res = validate_file(f5_small, 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f5_small_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f5_small_res.message);
+    const Result m5_large = validate_memory(f5_large, 4 * 1024 * 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m5_large.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m5_large.message);
+    GDEX_EXPECT_TRUE(m5_large.walk_count > 0);
+    GDEX_EXPECT_TRUE(m5_large.walk_count <= 1024);
+    const Result f5_large_res = validate_file(f5_large, 4 * 1024 * 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f5_large_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f5_large_res.message);
+
+    // A6: valid streaming-flush frame stays accepted under the budget floor.
+    const Result m6 = validate_memory(f6, static_cast<uint64_t>(stream_size));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m6.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m6.message);
+    GDEX_EXPECT_TRUE(m6.walk_count > 1);
+    GDEX_EXPECT_TRUE(m6.walk_count <= 1024);
+    const Result f6_res = validate_file(f6, static_cast<uint64_t>(stream_size));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f6_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f6_res.message);
+    GDEX_EXPECT_TRUE(f6_res.walk_count > 1);
+    GDEX_EXPECT_TRUE(f6_res.walk_count <= 1024);
+
+    // A7: existing fixture shapes stay accepted.
+    const Result m7_rle = validate_memory(f7_rle, 600008);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m7_rle.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m7_rle.message);
+    GDEX_EXPECT_EQ(m7_rle.walk_count, static_cast<int64_t>(6));
+    const Result f7_rle_res = validate_file(f7_rle, 600008);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f7_rle_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f7_rle_res.message);
+    GDEX_EXPECT_EQ(f7_rle_res.walk_count, static_cast<int64_t>(6));
+    const Result m7_gen = validate_memory(f7_gen, 600 * 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(m7_gen.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(m7_gen.message);
+    GDEX_EXPECT_EQ(m7_gen.walk_count, static_cast<int64_t>(5));
+    const Result f7_gen_res = validate_file(f7_gen, 600 * 1024);
+    GDEX_EXPECT_EQ(static_cast<int64_t>(f7_gen_res.error), static_cast<int64_t>(godot::OK));
+    GDEX_EXPECT_STR_EMPTY(f7_gen_res.message);
+    GDEX_EXPECT_EQ(f7_gen_res.walk_count, static_cast<int64_t>(5));
 }

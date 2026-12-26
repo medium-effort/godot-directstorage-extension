@@ -20,6 +20,20 @@ namespace zstd_codec {
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 namespace {
+std::atomic<uint64_t> s_validate_block_walk_count{ 0 };
+} // namespace
+
+uint64_t debug_get_validate_block_walk_count() {
+	return s_validate_block_walk_count.load(std::memory_order_relaxed);
+}
+
+void debug_reset_validate_block_walk_count() {
+	s_validate_block_walk_count.store(0, std::memory_order_relaxed);
+}
+#endif
+
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+namespace {
 std::atomic<uint64_t> s_validate_frame_call_count{ 0 };
 } // namespace
 
@@ -110,7 +124,8 @@ Error parse_frame_limits(const uint8_t *p_header, size_t p_header_size, uint64_t
 }
 
 Error classify_block_header(uint32_t p_header_value, uint64_t p_block_size_max,
-		bool &r_last_block, uint64_t &r_payload_size, String *r_error) {
+		bool &r_last_block, uint32_t &r_block_type, uint64_t &r_block_size,
+		uint64_t &r_payload_size, String *r_error) {
 	r_last_block = (p_header_value & 1u) != 0;
 	const uint32_t block_type = (p_header_value >> 1) & 3u;
 	if (block_type == 3u) {
@@ -120,7 +135,56 @@ Error classify_block_header(uint32_t p_header_value, uint64_t p_block_size_max,
 	if (static_cast<uint64_t>(block_size) > p_block_size_max) {
 		return fail(r_error, "Zstd: invalid frame: block size exceeds the maximum.");
 	}
+	r_block_type = block_type;
+	r_block_size = block_size;
 	r_payload_size = (block_type == 1u) ? 1u : static_cast<uint64_t>(block_size);
+	return OK;
+}
+
+struct ZstdBlockWalk {
+	uint64_t block_size_max = 0;
+	uint64_t expected_size = 0;
+	uint64_t max_headers = 0;
+	uint64_t headers = 0;
+	uint64_t min_regenerated = 0;
+	uint64_t max_regenerated = 0;
+};
+
+uint64_t block_header_budget(uint64_t p_expected_size) {
+	static constexpr uint64_t kMinBlockHeaderBudget = 1024;
+	static constexpr uint64_t kBlockSizeMax = static_cast<uint64_t>(ZSTD_BLOCKSIZE_MAX);
+	return std::max(kMinBlockHeaderBudget,
+			(p_expected_size + kBlockSizeMax - 1) / kBlockSizeMax + 1);
+}
+
+Error accept_block_header(ZstdBlockWalk &r_walk, uint32_t p_header_value,
+		bool &r_last_block, uint64_t &r_payload_size, String *r_error) {
+	uint32_t block_type = 0;
+	uint64_t block_size = 0;
+	const Error header_error = classify_block_header(p_header_value, r_walk.block_size_max,
+			r_last_block, block_type, block_size, r_payload_size, r_error);
+	if (header_error != OK) {
+		return header_error;
+	}
+	++r_walk.headers;
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+	s_validate_block_walk_count.fetch_add(1, std::memory_order_relaxed);
+#endif
+	// RFC 8878 3.1.1.2: Raw_Block and RLE_Block Block_Size is the regenerated
+	// size. Compressed_Block Block_Size is the compressed payload length; its
+	// regenerated size is bounded by 0..block_size_max and is verified by the
+	// decoder.
+	if (block_type == 0u || block_type == 1u) {
+		if (block_size > r_walk.expected_size - r_walk.min_regenerated) {
+			return fail(r_error, "Zstd: invalid frame: block regenerated sizes exceed the declared uncompressed size.");
+		}
+		r_walk.min_regenerated += block_size;
+		r_walk.max_regenerated = std::min(r_walk.expected_size,
+				r_walk.max_regenerated + block_size);
+	} else {
+		r_walk.max_regenerated = std::min(r_walk.expected_size,
+				r_walk.max_regenerated + r_walk.block_size_max);
+	}
 	return OK;
 }
 
@@ -201,10 +265,18 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 	}
 
 	// RFC 8878 3.1.1.2: every block's regenerated/payload size must fit the
-	// frame's block maximum (min(Window_Size, 128 KiB)).
+	// frame's block maximum (min(Window_Size, 128 KiB)). The header budget and
+	// regenerated bounds keep validation cost independent of block count.
+	ZstdBlockWalk walk;
+	walk.block_size_max = limits.block_size_max;
+	walk.expected_size = p_expected_size;
+	walk.max_headers = block_header_budget(p_expected_size);
 	uint64_t position = limits.frame_header_size;
 	bool saw_last_block = false;
 	while (!saw_last_block) {
+		if (walk.headers >= walk.max_headers) {
+			return fail(r_error, "Zstd: invalid frame: too many blocks for the declared uncompressed size.");
+		}
 		if (position > p_size || p_size - position < 3) {
 			return fail(r_error, "Zstd: invalid frame: truncated block header.");
 		}
@@ -212,7 +284,7 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 				(static_cast<uint32_t>(p_data[position + 1]) << 8) |
 				(static_cast<uint32_t>(p_data[position + 2]) << 16);
 		uint64_t block_payload_size = 0;
-		const Error header_error = classify_block_header(block_header_value, limits.block_size_max,
+		const Error header_error = accept_block_header(walk, block_header_value,
 				saw_last_block, block_payload_size, r_error);
 		if (header_error != OK) {
 			return header_error;
@@ -222,6 +294,9 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 			return fail(r_error, "Zstd: invalid frame: block exceeds the source range.");
 		}
 		position = after_header + block_payload_size;
+	}
+	if (walk.max_regenerated < walk.expected_size) {
+		return fail(r_error, "Zstd: invalid frame: block regenerated sizes cannot reach the declared uncompressed size.");
 	}
 
 	return OK;
@@ -315,9 +390,16 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 
 	// Walk only the block headers (RFC 8878 3.1.1.2): compressed and raw block
 	// payloads are skipped by offset arithmetic, RLE blocks carry one byte.
+	ZstdBlockWalk walk;
+	walk.block_size_max = limits.block_size_max;
+	walk.expected_size = p_expected_size;
+	walk.max_headers = block_header_budget(p_expected_size);
 	uint64_t position = p_offset + limits.frame_header_size;
 	bool saw_last_block = false;
 	while (!saw_last_block) {
+		if (walk.headers >= walk.max_headers) {
+			return fail(r_error, "Zstd: invalid frame: too many blocks for the declared uncompressed size.");
+		}
 		if (position > end_offset || end_offset - position < 3) {
 			return fail(r_error, "Zstd: invalid frame: truncated block header.");
 		}
@@ -333,7 +415,7 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 				(static_cast<uint32_t>(block_header[1]) << 8) |
 				(static_cast<uint32_t>(block_header[2]) << 16);
 		uint64_t block_payload_size = 0;
-		const Error header_error = classify_block_header(block_header_value, limits.block_size_max,
+		const Error header_error = accept_block_header(walk, block_header_value,
 				saw_last_block, block_payload_size, r_error);
 		if (header_error != OK) {
 			return header_error;
@@ -352,6 +434,9 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 	}
 	if (position != end_offset) {
 		return fail(r_error, "Zstd: trailing bytes or concatenated frames are not allowed.");
+	}
+	if (walk.max_regenerated < walk.expected_size) {
+		return fail(r_error, "Zstd: invalid frame: block regenerated sizes cannot reach the declared uncompressed size.");
 	}
 	return OK;
 }
