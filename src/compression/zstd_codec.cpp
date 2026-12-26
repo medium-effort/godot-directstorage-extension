@@ -52,6 +52,78 @@ Error fail_zstd(String *p_error, const char *p_prefix, size_t p_zstd_result) {
 	return ERR_FILE_CORRUPT;
 }
 
+constexpr uint32_t kZstdWindowLogMin = 10;
+constexpr uint32_t kZstdWindowLogMax = (sizeof(size_t) == 4) ? 30u : 31u;
+
+struct ZstdFrameLimits {
+	uint64_t frame_header_size = 0;
+	uint64_t block_size_max = 0;
+	bool has_checksum = false;
+};
+
+Error parse_frame_limits(const uint8_t *p_header, size_t p_header_size, uint64_t p_compressed_size,
+		uint8_t p_descriptor, uint64_t p_frame_content_size, ZstdFrameLimits &r_limits, String *r_error) {
+	const bool single_segment = (p_descriptor & 0x20) != 0;
+	const bool has_checksum = (p_descriptor & 0x04) != 0;
+	const uint32_t fcs_flag = static_cast<uint32_t>(p_descriptor >> 6);
+	uint64_t frame_header_size = 5;
+	if (!single_segment) {
+		frame_header_size += 1; // Window_Descriptor
+	}
+	switch (fcs_flag) {
+		case 0:
+			if (single_segment) {
+				frame_header_size += 1;
+			}
+			break;
+		case 1:
+			frame_header_size += 2;
+			break;
+		case 2:
+			frame_header_size += 4;
+			break;
+		case 3:
+			frame_header_size += 8;
+			break;
+	}
+	if (frame_header_size > p_compressed_size || frame_header_size > static_cast<uint64_t>(p_header_size)) {
+		return fail(r_error, "Zstd: frame header extends past the payload.");
+	}
+
+	uint64_t window_size = p_frame_content_size;
+	if (!single_segment) {
+		const uint8_t window_descriptor = p_header[5];
+		const uint32_t exponent = static_cast<uint32_t>(window_descriptor >> 3);
+		const uint32_t mantissa = static_cast<uint32_t>(window_descriptor & 7);
+		const uint32_t window_log = exponent + kZstdWindowLogMin;
+		if (window_log > kZstdWindowLogMax) {
+			return fail(r_error, "Zstd: invalid frame: window size exceeds the maximum.");
+		}
+		const uint64_t window_base = 1ULL << window_log;
+		window_size = window_base + (window_base >> 3) * mantissa;
+	}
+
+	r_limits.frame_header_size = frame_header_size;
+	r_limits.block_size_max = std::min<uint64_t>(window_size, static_cast<uint64_t>(ZSTD_BLOCKSIZE_MAX));
+	r_limits.has_checksum = has_checksum;
+	return OK;
+}
+
+Error classify_block_header(uint32_t p_header_value, uint64_t p_block_size_max,
+		bool &r_last_block, uint64_t &r_payload_size, String *r_error) {
+	r_last_block = (p_header_value & 1u) != 0;
+	const uint32_t block_type = (p_header_value >> 1) & 3u;
+	if (block_type == 3u) {
+		return fail(r_error, "Zstd: invalid frame: reserved block type.");
+	}
+	const uint32_t block_size = p_header_value >> 3;
+	if (static_cast<uint64_t>(block_size) > p_block_size_max) {
+		return fail(r_error, "Zstd: invalid frame: block size exceeds the maximum.");
+	}
+	r_payload_size = (block_type == 1u) ? 1u : static_cast<uint64_t>(block_size);
+	return OK;
+}
+
 } // namespace
 
 DecodeContext *create_decode_context() {
@@ -111,6 +183,13 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 		return fail(r_error, "Zstd: frame content size does not match the declared uncompressed size.");
 	}
 
+	ZstdFrameLimits limits;
+	const Error limits_error = parse_frame_limits(p_data, p_size, p_size, descriptor,
+			static_cast<uint64_t>(frame_content_size), limits, r_error);
+	if (limits_error != OK) {
+		return limits_error;
+	}
+
 	// A second frame or trailing bytes make the first frame shorter than the
 	// payload. Reject both; skippable frames were already excluded by magic.
 	const size_t frame_size = ZSTD_findFrameCompressedSize(p_data, p_size);
@@ -119,6 +198,30 @@ Error validate_frame(const uint8_t *p_data, size_t p_size, uint64_t p_expected_s
 	}
 	if (frame_size != p_size) {
 		return fail(r_error, "Zstd: trailing bytes or concatenated frames are not allowed.");
+	}
+
+	// RFC 8878 3.1.1.2: every block's regenerated/payload size must fit the
+	// frame's block maximum (min(Window_Size, 128 KiB)).
+	uint64_t position = limits.frame_header_size;
+	bool saw_last_block = false;
+	while (!saw_last_block) {
+		if (position > p_size || p_size - position < 3) {
+			return fail(r_error, "Zstd: invalid frame: truncated block header.");
+		}
+		const uint32_t block_header_value = static_cast<uint32_t>(p_data[position]) |
+				(static_cast<uint32_t>(p_data[position + 1]) << 8) |
+				(static_cast<uint32_t>(p_data[position + 2]) << 16);
+		uint64_t block_payload_size = 0;
+		const Error header_error = classify_block_header(block_header_value, limits.block_size_max,
+				saw_last_block, block_payload_size, r_error);
+		if (header_error != OK) {
+			return header_error;
+		}
+		const uint64_t after_header = position + 3;
+		if (block_payload_size > p_size - after_header) {
+			return fail(r_error, "Zstd: invalid frame: block exceeds the source range.");
+		}
+		position = after_header + block_payload_size;
 	}
 
 	return OK;
@@ -194,33 +297,6 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 	if ((descriptor & 0x03) != 0) {
 		return fail(r_error, "Zstd: dictionary frames are not supported.");
 	}
-	const bool single_segment = (descriptor & 0x20) != 0;
-	const bool has_checksum = (descriptor & 0x04) != 0;
-	const uint32_t fcs_flag = static_cast<uint32_t>(descriptor >> 6);
-	uint64_t frame_header_size = 5;
-	if (!single_segment) {
-		frame_header_size += 1; // Window_Descriptor
-	}
-	switch (fcs_flag) {
-		case 0:
-			if (single_segment) {
-				frame_header_size += 1;
-			}
-			break;
-		case 1:
-			frame_header_size += 2;
-			break;
-		case 2:
-			frame_header_size += 4;
-			break;
-		case 3:
-			frame_header_size += 8;
-			break;
-	}
-	if (frame_header_size > p_compressed_size || frame_header_size > static_cast<uint64_t>(header.size())) {
-		return fail(r_error, "Zstd: frame header extends past the payload.");
-	}
-
 	const unsigned long long frame_content_size = ZSTD_getFrameContentSize(data, static_cast<size_t>(header.size()));
 	if (frame_content_size == ZSTD_CONTENTSIZE_ERROR || frame_content_size == ZSTD_CONTENTSIZE_UNKNOWN) {
 		return fail(r_error, "Zstd: frame does not carry an explicit content size.");
@@ -229,9 +305,17 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 		return fail(r_error, "Zstd: frame content size does not match the declared uncompressed size.");
 	}
 
+	ZstdFrameLimits limits;
+	const Error limits_error = parse_frame_limits(data, static_cast<size_t>(header.size()), p_compressed_size,
+			descriptor, static_cast<uint64_t>(frame_content_size), limits, r_error);
+	if (limits_error != OK) {
+		return limits_error;
+	}
+	const bool has_checksum = limits.has_checksum;
+
 	// Walk only the block headers (RFC 8878 3.1.1.2): compressed and raw block
 	// payloads are skipped by offset arithmetic, RLE blocks carry one byte.
-	uint64_t position = p_offset + frame_header_size;
+	uint64_t position = p_offset + limits.frame_header_size;
 	bool saw_last_block = false;
 	while (!saw_last_block) {
 		if (position > end_offset || end_offset - position < 3) {
@@ -248,13 +332,12 @@ Error validate_file_frame(const Ref<FileAccess> &p_file, uint64_t p_offset,
 		const uint32_t block_header_value = static_cast<uint32_t>(block_header[0]) |
 				(static_cast<uint32_t>(block_header[1]) << 8) |
 				(static_cast<uint32_t>(block_header[2]) << 16);
-		saw_last_block = (block_header_value & 1u) != 0;
-		const uint32_t block_type = (block_header_value >> 1) & 3u;
-		if (block_type == 3u) {
-			return fail(r_error, "Zstd: invalid frame: reserved block type.");
+		uint64_t block_payload_size = 0;
+		const Error header_error = classify_block_header(block_header_value, limits.block_size_max,
+				saw_last_block, block_payload_size, r_error);
+		if (header_error != OK) {
+			return header_error;
 		}
-		const uint32_t block_size = block_header_value >> 3;
-		const uint64_t block_payload_size = (block_type == 1u) ? 1u : static_cast<uint64_t>(block_size);
 		const uint64_t after_header = position + 3;
 		if (block_payload_size > end_offset - after_header) {
 			return fail(r_error, "Zstd: invalid frame: block exceeds the source range.");
