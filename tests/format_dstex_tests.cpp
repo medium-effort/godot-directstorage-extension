@@ -352,6 +352,77 @@ GDEX_TEST(dstex, bler_condition_wrapper_skips_unsupported_and_conditions_bc4) {
     GDEX_EXPECT_TRUE(conditioned_multi != multi_mip);
 }
 
+namespace {
+
+// Builds an RGTC_R payload whose first p_pair_blocks blocks are equal-endpoint
+// pairs. Both blocks in each pair decode to constant 100, but the odd block's
+// index bits differ, so conditioning rewrites it to the even block's encoding.
+godot::PackedByteArray make_bc4_bler_test_payload(int p_width, int p_height,
+        int64_t p_pair_blocks) {
+    const int64_t blocks_x = (p_width + 3) / 4;
+    const int64_t blocks_y = (p_height + 3) / 4;
+    const int64_t blocks = blocks_x * blocks_y;
+    godot::PackedByteArray payload;
+    payload.resize(blocks * 8);
+    uint8_t *data = payload.ptrw();
+    uint64_t odd_bits = 0;
+    for (int p = 0; p < 16; ++p) {
+        odd_bits |= (1ULL << (3 * p));
+    }
+    uint32_t state = 0x9E3779B9u;
+    for (int64_t b = 0; b < blocks; ++b) {
+        uint8_t *blk = data + b * 8;
+        if (b < p_pair_blocks) {
+            blk[0] = 100;
+            blk[1] = 100;
+            const uint64_t bits = ((b & 1) != 0) ? odd_bits : 0ULL;
+            for (int i = 0; i < 6; ++i) {
+                blk[2 + i] = static_cast<uint8_t>((bits >> (8 * i)) & 0xFFu);
+            }
+        } else {
+            for (int i = 0; i < 8; ++i) {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                blk[i] = static_cast<uint8_t>(state & 0xFFu);
+            }
+        }
+    }
+    return payload;
+}
+
+} // namespace
+
+GDEX_TEST(dstex, bler_condition_skips_chain_above_block_cap) {
+    // Healthy control: a small chain still conditions and merges its pairs.
+    const godot::PackedByteArray control = make_bc4_bler_test_payload(64, 64, 256);
+    const godot::PackedByteArray control_out = godot::DSTex::bler_condition(control, 64, 64,
+            godot::Image::FORMAT_RGTC_R, 1, 1);
+    GDEX_EXPECT_EQ(control_out.size(), control.size());
+    GDEX_EXPECT_TRUE(control_out != control);
+    for (int64_t i = 0; i < 8; ++i) {
+        GDEX_EXPECT_EQ(static_cast<int64_t>(control_out[8 + i]),
+                static_cast<int64_t>(control_out[i]));
+    }
+
+    // Over-cap input: 1028 x 1024 BC4 blocks (1,052,672 blocks) exceeds the
+    // 1,048,576-block working-set cap. The equal-endpoint pair prefix merges at
+    // the 1% target in one pass, so a pre-fix run observes changed bytes and
+    // fails the unchanged check.
+    const int kWidth = 4112;
+    const int kHeight = 4096;
+    const int64_t kBlocks = 1028 * 1024;
+    const godot::PackedByteArray payload =
+            make_bc4_bler_test_payload(kWidth, kHeight, 24576);
+    GDEX_ASSERT_EQ(payload.size(), kBlocks * 8);
+    const godot::PackedByteArray original = payload;
+    const godot::PackedByteArray conditioned = godot::DSTex::bler_condition(payload, kWidth,
+            kHeight, godot::Image::FORMAT_RGTC_R, 1, 1);
+    GDEX_EXPECT_EQ(conditioned.size(), payload.size());
+    GDEX_EXPECT_TRUE(conditioned == payload);
+    GDEX_EXPECT_TRUE(payload == original);
+}
+
 // The writer must never leave a truncated .dstex behind: a short file still
 // carries a readable header and mip table, so a reader cannot tell it from a
 // complete one. The injection drops bytes while the writer still reports

@@ -41,6 +41,11 @@ constexpr float kBLERDistanceStep = 1.4142f;
 constexpr uint32_t kBLERWindowBytes = 256u * 1024u;
 constexpr uint32_t kBLERWindowAlignBlocks = 64u;
 constexpr int kBLERMaxMipCount = 16;
+// Largest BCn mip the BLER pass conditions: 4096x4096 texels (1024x1024
+// blocks). Conditioning materialises a decoded RGBA8 copy, a block-grouped
+// copy, and per-block summaries, so larger mips are returned unchanged rather
+// than allocating a GiB-scale working set from a script or import call.
+constexpr uint32_t kBLERMaxMipBlocks = 1024u * 1024u;
 
 struct Vec8f {
 	float v[8];
@@ -287,7 +292,8 @@ bool decode_bc_mip_grouped(const uint8_t *p_mip_bytes, uint32_t p_blocks_x, uint
 	const uint32_t block_count = p_blocks_x * p_blocks_y;
 	const uint32_t padded_width = p_blocks_x * 4u;
 	const uint32_t padded_height = p_blocks_y * 4u;
-	if (block_count == 0 || padded_width == 0 || padded_height == 0 || p_element_bytes == 0) {
+	if (block_count == 0 || block_count > kBLERMaxMipBlocks || padded_width == 0 ||
+			padded_height == 0 || p_element_bytes == 0) {
 		return false;
 	}
 	const int64_t mip_bytes_count = static_cast<int64_t>(block_count) * p_element_bytes;
@@ -413,6 +419,9 @@ void BLERConditioner::condition_blocks(uint8_t *p_encoded_data, uint32_t p_num_b
 	if (window == 0) {
 		return;
 	}
+	if (p_num_blocks > kBLERMaxMipBlocks) {
+		return;
+	}
 
 	ClusterState state;
 	state.num_blocks = p_num_blocks;
@@ -454,6 +463,11 @@ PackedByteArray BLERConditioner::condition(const PackedByteArray &p_raw_data, in
 		return p_raw_data;
 	}
 	if (static_cast<int64_t>(natural_size) != p_raw_data.size()) {
+		return p_raw_data;
+	}
+	const uint64_t base_blocks_x = (static_cast<uint64_t>(p_width) + 3ULL) / 4ULL;
+	const uint64_t base_blocks_y = (static_cast<uint64_t>(p_height) + 3ULL) / 4ULL;
+	if (base_blocks_x * base_blocks_y > kBLERMaxMipBlocks) {
 		return p_raw_data;
 	}
 
