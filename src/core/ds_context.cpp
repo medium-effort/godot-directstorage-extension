@@ -68,6 +68,14 @@ std::atomic<int64_t> g_autotune_dedicated_vram_mb{ 0 };
 // bound applies to any reader queued behind the pending writer.
 static constexpr uint32_t COMPLETION_WAIT_SLICE_MS = 250;
 
+// Editor codec benchmark polling bounds. A poll call never blocks on a fence,
+// sleep or synchronous submit; deadlines are measured across poll calls.
+static constexpr int64_t CODEC_BENCHMARK_BATCH_TIMEOUT_MS = 20000;
+static constexpr int64_t CODEC_BENCHMARK_SETTLE_STEP_MS = 500;
+static constexpr int64_t CODEC_BENCHMARK_SETTLE_MIN_MS = 2000;
+static constexpr int64_t CODEC_BENCHMARK_SETTLE_MAX_MS = 5000;
+static constexpr int64_t CODEC_BENCHMARK_DRAIN_ABANDON_MS = 5000;
+
 // The one-shot latch for the SDK-lock re-enable warning. File-scope so a later
 // case in the same process can reset it through a DEBUG-only seam; declared in
 // every build because the warning itself is emitted in template_release too.
@@ -1954,11 +1962,12 @@ void DSContext::shutdown_ds_locked() {
 	shut_down.store(true, std::memory_order_release);
 	init_status.store(INIT_STATUS_UNINITIALIZED, std::memory_order_release);
 	{
-		// Benchmark iterations run synchronously inside poll calls, so no
-		// leg can be in flight here; cancelling only drops temp fixtures.
+		// No benchmark call may block while holding codec_benchmark_mutex.
+		// Abort under the lock: in-flight textures and fallback probes are
+		// parked or abandoned rather than freed under a live fence.
 		std::lock_guard<std::mutex> bench_lock(codec_benchmark_mutex);
 		if (codec_benchmark_job.active) {
-			_codec_benchmark_finish_locked(true);
+			_codec_benchmark_abort_for_shutdown_locked();
 		}
 	}
 	if (!initialized.load(std::memory_order_acquire)) {
@@ -2010,6 +2019,7 @@ void DSContext::shutdown_ds_locked() {
 		gpu_requests_pending = false;
 		completion_fence = 0;
 		pending_request_count = 0;
+		pending_sync_request_count = 0;
 		async_batches_submitted_cache = 0;
 		pending_batch_request_counts.clear();
 		request_execution_reports.clear();
@@ -2170,6 +2180,9 @@ bool DSContext::enqueue_request_impl(Ref<DSRequest> p_request, bool p_skip_maint
 			gpu_requests_pending = true;
 		}
 		pending_request_count++;
+		if (!p_skip_maintenance) {
+			pending_sync_request_count++;
+		}
 		Dictionary report;
 		report["actual_destination_type"] = static_cast<int>(p_request->get_destination_type());
 		report["actual_backend"] = active_backend->get_name();
@@ -2241,6 +2254,7 @@ void DSContext::flush_batch() {
 		std::lock_guard<std::mutex> lock(context_mutex);
 		pending_request_ids.clear();
 		pending_request_count = 0;
+		pending_sync_request_count = 0;
 		if (submitted_request_count > 0) {
 			completion_fence = backend_fence != 0 ? backend_fence : completion_fence + 1;
 		}
@@ -2299,6 +2313,7 @@ Error DSContext::flush_batch_async() {
 			async_batches_submitted_cache++;
 		}
 		pending_request_count = 0;
+		pending_sync_request_count = 0;
 		if (submitted_request_count > 0) {
 			completion_fence = backend_fence != 0 ? backend_fence : completion_fence + 1;
 		}
@@ -2964,6 +2979,11 @@ void DSContext::cancel_requests_with_tag(uint64_t p_tag) {
 	} else {
 		pending_request_count -= static_cast<int>(cancelled_pending_request_ids.size());
 	}
+	if (static_cast<int>(cancelled_pending_request_ids.size()) >= pending_sync_request_count) {
+		pending_sync_request_count = 0;
+	} else {
+		pending_sync_request_count -= static_cast<int>(cancelled_pending_request_ids.size());
+	}
 	if (!pending_batch_request_counts.empty()) {
 		pending_batch_request_counts.clear();
 	}
@@ -3256,13 +3276,48 @@ void DSContext::_debug_clear_autotune_adapter_for_testing() {
 //
 // Measures decompression routes on generated .dstex fixtures (512x512 RGBA8,
 // one mip, blocky compressible pattern) without touching routing state,
-// DSTextureCache, ResourceCache, or ProjectSettings. Iterations run
-// synchronously inside poll_codec_benchmark(), one per call, so between
-// polls nothing is in flight: cancellation is immediate. Fixtures are
-// persisted under <target_dir>/bench_fixtures/v2 and reused across runs to
-// avoid paying post-write settle latency on every run; pass
-// clean_fixtures=true to delete them on completion.
+// DSTextureCache, ResourceCache, or ProjectSettings. Fixture creation stays in
+// start_codec_benchmark(); the fresh-fixture NVMe settle probe and every leg
+// iteration are driven by poll_codec_benchmark() as bounded non-blocking state
+// transitions: submissions use flush_batch_async()/FallbackBackend::submit_async(),
+// completion is observed by polling without a fence wait, and cancellation stops
+// new work and drains or abandons in-flight ownership safely. Fixtures are
+// persisted under <target_dir>/bench_fixtures/v2 and reused across runs to avoid
+// paying the post-write NVMe settle cliff on every run; pass clean_fixtures=true
+// to delete them on completion.
 // ---------------------------------------------------------------------------
+
+static int64_t codec_benchmark_now_msec() {
+	const Time *time = Time::get_singleton();
+	return time != nullptr ? static_cast<int64_t>(time->get_ticks_msec()) : 0;
+}
+
+static uint64_t codec_benchmark_now_usec() {
+	const Time *time = Time::get_singleton();
+	return time != nullptr ? static_cast<uint64_t>(time->get_ticks_usec()) : 0;
+}
+
+static double codec_benchmark_terminal_elapsed_ms(const Vector<Ref<DSRequest>> &p_requests,
+		uint64_t p_submit_usec, int64_t p_submit_msec, int64_t p_now_msec) {
+	uint64_t latest_usec = 0;
+	for (int i = 0; i < p_requests.size(); i++) {
+		if (p_requests[i].is_valid()) {
+			const uint64_t stamp = p_requests[i]->get_terminal_timestamp_usec();
+			if (stamp > latest_usec) {
+				latest_usec = stamp;
+			}
+		}
+	}
+	if (latest_usec > p_submit_usec) {
+		return static_cast<double>(latest_usec - p_submit_usec) / 1000.0;
+	}
+	return static_cast<double>(std::max<int64_t>(0, p_now_msec - p_submit_msec));
+}
+
+static int64_t codec_benchmark_chunk_value(const std::vector<int64_t> &p_values, size_t p_index,
+		int64_t p_fallback, bool p_chunked) {
+	return p_chunked ? p_values[p_index] : p_fallback;
+}
 
 static bool codec_benchmark_validate_fixture_file(const Ref<DSTex> &p_tex, const String &p_path, int p_codec,
 		int64_t p_expected_uncompressed, bool &r_zstd_validated, int64_t &r_mip_offset, int64_t &r_mip_size,
@@ -3407,13 +3462,49 @@ bool DSContext::_codec_benchmark_setup_fixtures(const PackedByteArray &p_payload
 	return true;
 }
 
-double DSContext::_codec_benchmark_settle_after_create() {
+void DSContext::_codec_benchmark_begin_settle_locked() {
 	CodecBenchmarkJob &job = codec_benchmark_job;
-	if (!is_d3d12_backend()) {
-		return 0.0;
+	job.phase = CodecBenchmarkJob::Phase::SETTLE;
+	job.settle_probe_inflight = false;
+	job.settle_probe_staged = false;
+	job.settle_has_prev = false;
+	job.settle_prev_ms = 0.0;
+	job.settle_start_msec = codec_benchmark_now_msec();
+	job.settle_next_probe_msec = job.settle_start_msec;
+	job.settle_requests.clear();
+}
+
+void DSContext::_codec_benchmark_settle_step_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	CodecBenchmarkIterationState &iter = job.iteration;
+	const int64_t now = codec_benchmark_now_msec();
+	if (job.phase != CodecBenchmarkJob::Phase::SETTLE) {
+		return;
 	}
-	const int probe_frames = std::max(1, std::min(8, job.payload_frames));
-	auto run_probe = [&]() -> double {
+	if (job.settle_probe_staged) {
+		const Error err = flush_batch_async();
+		if (err == ERR_BUSY) {
+			return;
+		}
+		if (err != OK) {
+			job.settle_probe_staged = false;
+			job.settle_requests.clear();
+			job.fixture_settle_ms = static_cast<double>(std::max<int64_t>(0, now - job.settle_start_msec));
+			job.fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+			job.phase = CodecBenchmarkJob::Phase::ITERATION;
+			return;
+		}
+		job.settle_probe_staged = false;
+		job.settle_probe_inflight = true;
+		job.settle_probe_submit_msec = now;
+		return;
+	}
+	if (!job.settle_probe_inflight) {
+		if (now < job.settle_next_probe_msec) {
+			return;
+		}
+		job.settle_requests.clear();
+		const int probe_frames = std::max(1, std::min(8, job.payload_frames));
 		bool enqueued_any = false;
 		for (int codec = 0; codec < 3; codec++) {
 			const CodecBenchmarkFixture &fx = job.fixtures[codec];
@@ -3434,45 +3525,86 @@ double DSContext::_codec_benchmark_settle_after_create() {
 				if (!enqueue_request(req)) {
 					break;
 				}
+				job.settle_requests.push_back(req);
 				enqueued_any = true;
 			}
 		}
 		if (!enqueued_any) {
-			return 0.0;
+			job.fixture_settle_ms = 0.0;
+			job.fingerprint["fixture_settle_ms"] = 0.0;
+			job.phase = CodecBenchmarkJob::Phase::ITERATION;
+			return;
 		}
-		const auto t0 = std::chrono::steady_clock::now();
-		flush_batch();
-		if (!is_batch_complete()) {
-			wait_for_completion(20000);
+		job.settle_probe_submit_usec = codec_benchmark_now_usec();
+		const Error err = flush_batch_async();
+		if (err == ERR_BUSY) {
+			job.settle_probe_staged = true;
+			return;
 		}
-		const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		if (err != OK) {
+			job.settle_requests.clear();
+			job.fixture_settle_ms = static_cast<double>(std::max<int64_t>(0, now - job.settle_start_msec));
+			job.fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+			job.phase = CodecBenchmarkJob::Phase::ITERATION;
+			return;
+		}
+		job.settle_probe_inflight = true;
+		job.settle_probe_submit_msec = now;
+		return;
+	}
+	if (has_pending_results()) {
 		collect_completed_results();
-		return ms;
-	};
-
-	const auto settle_start = std::chrono::steady_clock::now();
-	double prev_ms = run_probe();
-	if (prev_ms <= 0.0) {
-		return 0.0;
 	}
-	for (int attempt = 0; attempt < 10; attempt++) {
-		std::this_thread::sleep_for(std::chrono::milliseconds(500));
-		const double cur_ms = run_probe();
-		const double elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settle_start).count();
-		if (elapsed_ms >= 2000.0 && cur_ms > 0.0 && prev_ms > 0.0 && cur_ms >= prev_ms * 0.85) {
-			break;
+	if (!is_batch_complete()) {
+		if (now - job.settle_probe_submit_msec >= CODEC_BENCHMARK_BATCH_TIMEOUT_MS) {
+			job.settle_probe_inflight = false;
+			job.settle_requests.clear();
+			job.fixture_settle_ms = static_cast<double>(std::max<int64_t>(0, now - job.settle_start_msec));
+			job.fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+			job.phase = CodecBenchmarkJob::Phase::ITERATION;
 		}
-		if (elapsed_ms >= 5000.0) {
-			break;
-		}
-		prev_ms = cur_ms;
+		return;
 	}
-	return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - settle_start).count();
+	const double cur_ms = codec_benchmark_terminal_elapsed_ms(job.settle_requests,
+			job.settle_probe_submit_usec, job.settle_probe_submit_msec, now);
+	job.settle_probe_inflight = false;
+	job.settle_requests.clear();
+	const int64_t elapsed_ms = std::max<int64_t>(0, now - job.settle_start_msec);
+	if (!job.settle_has_prev) {
+		if (cur_ms <= 0.0) {
+			job.fixture_settle_ms = 0.0;
+			job.fingerprint["fixture_settle_ms"] = 0.0;
+			job.phase = CodecBenchmarkJob::Phase::ITERATION;
+			return;
+		}
+		job.settle_prev_ms = cur_ms;
+		job.settle_has_prev = true;
+		job.settle_next_probe_msec = now + CODEC_BENCHMARK_SETTLE_STEP_MS;
+		return;
+	}
+	const bool stabilized = elapsed_ms >= CODEC_BENCHMARK_SETTLE_MIN_MS &&
+			cur_ms > 0.0 && job.settle_prev_ms > 0.0 &&
+			cur_ms >= job.settle_prev_ms * 0.85;
+	if (stabilized || elapsed_ms >= CODEC_BENCHMARK_SETTLE_MAX_MS) {
+		job.fixture_settle_ms = static_cast<double>(elapsed_ms);
+		job.fingerprint["fixture_settle_ms"] = job.fixture_settle_ms;
+		job.phase = CodecBenchmarkJob::Phase::ITERATION;
+		return;
+	}
+	job.settle_prev_ms = cur_ms;
+	job.settle_next_probe_msec = now + CODEC_BENCHMARK_SETTLE_STEP_MS;
+	(void)iter;
 }
 
 void DSContext::_codec_benchmark_cleanup_temp_locked() {
 	CodecBenchmarkJob &job = codec_benchmark_job;
 	if (job.temp_dir.is_empty()) {
+		return;
+	}
+	if (job.cleanup_skipped) {
+		UtilityFunctions::push_warning(String(dsgd_log::EXTENSION_PREFIX) +
+				"Codec benchmark temp fixtures left in place because a request may still be in flight.");
+		job.temp_dir = String();
 		return;
 	}
 	ProjectSettings *ps = ProjectSettings::get_singleton();
@@ -3499,410 +3631,754 @@ void DSContext::_codec_benchmark_cleanup_temp_locked() {
 	job.temp_dir = String();
 }
 
-bool DSContext::_codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_io_ms, double &r_upload_ms,
-		String &r_error, int p_frame_override) {
-	r_io_ms = 0.0;
-	r_upload_ms = 0.0;
+bool DSContext::_codec_benchmark_context_idle_locked() const {
+	if (has_stream_pending() || has_stream_gpu_pending()) {
+		return false;
+	}
+	if (!is_batch_complete() || has_pending_results()) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lock(context_mutex);
+	return pending_sync_request_count == 0 && pending_batch_request_counts.empty() && !gpu_requests_pending;
+}
+
+void DSContext::_codec_benchmark_begin_iteration_locked(const String &p_route, int p_format, bool p_warmup, int p_frames) {
 	CodecBenchmarkJob &job = codec_benchmark_job;
 	const CodecBenchmarkFixture &fx = job.fixtures[p_format];
-	const int frames = p_frame_override > 0 ? std::min(p_frame_override, job.payload_frames) : job.payload_frames;
-	// Chunked fixtures (Zstd) submit one request per chunk; single-stream
-	// fixtures submit the whole mip entry once per frame.
-	const bool chunked = fx.chunk_offsets.size() > 1;
-	const size_t chunk_count = chunked ? fx.chunk_offsets.size() : 1;
-	auto chunk_field = [chunked](const std::vector<int64_t> &p_values, size_t p_index, int64_t p_fallback) -> int64_t {
-		return chunked ? p_values[p_index] : p_fallback;
-	};
-	// 512 RGBA8 rows at 2048 bytes each; chunk row bands derive from the
-	// chunk uncompressed sizes exactly as the loader's chunked GPU units do.
-	const int64_t rows_per_chunk = chunked ? std::max<int64_t>(1, fx.chunk_uncompressed[0] / 2048) : 512;
+	CodecBenchmarkIterationState &it = job.iteration;
+	it = CodecBenchmarkIterationState();
+	it.route = p_route;
+	it.format = p_format;
+	it.warmup = p_warmup;
+	it.frames = std::max(0, p_frames);
+	it.chunked = fx.chunk_offsets.size() > 1;
+	it.chunk_count = it.chunked ? fx.chunk_offsets.size() : 1;
+	it.rows_per_chunk = it.chunked ? std::max<int64_t>(1, fx.chunk_uncompressed[0] / 2048) : 512;
+	it.upload_enabled = (p_route == "cpu" || p_route == "software_fallback") && job.include_vram_upload;
+	if (it.upload_enabled) {
+		it.completed_buffers.resize(static_cast<size_t>(it.frames) * it.chunk_count);
+	}
+	it.stage = CodecBenchmarkIterationState::Stage::BEGIN;
+}
 
-	RenderingDevice *rd = nullptr;
-	Vector<RID> textures;
-	const bool upload_enabled = (p_route == "cpu" || p_route == "software_fallback") && job.include_vram_upload;
-	auto free_upload_textures = [&]() {
-		if (!upload_enabled || rd == nullptr) {
+bool DSContext::_codec_benchmark_create_iteration_textures_locked() {
+	CodecBenchmarkIterationState &it = codec_benchmark_job.iteration;
+	if (it.route != "gpu" && !it.upload_enabled) {
+		return true;
+	}
+	RenderingServer *rs = safe_get_rendering_server();
+	RenderingDevice *rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+	if (rd == nullptr) {
+		it.any_failed = true;
+		it.error = "RenderingDevice unavailable";
+		return false;
+	}
+	Ref<RDTextureFormat> texture_format;
+	texture_format.instantiate();
+	texture_format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
+	texture_format->set_width(512);
+	texture_format->set_height(512);
+	texture_format->set_mipmaps(1);
+	const uint32_t usage_bits = it.upload_enabled
+			? (static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT) |
+					static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_CAN_UPDATE_BIT))
+			: static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+	texture_format->set_usage_bits(usage_bits);
+	Ref<RDTextureView> texture_view;
+	texture_view.instantiate();
+	for (int i = 0; i < it.frames; i++) {
+		RID tex = rd->texture_create(texture_format, texture_view, TypedArray<PackedByteArray>());
+		if (!tex.is_valid()) {
+			for (int t = 0; t < it.textures.size(); t++) {
+				rd->free_rid(it.textures[t]);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+				if (it.upload_enabled) {
+					_debug_codec_benchmark_upload_freed_for_testing++;
+				}
+#endif
+			}
+			it.textures.clear();
+			it.any_failed = true;
+			it.error = "GPU texture creation failed";
+			return false;
+		}
+		it.textures.push_back(tex);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+		if (it.upload_enabled) {
+			_debug_codec_benchmark_upload_created_for_testing++;
+		}
+#endif
+	}
+	it.textures_created = true;
+	return true;
+}
+
+void DSContext::_codec_benchmark_release_iteration_resources_locked(bool p_abandon) {
+	CodecBenchmarkIterationState &it = codec_benchmark_job.iteration;
+	if (p_abandon) {
+		if (it.textures_created || !it.textures.is_empty()) {
+			UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) +
+					"Codec benchmark probe textures abandoned after drain timeout; leaking probe RIDs rather than freeing under an active fence.");
+		}
+		it.textures.clear();
+		it.textures_created = false;
+		return;
+	}
+	if (!it.textures_created && it.textures.is_empty()) {
+		it.textures_created = false;
+		return;
+	}
+	RenderingServer *rs = safe_get_rendering_server();
+	RenderingDevice *rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+	if (rd != nullptr) {
+		for (int i = 0; i < it.textures.size(); i++) {
+			if (it.textures[i].is_valid()) {
+				rd->free_rid(it.textures[i]);
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+				if (it.upload_enabled) {
+					_debug_codec_benchmark_upload_freed_for_testing++;
+				}
+#endif
+			}
+		}
+	}
+	it.textures.clear();
+	it.textures_created = false;
+}
+
+void DSContext::_codec_benchmark_submit_step_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	CodecBenchmarkIterationState &it = job.iteration;
+	if (it.stage != CodecBenchmarkIterationState::Stage::SUBMIT) {
+		return;
+	}
+	if (it.any_failed) {
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+	const int64_t now = codec_benchmark_now_msec();
+	const CodecBenchmarkFixture &fx = job.fixtures[it.format];
+	auto chunk_value = [&it](const std::vector<int64_t> &p_values, size_t p_index, int64_t p_fallback) -> int64_t {
+		return codec_benchmark_chunk_value(p_values, p_index, p_fallback, it.chunked);
+	};
+	auto build_request = [&](int p_frame, size_t p_chunk) -> Ref<DSRequest> {
+		Ref<DSRequest> req;
+		req.instantiate();
+		req->set_file_path(fx.path);
+		if (it.route == "gpu" && !it.chunked) {
+			req->set_size(fx.file_size);
+			req->set_uncompressed_size(fx.mip_uncompressed);
+			req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
+			req->set_destination_resource(it.textures[p_frame]);
+			req->set_first_subresource(0);
+			req->set_subresource_count(1);
+		} else if (it.route == "gpu") {
+			req->set_offset(static_cast<uint64_t>(fx.chunk_offsets[p_chunk]));
+			req->set_size(fx.chunk_sizes[p_chunk]);
+			req->set_uncompressed_size(fx.chunk_uncompressed[p_chunk]);
+			req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
+			req->set_destination_resource(it.textures[p_frame]);
+			req->set_first_subresource(0);
+			req->set_subresource_count(1);
+			const int64_t top = static_cast<int64_t>(p_chunk) * it.rows_per_chunk;
+			const int64_t bottom = std::min<int64_t>(512, top + it.rows_per_chunk);
+			req->set_texture_region(static_cast<uint32_t>(top), static_cast<uint32_t>(bottom));
+		} else {
+			req->set_offset(static_cast<uint64_t>(chunk_value(fx.chunk_offsets, p_chunk, fx.mip_offset)));
+			req->set_size(chunk_value(fx.chunk_sizes, p_chunk, fx.mip_size));
+			req->set_uncompressed_size(chunk_value(fx.chunk_uncompressed, p_chunk, fx.mip_uncompressed));
+			req->set_destination_type(DSRequest::DESTINATION_MEMORY);
+			req->set_destination_buffer(PackedByteArray());
+		}
+		req->set_compression_format(static_cast<DSRequest::CompressionFormat>(it.format));
+		req->set_priority(DSRequest::PRIORITY_NORMAL);
+		if (it.format == static_cast<int>(DSRequest::COMPRESSION_ZSTD) && fx.zstd_validated &&
+				!(it.route == "gpu" && !it.chunked)) {
+			req->set_zstd_stream_prevalidated(fx.path,
+					static_cast<uint64_t>(chunk_value(fx.chunk_offsets, p_chunk, fx.mip_offset)),
+					static_cast<uint32_t>(chunk_value(fx.chunk_sizes, p_chunk, fx.mip_size)),
+					static_cast<uint32_t>(chunk_value(fx.chunk_uncompressed, p_chunk, fx.mip_uncompressed)));
+		}
+		return req;
+	};
+
+	if (it.route == "software_fallback") {
+		if (it.sub_staged) {
 			return;
 		}
-		for (int i = 0; i < textures.size(); i++) {
-			rd->free_rid(textures[i]);
-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-			_debug_codec_benchmark_upload_freed_for_testing++;
-#endif
+		if (job.fallback_probe == nullptr) {
+			FallbackBackend *probe = memnew(FallbackBackend);
+			if (!probe->initialize()) {
+				memdelete(probe);
+				it.any_failed = true;
+				it.error = "FallbackBackend initialize failed";
+				it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+				return;
+			}
+			job.fallback_probe = probe;
 		}
-		textures.clear();
-	};
-	if (p_route == "gpu" || upload_enabled) {
-		RenderingServer *rs = safe_get_rendering_server();
-		rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
-		if (rd == nullptr) {
-			r_error = "RenderingDevice unavailable";
-			return false;
-		}
-		Ref<RDTextureFormat> texture_format;
-		texture_format.instantiate();
-		texture_format->set_format(RenderingDevice::DATA_FORMAT_R8G8B8A8_UNORM);
-		texture_format->set_width(512);
-		texture_format->set_height(512);
-		texture_format->set_mipmaps(1);
-		const uint32_t usage_bits = upload_enabled
-				? (static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT) |
-						static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_CAN_UPDATE_BIT))
-				: static_cast<uint32_t>(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
-		texture_format->set_usage_bits(usage_bits);
-		Ref<RDTextureView> texture_view;
-		texture_view.instantiate();
-		for (int i = 0; i < frames; i++) {
-			RID tex = rd->texture_create(texture_format, texture_view, TypedArray<PackedByteArray>());
-			if (!tex.is_valid()) {
-				for (int t = 0; t < textures.size(); t++) {
-					rd->free_rid(textures[t]);
-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-					if (upload_enabled) {
-						_debug_codec_benchmark_upload_freed_for_testing++;
+		it.sub_requests.clear();
+		it.sub_indices.clear();
+		bool enqueue_ok = true;
+		for (int frame = 0; frame < it.frames && enqueue_ok; frame++) {
+			for (size_t chunk = 0; chunk < it.chunk_count; chunk++) {
+				Ref<DSRequest> req = build_request(frame, chunk);
+				if (!job.fallback_probe->enqueue_request(req)) {
+					it.any_failed = true;
+					it.error = req->get_error_message();
+					if (it.error.is_empty()) {
+						it.error = "FallbackBackend enqueue failed";
 					}
-#endif
+					enqueue_ok = false;
+					break;
 				}
-				textures.clear();
-				r_error = "GPU texture creation failed";
-				return false;
+				it.sub_requests.push_back(req);
+				it.sub_indices.emplace_back(frame, chunk);
 			}
-			textures.push_back(tex);
-#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
-			if (upload_enabled) {
-				_debug_codec_benchmark_upload_created_for_testing++;
+		}
+		if (!enqueue_ok) {
+			FallbackBackend *probe = static_cast<FallbackBackend *>(job.fallback_probe);
+			probe->shutdown();
+			memdelete(probe);
+			job.fallback_probe = nullptr;
+			it.sub_requests.clear();
+			it.sub_indices.clear();
+			it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+			return;
+		}
+		it.fallback_started = true;
+		it.fallback_submitted = true;
+		it.sub_submit_usec = codec_benchmark_now_usec();
+		job.fallback_probe->submit_async();
+		it.sub_submit_msec = now;
+		it.sub_deadline_msec = now + CODEC_BENCHMARK_BATCH_TIMEOUT_MS;
+		it.stage = CodecBenchmarkIterationState::Stage::WAIT;
+		return;
+	}
+
+	if (it.sub_staged) {
+		it.sub_submit_usec = codec_benchmark_now_usec();
+		const Error err = flush_batch_async();
+		if (err == ERR_BUSY) {
+			return;
+		}
+		if (err != OK) {
+			it.sub_staged = false;
+			it.any_failed = true;
+			if (it.error.is_empty()) {
+				it.error = "Codec benchmark async submit failed (error " + String::num_int64(static_cast<int64_t>(err)) + ")";
 			}
-#endif
+			it.sub_requests.clear();
+			it.sub_indices.clear();
+			it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+			return;
+		}
+		it.sub_staged = false;
+		it.sub_inflight = true;
+		it.sub_submit_msec = now;
+		it.sub_deadline_msec = now + CODEC_BENCHMARK_BATCH_TIMEOUT_MS;
+		it.stage = CodecBenchmarkIterationState::Stage::WAIT;
+		return;
+	}
+	if (it.next_frame >= it.frames) {
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+	const size_t max_requests_per_batch =
+			std::max<size_t>(1, dsgd_budget::per_slot_request_ceiling(get_queue_capacity()));
+	while (it.next_frame < it.frames && it.sub_requests.size() < max_requests_per_batch) {
+		const int frame = it.next_frame;
+		const size_t chunk = it.next_chunk;
+		Ref<DSRequest> req = build_request(frame, chunk);
+		if (!enqueue_request(req)) {
+			it.any_failed = true;
+			it.error = req->get_error_message();
+			if (it.error.is_empty()) {
+				it.error = "enqueue_request failed";
+			}
+			break;
+		}
+		it.sub_requests.push_back(req);
+		it.sub_indices.emplace_back(frame, chunk);
+		it.next_chunk++;
+		if (it.next_chunk >= it.chunk_count) {
+			it.next_chunk = 0;
+			it.next_frame++;
 		}
 	}
-	std::vector<PackedByteArray> completed_buffers;
-	if (upload_enabled) {
-		completed_buffers.resize(static_cast<size_t>(frames) * chunk_count);
+	if (it.sub_requests.is_empty()) {
+		if (it.any_failed || it.next_frame >= it.frames) {
+			it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		}
+		return;
 	}
-	auto run_vram_upload = [&](const std::vector<PackedByteArray> &p_completed_buffers, double &r_upload_elapsed_ms, String &r_upload_error) -> bool {
-		r_upload_elapsed_ms = 0.0;
-		if (!upload_enabled || rd == nullptr) {
-			r_upload_error = "RenderingDevice unavailable";
-			return false;
+	it.sub_submit_usec = codec_benchmark_now_usec();
+	const Error err = flush_batch_async();
+	if (err == ERR_BUSY) {
+		it.sub_staged = true;
+		return;
+	}
+	if (err != OK) {
+		it.any_failed = true;
+		if (it.error.is_empty()) {
+			it.error = "Codec benchmark async submit failed (error " + String::num_int64(static_cast<int64_t>(err)) + ")";
 		}
-		const int64_t frame_bytes = static_cast<int64_t>(512) * 512 * 4;
-		PackedByteArray scratch;
-		if (chunked) {
-			scratch.resize(frame_bytes);
+		it.sub_requests.clear();
+		it.sub_indices.clear();
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+	it.sub_staged = false;
+	it.sub_inflight = true;
+	it.sub_submit_msec = now;
+	it.sub_deadline_msec = now + CODEC_BENCHMARK_BATCH_TIMEOUT_MS;
+	it.stage = CodecBenchmarkIterationState::Stage::WAIT;
+}
+
+void DSContext::_codec_benchmark_wait_step_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	CodecBenchmarkIterationState &it = job.iteration;
+	if (it.stage != CodecBenchmarkIterationState::Stage::WAIT) {
+		return;
+	}
+	const int64_t now = codec_benchmark_now_msec();
+	const CodecBenchmarkFixture &fx = job.fixtures[it.format];
+	auto abandon_inflight = [&]() {
+		job.cleanup_skipped = true;
+		if (job.fallback_probe != nullptr) {
+			abandoned_benchmark_probes.push_back(job.fallback_probe);
+			job.fallback_probe = nullptr;
 		}
-		bool all_uploaded = true;
-		const auto upload_start = std::chrono::steady_clock::now();
-		for (int frame = 0; frame < frames && all_uploaded; frame++) {
-			const PackedByteArray *upload_bytes = nullptr;
-			if (chunked) {
-				uint8_t *dst = scratch.ptrw();
-				int64_t offset = 0;
-				for (size_t chunk = 0; chunk < chunk_count; chunk++) {
-					const PackedByteArray &part = p_completed_buffers[static_cast<size_t>(frame) * chunk_count + chunk];
-					const int64_t part_size = chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed);
-					if (part.size() != part_size || offset > frame_bytes || part_size > frame_bytes - offset) {
-						r_upload_error = "benchmark chunk buffer size mismatch during upload";
+		_codec_benchmark_release_iteration_resources_locked(true);
+		it.sub_requests.clear();
+		it.sub_indices.clear();
+		it.sub_inflight = false;
+		it.sub_staged = false;
+		it.fallback_submitted = false;
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+	};
+	auto check_and_copy_buffers = [&]() {
+		for (int i = 0; i < it.sub_requests.size(); i++) {
+			if (!it.sub_requests[i].is_valid()) {
+				continue;
+			}
+			if (it.sub_requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
+				it.any_failed = true;
+				if (it.error.is_empty()) {
+					it.error = it.sub_requests[i]->get_error_message();
+					if (it.error.is_empty()) {
+						it.error = "request finished with status " +
+								String::num_int64(static_cast<int64_t>(it.sub_requests[i]->get_status()));
+					}
+				}
+				break;
+			}
+		}
+		if (it.any_failed || !it.upload_enabled) {
+			return;
+		}
+		for (int i = 0; i < it.sub_requests.size(); i++) {
+			const int frame = it.sub_indices[i].first;
+			const size_t chunk = it.sub_indices[i].second;
+			const PackedByteArray buffer = it.sub_requests[i]->get_destination_buffer();
+			const int64_t expected = codec_benchmark_chunk_value(fx.chunk_uncompressed, chunk,
+					fx.mip_uncompressed, it.chunked);
+			if (buffer.size() != expected) {
+				it.any_failed = true;
+				if (it.error.is_empty()) {
+					it.error = "benchmark destination buffer size mismatch";
+				}
+				return;
+			}
+			if (frame >= 0 && frame < it.frames && chunk < it.chunk_count) {
+				it.completed_buffers[static_cast<size_t>(frame) * it.chunk_count + chunk] = buffer;
+			}
+		}
+	};
+
+	if (it.route == "software_fallback") {
+		FallbackBackend *probe = job.fallback_probe != nullptr
+				? static_cast<FallbackBackend *>(job.fallback_probe)
+				: nullptr;
+		if (probe == nullptr || !it.fallback_submitted) {
+			it.any_failed = true;
+			if (it.error.is_empty()) {
+				it.error = "FallbackBackend probe missing";
+			}
+			it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+			return;
+		}
+		probe->collect_completed_results();
+		if (!probe->is_batch_complete()) {
+			if (!it.draining) {
+				if (now >= it.sub_deadline_msec) {
+					it.draining = true;
+					it.any_failed = true;
+					if (it.error.is_empty()) {
+						it.error = "Codec benchmark timed out waiting for completion.";
+					}
+					it.abandon_deadline_msec = now + CODEC_BENCHMARK_DRAIN_ABANDON_MS;
+				}
+				return;
+			}
+			if (now >= it.abandon_deadline_msec) {
+				abandon_inflight();
+			}
+			return;
+		}
+		it.io_ms += codec_benchmark_terminal_elapsed_ms(it.sub_requests, it.sub_submit_usec,
+				it.sub_submit_msec, now);
+		check_and_copy_buffers();
+		it.sub_requests.clear();
+		it.sub_indices.clear();
+		it.fallback_submitted = false;
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+
+	if (has_pending_results()) {
+		collect_completed_results();
+	}
+	if (!is_batch_complete()) {
+		if (!it.draining) {
+			if (now >= it.sub_deadline_msec) {
+				it.draining = true;
+				it.any_failed = true;
+				if (it.error.is_empty()) {
+					it.error = "Codec benchmark timed out waiting for batch completion.";
+				}
+				it.abandon_deadline_msec = now + CODEC_BENCHMARK_DRAIN_ABANDON_MS;
+			}
+			return;
+		}
+		if (now >= it.abandon_deadline_msec) {
+			abandon_inflight();
+		}
+		return;
+	}
+	it.io_ms += codec_benchmark_terminal_elapsed_ms(it.sub_requests, it.sub_submit_usec,
+			it.sub_submit_msec, now);
+	check_and_copy_buffers();
+	it.sub_requests.clear();
+	it.sub_indices.clear();
+	it.sub_inflight = false;
+	it.sub_staged = false;
+	it.draining = false;
+	if (it.any_failed) {
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+	if (it.next_frame >= it.frames) {
+		it.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+		return;
+	}
+	it.stage = CodecBenchmarkIterationState::Stage::SUBMIT;
+}
+
+void DSContext::_codec_benchmark_finalize_step_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	CodecBenchmarkIterationState &it = job.iteration;
+	if (it.stage != CodecBenchmarkIterationState::Stage::FINALIZE) {
+		return;
+	}
+	const CodecBenchmarkFixture &fx = job.fixtures[it.format];
+	if (it.upload_enabled && !it.any_failed) {
+		RenderingServer *rs = safe_get_rendering_server();
+		RenderingDevice *rd = rs != nullptr ? rs->get_rendering_device() : nullptr;
+		if (rd == nullptr || !it.textures_created) {
+			it.any_failed = true;
+			if (it.error.is_empty()) {
+				it.error = "RenderingDevice unavailable";
+			}
+		} else {
+			const int64_t frame_bytes = static_cast<int64_t>(512) * 512 * 4;
+			PackedByteArray scratch;
+			if (it.chunked) {
+				scratch.resize(frame_bytes);
+			}
+			bool all_uploaded = true;
+			const auto upload_start = std::chrono::steady_clock::now();
+			for (int frame = 0; frame < it.frames && all_uploaded; frame++) {
+				const PackedByteArray *upload_bytes = nullptr;
+				if (it.chunked) {
+					uint8_t *dst = scratch.ptrw();
+					int64_t offset = 0;
+					for (size_t chunk = 0; chunk < it.chunk_count; chunk++) {
+						const PackedByteArray &part = it.completed_buffers[
+								static_cast<size_t>(frame) * it.chunk_count + chunk];
+						const int64_t part_size = codec_benchmark_chunk_value(
+								fx.chunk_uncompressed, chunk, fx.mip_uncompressed, it.chunked);
+						if (part.size() != part_size || offset > frame_bytes ||
+								part_size > frame_bytes - offset) {
+							it.any_failed = true;
+							if (it.error.is_empty()) {
+								it.error = "benchmark chunk buffer size mismatch during upload";
+							}
+							all_uploaded = false;
+							break;
+						}
+						std::memcpy(dst + offset, part.ptr(), static_cast<size_t>(part_size));
+						offset += part_size;
+					}
+					if (!all_uploaded) {
+						break;
+					}
+					if (offset != frame_bytes) {
+						it.any_failed = true;
+						if (it.error.is_empty()) {
+							it.error = "benchmark chunk stitching did not produce a full frame";
+						}
 						all_uploaded = false;
 						break;
 					}
-					std::memcpy(dst + offset, part.ptr(), static_cast<size_t>(part_size));
-					offset += part_size;
+					upload_bytes = &scratch;
+				} else {
+					const PackedByteArray &frame_buffer =
+							it.completed_buffers[static_cast<size_t>(frame)];
+					if (frame_buffer.size() != frame_bytes) {
+						it.any_failed = true;
+						if (it.error.is_empty()) {
+							it.error = "benchmark frame buffer size mismatch during upload";
+						}
+						all_uploaded = false;
+						break;
+					}
+					upload_bytes = &frame_buffer;
 				}
-				if (!all_uploaded) {
-					break;
-				}
-				if (offset != frame_bytes) {
-					r_upload_error = "benchmark chunk stitching did not produce a full frame";
+				const Error upload_err = rd->texture_update(it.textures[frame], 0, *upload_bytes);
+				if (upload_err != OK) {
+					it.any_failed = true;
+					if (it.error.is_empty()) {
+						it.error = "texture_update failed (error " +
+								String::num_int64(static_cast<int64_t>(upload_err)) + ")";
+					}
 					all_uploaded = false;
 					break;
 				}
-				upload_bytes = &scratch;
-			} else {
-				const PackedByteArray &frame_buffer = p_completed_buffers[static_cast<size_t>(frame)];
-				if (frame_buffer.size() != frame_bytes) {
-					r_upload_error = "benchmark frame buffer size mismatch during upload";
-					all_uploaded = false;
-					break;
-				}
-				upload_bytes = &frame_buffer;
 			}
-			const Error upload_err = rd->texture_update(textures[frame], 0, *upload_bytes);
-			if (upload_err != OK) {
-				r_upload_error = "texture_update failed (error " + String::num_int64(static_cast<int64_t>(upload_err)) + ")";
-				all_uploaded = false;
-				break;
-			}
+			it.upload_ms = std::chrono::duration<double, std::milli>(
+					std::chrono::steady_clock::now() - upload_start).count();
 		}
-		r_upload_elapsed_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - upload_start).count();
-		return all_uploaded;
-	};
-
-	if (p_route == "software_fallback") {
-		// Isolated backend instance: the live DSContext backend is never
-		// touched. submit_async() + bounded wait keeps the measurement on
-		// the backend worker pool instead of this thread.
-		FallbackBackend *fallback = memnew(FallbackBackend);
-		if (!fallback->initialize()) {
-			memdelete(fallback);
-			if (upload_enabled) {
-				free_upload_textures();
-			}
-			r_error = "FallbackBackend initialize failed";
-			return false;
-		}
-		Vector<Ref<DSRequest>> requests;
-		bool enqueue_ok = true;
-		for (int frame = 0; frame < frames && enqueue_ok; frame++) {
-			for (size_t chunk = 0; chunk < chunk_count; chunk++) {
-				Ref<DSRequest> req;
-				req.instantiate();
-				req->set_file_path(fx.path);
-				req->set_offset(static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)));
-				req->set_size(chunk_field(fx.chunk_sizes, chunk, fx.mip_size));
-				req->set_uncompressed_size(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed));
-				req->set_compression_format(static_cast<DSRequest::CompressionFormat>(p_format));
-				req->set_destination_type(DSRequest::DESTINATION_MEMORY);
-				req->set_destination_buffer(PackedByteArray());
-				req->set_priority(DSRequest::PRIORITY_NORMAL);
-				if (!fallback->enqueue_request(req)) {
-					enqueue_ok = false;
-					r_error = req->get_error_message();
-					if (r_error.is_empty()) {
-						r_error = "FallbackBackend enqueue failed";
-					}
-					break;
-				}
-				requests.push_back(req);
-			}
-		}
-		// Timed region: backend execution only. Enqueue above and
-		// collect/shutdown below stay outside r_io_ms.
-		const auto batch_start = std::chrono::steady_clock::now();
-		fallback->submit_async();
-		const auto deadline = batch_start + std::chrono::seconds(30);
-		while (!fallback->is_batch_complete() && std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
-		}
-		r_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
-		fallback->collect_completed_results();
-		bool all_done = enqueue_ok && fallback->is_batch_complete();
-		if (all_done) {
-			for (int i = 0; i < requests.size(); i++) {
-				if (requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
-					all_done = false;
-					if (r_error.is_empty()) {
-						r_error = requests[i]->get_error_message();
-					}
-					break;
-				}
-			}
-		}
-		fallback->shutdown();
-		memdelete(fallback);
-		if (all_done && upload_enabled) {
-			for (int frame = 0; frame < frames && all_done; frame++) {
-				for (size_t chunk = 0; chunk < chunk_count && all_done; chunk++) {
-					const int req_index = frame * static_cast<int>(chunk_count) + static_cast<int>(chunk);
-					if (req_index < 0 || req_index >= requests.size()) {
-						all_done = false;
-						if (r_error.is_empty()) {
-							r_error = "SoftwareFallback leg request buffer missing";
-						}
-						break;
-					}
-					const PackedByteArray buffer = requests[req_index]->get_destination_buffer();
-					const int64_t expected = chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed);
-					if (buffer.size() != expected) {
-						all_done = false;
-						if (r_error.is_empty()) {
-							r_error = "benchmark destination buffer size mismatch";
-						}
-						break;
-					}
-					completed_buffers[static_cast<size_t>(frame) * chunk_count + chunk] = buffer;
-				}
-			}
-			if (all_done) {
-				String upload_error;
-				double upload_elapsed_ms = 0.0;
-				if (!run_vram_upload(completed_buffers, upload_elapsed_ms, upload_error)) {
-					all_done = false;
-					if (r_error.is_empty()) {
-						r_error = upload_error;
-					}
-				}
-				r_upload_ms = upload_elapsed_ms;
-			}
-		}
-		if (upload_enabled) {
-			// Fallback CPU probes are isolated and not owned by DirectStorage DMA.
-			free_upload_textures();
-		}
-		if (!all_done && r_error.is_empty()) {
-			r_error = "SoftwareFallback leg did not complete";
-		}
-		return all_done;
 	}
-
-	// One backend batch slot admits at most per_slot_request_ceiling()
-	// requests (half the queue capacity, minus signal/event). Thorough
-	// Zstd stages 256 requests, so enqueue/flush/wait must interleave in
-	// sub-batches instead of staging everything into a single batch.
-	const size_t max_requests_per_batch =
-			std::max<size_t>(1, dsgd_budget::per_slot_request_ceiling(get_queue_capacity()));
-	Vector<Ref<DSRequest>> batch_requests;
-	std::vector<std::pair<int, size_t>> batch_indices;
-	bool enqueue_ok = true;
-	bool any_request_failed = false;
-	bool all_drained = true;
-	bool stop_enqueue = false;
-	auto flush_sub_batch = [&]() {
-		// Timed region: flush through fence wait only. flush_batch() harvests
-		// the prior sub-batch on entry inside this window; that cost is
-		// negligible next to execution and unavoidable without weakening
-		// the slot-reclaim contract.
-		const auto batch_start = std::chrono::steady_clock::now();
-		flush_batch();
-		const bool drained = is_batch_complete() || wait_for_completion(20000);
-		r_io_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - batch_start).count();
-		if (!drained) {
-			all_drained = false;
+	if (job.fallback_probe != nullptr) {
+		FallbackBackend *probe = static_cast<FallbackBackend *>(job.fallback_probe);
+		if (probe->is_batch_complete()) {
+			probe->shutdown();
+			memdelete(probe);
+			job.fallback_probe = nullptr;
 		} else {
-			for (int i = 0; i < batch_requests.size(); i++) {
-				if (batch_requests[i]->get_status() != DSRequest::STATUS_COMPLETED) {
-					any_request_failed = true;
-					if (r_error.is_empty()) {
-						r_error = batch_requests[i]->get_error_message();
-						if (r_error.is_empty()) {
-							r_error = "request finished with status " + String::num_int64(static_cast<int64_t>(batch_requests[i]->get_status()));
-						}
-					}
-					break;
-				}
-			}
-		}
-		collect_completed_results();
-		if (upload_enabled && drained && !any_request_failed) {
-			for (int i = 0; i < batch_requests.size(); i++) {
-				const int frame_index = batch_indices[i].first;
-				const size_t chunk_index = batch_indices[i].second;
-				const PackedByteArray buffer = batch_requests[i]->get_destination_buffer();
-				const int64_t expected = chunk_field(fx.chunk_uncompressed, chunk_index, fx.mip_uncompressed);
-				if (buffer.size() != expected) {
-					any_request_failed = true;
-					if (r_error.is_empty()) {
-						r_error = "benchmark destination buffer size mismatch";
-					}
-					break;
-				}
-				completed_buffers[static_cast<size_t>(frame_index) * chunk_count + chunk_index] = buffer;
-			}
-		}
-		batch_requests.clear();
-		batch_indices.clear();
-		return drained;
-	};
-	for (int frame = 0; frame < frames && !stop_enqueue; frame++) {
-		for (size_t chunk = 0; chunk < chunk_count && !stop_enqueue; chunk++) {
-			Ref<DSRequest> req;
-			req.instantiate();
-			req->set_file_path(fx.path);
-			if (p_route == "gpu" && !chunked) {
-				req->set_size(fx.file_size);
-				req->set_uncompressed_size(fx.mip_uncompressed);
-				req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
-				req->set_destination_resource(textures[frame]);
-				req->set_first_subresource(0);
-				req->set_subresource_count(1);
-			} else if (p_route == "gpu") {
-				// Chunked GPU upload, mirroring the loader: one request per
-				// chunk with a texture row region and no mip passthrough.
-				req->set_offset(static_cast<uint64_t>(fx.chunk_offsets[chunk]));
-				req->set_size(fx.chunk_sizes[chunk]);
-				req->set_uncompressed_size(fx.chunk_uncompressed[chunk]);
-				req->set_destination_type(DSRequest::DESTINATION_GPU_TEXTURE);
-				req->set_destination_resource(textures[frame]);
-				req->set_first_subresource(0);
-				req->set_subresource_count(1);
-				const int64_t top = static_cast<int64_t>(chunk) * rows_per_chunk;
-				const int64_t bottom = std::min<int64_t>(512, top + rows_per_chunk);
-				req->set_texture_region(static_cast<uint32_t>(top), static_cast<uint32_t>(bottom));
-			} else {
-				req->set_offset(static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)));
-				req->set_size(chunk_field(fx.chunk_sizes, chunk, fx.mip_size));
-				req->set_uncompressed_size(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed));
-				req->set_destination_type(DSRequest::DESTINATION_MEMORY);
-				req->set_destination_buffer(PackedByteArray());
-			}
-			req->set_compression_format(static_cast<DSRequest::CompressionFormat>(p_format));
-			req->set_priority(DSRequest::PRIORITY_NORMAL);
-			// Zstd fixtures were frame-validated once at setup; stamp the
-			// exact per-chunk (or single-mip RAM) tuple so Win32 enqueue
-			// skips its synchronous validate_file_frame() walk. The GPU
-			// non-chunked branch is exempt: it never reaches that gate (no
-			// row region) and its size is the whole file, not the mip stream.
-			if (p_format == static_cast<int>(DSRequest::COMPRESSION_ZSTD) && fx.zstd_validated && !(p_route == "gpu" && !chunked)) {
-				req->set_zstd_stream_prevalidated(fx.path,
-						static_cast<uint64_t>(chunk_field(fx.chunk_offsets, chunk, fx.mip_offset)),
-						static_cast<uint32_t>(chunk_field(fx.chunk_sizes, chunk, fx.mip_size)),
-						static_cast<uint32_t>(chunk_field(fx.chunk_uncompressed, chunk, fx.mip_uncompressed)));
-			}
-			if (!enqueue_request(req)) {
-				enqueue_ok = false;
-				stop_enqueue = true;
-				r_error = req->get_error_message();
-				if (r_error.is_empty()) {
-					r_error = "enqueue_request failed";
-				}
-				break;
-			}
-			batch_requests.push_back(req);
-			batch_indices.emplace_back(frame, chunk);
-			if (static_cast<size_t>(batch_requests.size()) >= max_requests_per_batch) {
-				if (!flush_sub_batch()) {
-					// DMA may still own the GPU probe textures; stop here
-					// and let the drain guard below leak them deliberately.
-					stop_enqueue = true;
-				}
-			}
+			abandoned_benchmark_probes.push_back(job.fallback_probe);
+			job.fallback_probe = nullptr;
+			job.cleanup_skipped = true;
+			UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) +
+					"Codec benchmark FallbackBackend probe did not drain; parked for process lifetime.");
 		}
 	}
+	_codec_benchmark_release_iteration_resources_locked(false);
+	_codec_benchmark_record_iteration_locked();
+	_codec_benchmark_clear_iteration_locked();
+}
 
-	if (!batch_requests.is_empty()) {
-		flush_sub_batch();
+void DSContext::_codec_benchmark_record_iteration_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	const CodecBenchmarkIterationState &it = job.iteration;
+	if (job.leg_index < 0 || job.leg_index >= job.legs.size()) {
+		return;
 	}
-	bool all_done = enqueue_ok && all_drained && !any_request_failed;
-	if (upload_enabled && all_done) {
-		String upload_error;
-		double upload_elapsed_ms = 0.0;
-		if (!run_vram_upload(completed_buffers, upload_elapsed_ms, upload_error)) {
-			all_done = false;
-			if (r_error.is_empty()) {
-				r_error = upload_error;
+	Dictionary leg = job.legs[job.leg_index];
+	if (it.any_failed) {
+		leg["status"] = "failed";
+		leg["error"] = it.error.is_empty()
+				? String(it.warmup ? "GPU warmup pass failed" : "leg did not complete")
+				: it.error;
+		job.legs[job.leg_index] = leg;
+		job.leg_index++;
+		job.warmup_done = false;
+		return;
+	}
+	if (it.warmup) {
+		job.warmup_done = true;
+		return;
+	}
+	Array times = leg.get("times_ms", Array());
+	times.push_back(it.io_ms + it.upload_ms);
+	leg["times_ms"] = times;
+	Array io_times = leg.get("io_times_ms", Array());
+	io_times.push_back(it.io_ms);
+	leg["io_times_ms"] = io_times;
+	Array upload_times = leg.get("upload_times_ms", Array());
+	upload_times.push_back(it.upload_ms);
+	leg["upload_times_ms"] = upload_times;
+	const int64_t iterations_done = static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
+	leg["iterations_done"] = iterations_done + 1;
+	leg["status"] = iterations_done + 1 >= job.iterations ? "done" : "running";
+	job.legs[job.leg_index] = leg;
+	if (iterations_done + 1 >= job.iterations) {
+		job.leg_index++;
+		job.warmup_done = false;
+	}
+}
+
+void DSContext::_codec_benchmark_clear_iteration_locked() {
+	codec_benchmark_job.iteration = CodecBenchmarkIterationState();
+}
+
+bool DSContext::_codec_benchmark_iteration_has_inflight_locked() const {
+	const CodecBenchmarkJob &job = codec_benchmark_job;
+	if (job.phase == CodecBenchmarkJob::Phase::SETTLE) {
+		return job.settle_probe_staged || job.settle_probe_inflight;
+	}
+	if (job.phase != CodecBenchmarkJob::Phase::ITERATION) {
+		return false;
+	}
+	const CodecBenchmarkIterationState &it = job.iteration;
+	if (it.sub_staged) {
+		return true;
+	}
+	if (it.route == "software_fallback" && it.fallback_submitted && job.fallback_probe != nullptr) {
+		return !static_cast<const FallbackBackend *>(job.fallback_probe)->is_batch_complete();
+	}
+	return it.sub_inflight && !is_batch_complete();
+}
+
+bool DSContext::_codec_benchmark_cancel_step_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	const int64_t now = codec_benchmark_now_msec();
+	bool in_flight = false;
+
+	if (job.phase == CodecBenchmarkJob::Phase::SETTLE) {
+		if (job.settle_probe_staged) {
+			const Error err = flush_batch_async();
+			if (err == OK) {
+				job.settle_probe_staged = false;
+				job.settle_probe_inflight = true;
+				job.settle_probe_submit_msec = now;
+			} else if (err == ERR_BUSY) {
+				in_flight = true;
+			} else {
+				job.cleanup_skipped = true;
+				job.settle_probe_staged = false;
+				job.settle_requests.clear();
 			}
 		}
-		r_upload_ms = upload_elapsed_ms;
-	}
-	if (p_route == "gpu") {
-		if (all_drained) {
-			for (int i = 0; i < textures.size(); i++) {
-				rd->free_rid(textures[i]);
+		if (job.settle_probe_inflight) {
+			if (has_pending_results()) {
+				collect_completed_results();
+			}
+			if (!is_batch_complete()) {
+				in_flight = true;
+			}
+		}
+	} else if (job.phase == CodecBenchmarkJob::Phase::ITERATION) {
+		CodecBenchmarkIterationState &it = job.iteration;
+		if (it.route == "software_fallback") {
+			if (it.fallback_submitted && job.fallback_probe != nullptr) {
+				FallbackBackend *probe = static_cast<FallbackBackend *>(job.fallback_probe);
+				probe->collect_completed_results();
+				if (!probe->is_batch_complete()) {
+					in_flight = true;
+				}
 			}
 		} else {
-			// DMA may still own these textures. Prefer the deliberate leak
-			// over freeing a RID under an in-flight fence.
-			UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark GPU leg did not drain; leaking probe textures deliberately.");
+			if (it.sub_staged) {
+				const Error err = flush_batch_async();
+				if (err == OK) {
+					it.sub_staged = false;
+					it.sub_inflight = true;
+					it.sub_submit_msec = now;
+					it.sub_deadline_msec = now + CODEC_BENCHMARK_BATCH_TIMEOUT_MS;
+				} else if (err == ERR_BUSY) {
+					in_flight = true;
+				} else {
+					job.cleanup_skipped = true;
+					it.sub_staged = false;
+					it.sub_requests.clear();
+					it.sub_indices.clear();
+				}
+			}
+			if (it.sub_staged) {
+				in_flight = true;
+			} else if (it.sub_inflight) {
+				if (has_pending_results()) {
+					collect_completed_results();
+				}
+				if (!is_batch_complete()) {
+					in_flight = true;
+				}
+			}
 		}
-	} else if (upload_enabled) {
-		// CPU destinations live in system memory; probe textures are never
-		// owned by in-flight DirectStorage DMA, so free them on every path.
-		free_upload_textures();
 	}
-	collect_completed_results();
-	if (!all_done && r_error.is_empty()) {
-		r_error = all_drained ? "leg did not complete" : "leg timed out waiting for completion";
+
+	if (in_flight) {
+		if (now >= job.cancel_deadline_msec) {
+			job.cleanup_skipped = true;
+			if (job.fallback_probe != nullptr) {
+				abandoned_benchmark_probes.push_back(job.fallback_probe);
+				job.fallback_probe = nullptr;
+			}
+			_codec_benchmark_release_iteration_resources_locked(true);
+			job.settle_requests.clear();
+			job.iteration.sub_requests.clear();
+			job.iteration.sub_indices.clear();
+			job.iteration.sub_inflight = false;
+			job.iteration.sub_staged = false;
+			job.iteration.fallback_submitted = false;
+			_codec_benchmark_finish_locked(true);
+			return true;
+		}
+		return false;
 	}
-	return all_done;
+
+	if (job.fallback_probe != nullptr) {
+		FallbackBackend *probe = static_cast<FallbackBackend *>(job.fallback_probe);
+		if (probe->is_batch_complete()) {
+			probe->shutdown();
+			memdelete(probe);
+		} else {
+			abandoned_benchmark_probes.push_back(job.fallback_probe);
+			job.cleanup_skipped = true;
+		}
+		job.fallback_probe = nullptr;
+	}
+	_codec_benchmark_release_iteration_resources_locked(false);
+	job.settle_probe_inflight = false;
+	job.settle_probe_staged = false;
+	job.settle_requests.clear();
+	job.iteration.sub_requests.clear();
+	job.iteration.sub_indices.clear();
+	_codec_benchmark_clear_iteration_locked();
+	_codec_benchmark_finish_locked(true);
+	return true;
+}
+
+void DSContext::_codec_benchmark_abort_for_shutdown_locked() {
+	CodecBenchmarkJob &job = codec_benchmark_job;
+	if (!job.active) {
+		return;
+	}
+	const bool in_flight = _codec_benchmark_iteration_has_inflight_locked();
+	job.cancel_requested = true;
+	if (in_flight) {
+		job.cleanup_skipped = true;
+	}
+	if (job.fallback_probe != nullptr) {
+		FallbackBackend *probe = static_cast<FallbackBackend *>(job.fallback_probe);
+		if (in_flight || !probe->is_batch_complete()) {
+			abandoned_benchmark_probes.push_back(job.fallback_probe);
+		} else {
+			probe->shutdown();
+			memdelete(probe);
+		}
+		job.fallback_probe = nullptr;
+	}
+	_codec_benchmark_release_iteration_resources_locked(in_flight);
+	job.settle_requests.clear();
+	job.iteration.sub_requests.clear();
+	job.iteration.sub_indices.clear();
+	job.iteration.sub_inflight = false;
+	job.iteration.sub_staged = false;
+	job.iteration.fallback_submitted = false;
+	_codec_benchmark_finish_locked(true);
 }
 
 Dictionary DSContext::_codec_benchmark_snapshot_locked(const String &p_status) const {
@@ -4048,6 +4524,18 @@ void DSContext::_codec_benchmark_finish_locked(bool p_cancelled) {
 	job.cancelled = p_cancelled;
 	job.finished = true;
 	job.active = false;
+	job.cancel_requested = false;
+	job.phase = CodecBenchmarkJob::Phase::FINISHED;
+	if (job.fallback_probe != nullptr) {
+		abandoned_benchmark_probes.push_back(job.fallback_probe);
+		job.fallback_probe = nullptr;
+		job.cleanup_skipped = true;
+	}
+	job.settle_requests.clear();
+	job.settle_probe_inflight = false;
+	job.settle_probe_staged = false;
+	job.iteration.sub_requests.clear();
+	job.iteration.sub_indices.clear();
 	_codec_benchmark_cleanup_temp_locked();
 }
 
@@ -4064,8 +4552,10 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark unavailable: DSContext is not initialized.");
 		return 0;
 	}
-	if (has_stream_pending() || !is_batch_complete()) {
-		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) + "Codec benchmark refused while streaming/prewarm work is in flight.");
+	collect_completed_results();
+	if (!_codec_benchmark_context_idle_locked()) {
+		UtilityFunctions::push_error(String(dsgd_log::EXTENSION_PREFIX) +
+				"Codec benchmark refused while other requests, streaming/prewarm work, or a pending batch is in flight.");
 		return 0;
 	}
 
@@ -4163,8 +4653,11 @@ int64_t DSContext::start_codec_benchmark(const Dictionary &p_options) {
 	bool any_created = false;
 	_codec_benchmark_setup_fixtures(payload, fixture_error, any_created);
 	job.fixtures_reused = !any_created;
-	if (any_created) {
-		job.fixture_settle_ms = _codec_benchmark_settle_after_create();
+	if (any_created && is_d3d12_backend()) {
+		_codec_benchmark_begin_settle_locked();
+	} else {
+		job.fixture_settle_ms = 0.0;
+		job.phase = CodecBenchmarkJob::Phase::ITERATION;
 	}
 
 	RenderingDevice *bench_rd = nullptr;
@@ -4289,82 +4782,85 @@ Dictionary DSContext::poll_codec_benchmark(int64_t p_job_id) {
 	if (job.finished) {
 		return _codec_benchmark_snapshot_locked(job.cancelled ? "cancelled" : "done");
 	}
+	if (job.cancel_requested) {
+		if (_codec_benchmark_cancel_step_locked()) {
+			return _codec_benchmark_snapshot_locked("cancelled");
+		}
+		return _codec_benchmark_snapshot_locked("running");
+	}
+	if (job.phase == CodecBenchmarkJob::Phase::SETTLE) {
+		_codec_benchmark_settle_step_locked();
+		if (job.phase == CodecBenchmarkJob::Phase::SETTLE) {
+			return _codec_benchmark_snapshot_locked("running");
+		}
+	}
+	if (job.phase != CodecBenchmarkJob::Phase::ITERATION) {
+		return _codec_benchmark_snapshot_locked("running");
+	}
 
 	while (job.leg_index >= 0 && job.leg_index < job.legs.size()) {
 		Dictionary leg = job.legs[job.leg_index];
 		const String status = String(leg.get("status", "pending"));
-		if (status == "skipped" || status == "failed") {
-			job.leg_index++;
-			continue;
-		}
-		const int64_t iterations_done = static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
-		if (iterations_done >= job.iterations) {
-			leg["status"] = "done";
-			job.legs[job.leg_index] = leg;
-			job.leg_index++;
-			continue;
-		}
-		const String route = String(leg.get("route", "cpu"));
-		const int format = static_cast<int>(static_cast<int64_t>(leg.get("format", int64_t(0))));
-		if (iterations_done == 0 && route == "gpu") {
-			const int warmup_frames = std::max(1, std::min(4, job.payload_frames));
-			double warmup_io_ms = 0.0;
-			double warmup_upload_ms = 0.0;
-			String warmup_error;
-			if (!_codec_benchmark_run_iteration(route, format, warmup_io_ms, warmup_upload_ms, warmup_error, warmup_frames)) {
-				leg["status"] = "failed";
-				leg["error"] = warmup_error.is_empty() ? String("GPU warmup pass failed") : warmup_error;
+		bool advance = status == "skipped" || status == "failed";
+		if (!advance) {
+			const int64_t iterations_done = static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
+			if (iterations_done >= job.iterations) {
+				leg["status"] = "done";
 				job.legs[job.leg_index] = leg;
-				job.leg_index++;
-				break;
+				advance = true;
 			}
 		}
-		String error;
-		// Elapsed time comes from inside the iteration (flush-to-completion
-		// only); texture create/free, enqueue, and collect stay untimed.
-		double io_ms = 0.0;
-		double upload_ms = 0.0;
-		const bool ok = _codec_benchmark_run_iteration(route, format, io_ms, upload_ms, error);
-		if (ok) {
-			Array times = leg.get("times_ms", Array());
-			times.push_back(io_ms + upload_ms);
-			leg["times_ms"] = times;
-			Array io_times = leg.get("io_times_ms", Array());
-			io_times.push_back(io_ms);
-			leg["io_times_ms"] = io_times;
-			Array upload_times = leg.get("upload_times_ms", Array());
-			upload_times.push_back(upload_ms);
-			leg["upload_times_ms"] = upload_times;
-			leg["iterations_done"] = iterations_done + 1;
-			leg["status"] = iterations_done + 1 >= job.iterations ? "done" : "running";
-			job.legs[job.leg_index] = leg;
-			if (iterations_done + 1 >= job.iterations) {
-				job.leg_index++;
-			}
-		} else {
-			leg["status"] = "failed";
-			leg["error"] = error;
-			job.legs[job.leg_index] = leg;
-			job.leg_index++;
+		if (!advance) {
+			break;
 		}
-		// Strict pacing: at most one timed iteration per poll call.
-		break;
-	}
-	// Skip trailing skipped/failed legs only. This detects completion when the
-	// final timed iteration is followed by terminal legs without starting
-	// another timed iteration in the same poll.
-	while (job.leg_index >= 0 && job.leg_index < job.legs.size()) {
-		const Dictionary leg = job.legs[job.leg_index];
-		const String status = String(leg.get("status", "pending"));
-		if (status == "skipped" || status == "failed") {
-			job.leg_index++;
-			continue;
-		}
-		break;
+		job.leg_index++;
+		job.warmup_done = false;
 	}
 	if (job.leg_index >= job.legs.size()) {
 		_codec_benchmark_finish_locked(false);
 		return _codec_benchmark_snapshot_locked("done");
+	}
+
+	CodecBenchmarkIterationState &iter = job.iteration;
+	if (iter.stage == CodecBenchmarkIterationState::Stage::NONE) {
+		const Dictionary leg = job.legs[job.leg_index];
+		const int64_t iterations_done = static_cast<int64_t>(leg.get("iterations_done", int64_t(0)));
+		const String route = String(leg.get("route", "cpu"));
+		const int format = static_cast<int>(static_cast<int64_t>(leg.get("format", int64_t(0))));
+		if (iterations_done == 0 && route == "gpu" && !job.warmup_done) {
+			const int warmup_frames = std::max(1, std::min(4, job.payload_frames));
+			_codec_benchmark_begin_iteration_locked(route, format, true, warmup_frames);
+		} else {
+			_codec_benchmark_begin_iteration_locked(route, format, false, job.payload_frames);
+		}
+		return _codec_benchmark_snapshot_locked("running");
+	}
+
+	switch (iter.stage) {
+		case CodecBenchmarkIterationState::Stage::BEGIN: {
+			_codec_benchmark_create_iteration_textures_locked();
+			if (iter.any_failed) {
+				iter.stage = CodecBenchmarkIterationState::Stage::FINALIZE;
+			} else {
+				iter.stage = CodecBenchmarkIterationState::Stage::SUBMIT;
+			}
+			return _codec_benchmark_snapshot_locked("running");
+		}
+		case CodecBenchmarkIterationState::Stage::SUBMIT:
+			_codec_benchmark_submit_step_locked();
+			return _codec_benchmark_snapshot_locked("running");
+		case CodecBenchmarkIterationState::Stage::WAIT:
+			_codec_benchmark_wait_step_locked();
+			return _codec_benchmark_snapshot_locked("running");
+		case CodecBenchmarkIterationState::Stage::FINALIZE:
+			_codec_benchmark_finalize_step_locked();
+			if (job.leg_index >= job.legs.size()) {
+				_codec_benchmark_finish_locked(false);
+				return _codec_benchmark_snapshot_locked("done");
+			}
+			return _codec_benchmark_snapshot_locked("running");
+		case CodecBenchmarkIterationState::Stage::NONE:
+			break;
 	}
 	return _codec_benchmark_snapshot_locked("running");
 }
@@ -4375,7 +4871,8 @@ void DSContext::cancel_codec_benchmark(int64_t p_job_id) {
 	if (job.id != p_job_id || !job.active) {
 		return;
 	}
-	_codec_benchmark_finish_locked(true);
+	job.cancel_requested = true;
+	job.cancel_deadline_msec = codec_benchmark_now_msec() + CODEC_BENCHMARK_DRAIN_ABANDON_MS;
 }
 
 void DSContext::_bind_methods() {

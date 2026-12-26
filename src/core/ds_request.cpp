@@ -6,6 +6,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #include "ds_request.h"
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/variant/utility_functions.hpp>
 
 namespace godot {
@@ -394,6 +395,16 @@ uint32_t DSRequest::get_texture_layout() const {
 }
 
 void DSRequest::set_status(Status p_status) {
+	if (p_status == STATUS_COMPLETED || p_status == STATUS_FAILED) {
+		uint64_t expected = 0;
+		const Time *time = Time::get_singleton();
+		uint64_t now = time != nullptr ? static_cast<uint64_t>(time->get_ticks_usec()) : 0;
+		if (now == 0) {
+			now = 1; // keep the first terminal stamp distinguishable from unset
+		}
+		terminal_timestamp_usec.compare_exchange_strong(expected, now,
+				std::memory_order_acq_rel, std::memory_order_acquire);
+	}
 	status.store(p_status, std::memory_order_release);
 }
 

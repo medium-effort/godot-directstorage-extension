@@ -28,6 +28,7 @@
 #include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include "ds_profiler.h"
 #include "ds_request.h"
@@ -195,12 +196,12 @@ private:
 	std::atomic<bool> backend_gpu_decompression_locked_off{ false };
 
 	PlatformBackend *active_backend = nullptr;
-	// Editor codec benchmark job state (see start_codec_benchmark()). One
-	// job at a time; iterations run synchronously inside
-	// poll_codec_benchmark(), so between polls nothing is in flight and
-	// cancellation plus temp cleanup are immediate. Guarded by
-	// codec_benchmark_mutex; never held across a backend wait by shutdown
-	// paths other than the brief temp cleanup in shutdown_ds_locked().
+	// Editor codec benchmark job state (see start_codec_benchmark()). One job
+	// at a time. Every state transition (settle probe, sub-batch submission,
+	// completion check, upload/free) is poll-driven and non-blocking: no call
+	// takes a backend completion wait, a synchronous flush, or a sleep while
+	// holding codec_benchmark_mutex. Lock order: codec_benchmark_mutex ->
+	// backend_lifecycle_mutex / context_mutex / stream_mutex.
 	struct CodecBenchmarkFixture {
 		String path;
 		int64_t mip_offset = 0;
@@ -231,7 +232,52 @@ private:
 		String status = "pending";
 		String error;
 	};
+	struct CodecBenchmarkIterationState {
+		enum class Stage {
+			NONE,
+			BEGIN,
+			SUBMIT,
+			WAIT,
+			FINALIZE,
+		};
+		Stage stage = Stage::NONE;
+		String route;
+		int format = 0;
+		bool warmup = false;
+		int frames = 0;
+		int next_frame = 0;
+		size_t next_chunk = 0;
+		bool chunked = false;
+		size_t chunk_count = 1;
+		int64_t rows_per_chunk = 512;
+		bool textures_created = false;
+		bool upload_enabled = false;
+		Vector<RID> textures;
+		std::vector<PackedByteArray> completed_buffers;
+		Vector<Ref<DSRequest>> sub_requests;
+		std::vector<std::pair<int, size_t>> sub_indices;
+		bool sub_inflight = false;
+		bool sub_staged = false;
+		bool any_failed = false;
+		bool draining = false;
+		String error;
+		int64_t sub_submit_msec = 0;
+		int64_t sub_deadline_msec = 0;
+		int64_t abandon_deadline_msec = 0;
+		uint64_t sub_submit_usec = 0;
+		double io_ms = 0.0;
+		double upload_ms = 0.0;
+		bool fallback_started = false;
+		bool fallback_submitted = false;
+	};
 	struct CodecBenchmarkJob {
+		enum class Phase {
+			IDLE,
+			SETTLE,
+			ITERATION,
+			CANCEL_DRAIN,
+			FINISHED,
+		};
 		bool active = false;
 		bool finished = false;
 		bool cancelled = false;
@@ -249,19 +295,50 @@ private:
 		Array legs;
 		CodecBenchmarkFixture fixtures[3];
 		int leg_index = 0;
+		bool warmup_done = false;
+		Phase phase = Phase::IDLE;
+		bool settle_probe_inflight = false;
+		bool settle_probe_staged = false;
+		int64_t settle_start_msec = 0;
+		int64_t settle_next_probe_msec = 0;
+		int64_t settle_probe_submit_msec = 0;
+		uint64_t settle_probe_submit_usec = 0;
+		double settle_prev_ms = 0.0;
+		bool settle_has_prev = false;
+		Vector<Ref<DSRequest>> settle_requests;
+		CodecBenchmarkIterationState iteration;
+		PlatformBackend *fallback_probe = nullptr;
+		bool cancel_requested = false;
+		bool cleanup_skipped = false;
+		int64_t cancel_deadline_msec = 0;
 	};
 	CodecBenchmarkJob codec_benchmark_job;
 	int64_t next_codec_benchmark_job_id = 1;
 	mutable std::mutex codec_benchmark_mutex;
+	// Isolated FallbackBackend probes that could not be drained on timeout,
+	// cancel or shutdown. Parked for process lifetime rather than deleted while
+	// a worker may still reference them.
+	std::vector<PlatformBackend *> abandoned_benchmark_probes;
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	int _debug_codec_benchmark_editor_host_override_for_testing = -1;
 	int64_t _debug_codec_benchmark_upload_created_for_testing = 0;
 	int64_t _debug_codec_benchmark_upload_freed_for_testing = 0;
 #endif
 	bool _codec_benchmark_setup_fixtures(const PackedByteArray &p_payload, String &r_error, bool &r_any_created);
-	double _codec_benchmark_settle_after_create();
-	bool _codec_benchmark_run_iteration(const String &p_route, int p_format, double &r_io_ms, double &r_upload_ms,
-			String &r_error, int p_frame_override = 0);
+	bool _codec_benchmark_context_idle_locked() const;
+	void _codec_benchmark_begin_settle_locked();
+	void _codec_benchmark_settle_step_locked();
+	void _codec_benchmark_begin_iteration_locked(const String &p_route, int p_format, bool p_warmup, int p_frames);
+	bool _codec_benchmark_create_iteration_textures_locked();
+	void _codec_benchmark_submit_step_locked();
+	void _codec_benchmark_wait_step_locked();
+	void _codec_benchmark_finalize_step_locked();
+	void _codec_benchmark_release_iteration_resources_locked(bool p_abandon);
+	void _codec_benchmark_record_iteration_locked();
+	void _codec_benchmark_clear_iteration_locked();
+	bool _codec_benchmark_iteration_has_inflight_locked() const;
+	bool _codec_benchmark_cancel_step_locked();
+	void _codec_benchmark_abort_for_shutdown_locked();
 	void _codec_benchmark_cleanup_temp_locked();
 	Dictionary _codec_benchmark_snapshot_locked(const String &p_status) const;
 	void _codec_benchmark_finish_locked(bool p_cancelled);
@@ -340,6 +417,10 @@ private:
 	std::list<int64_t> report_order;
 	std::unordered_map<int64_t, std::list<int64_t>::iterator> report_order_map;
 	int pending_request_count = 0;
+	// Sync-path staged count only. pending_request_count also counts stream
+	// requests whose stream flush never resets it, so idle checks must not use
+	// that aggregate to decide whether a sync batch is staged.
+	int pending_sync_request_count = 0;
 	std::deque<int> pending_batch_request_counts;
 
 	// Async-submit counter cache for the Win32 backend, which exposes no

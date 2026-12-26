@@ -119,6 +119,10 @@ private:
 	std::atomic<Status> status{ STATUS_PENDING };
 	std::atomic<bool> gpu_in_flight{ false };
 	std::atomic<uint64_t> cancel_timestamp_usec{ 0 };
+	// First terminal completion/failure timestamp, stamped by set_status().
+	// Read by the editor codec benchmark to measure submit->completion time
+	// across poll slices without depending on editor frame cadence.
+	std::atomic<uint64_t> terminal_timestamp_usec{ 0 };
 	mutable std::mutex error_mutex;
 	String error_message;
 	// Optional diagnostic label (e.g. engine resource path) for archive-backed errors.
@@ -228,6 +232,7 @@ public:
 
 	uint64_t get_cancel_timestamp_usec() const { return cancel_timestamp_usec.load(std::memory_order_acquire); }
 	void set_cancel_timestamp_usec(uint64_t p_usec) { cancel_timestamp_usec.store(p_usec, std::memory_order_release); }
+	uint64_t get_terminal_timestamp_usec() const { return terminal_timestamp_usec.load(std::memory_order_acquire); }
 
 #if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
 	// Test-only, non-binding. Same claim, non-blocking: false means another thread is

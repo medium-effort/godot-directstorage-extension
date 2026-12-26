@@ -17,13 +17,18 @@
 #include <godot_cpp/classes/engine.hpp>
 #include <godot_cpp/classes/file_access.hpp>
 #include <godot_cpp/classes/object.hpp>
+#include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
+#include <godot_cpp/classes/time.hpp>
 #include <godot_cpp/core/class_db.hpp>
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
+#include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 #include <godot_cpp/variant/string_name.hpp>
 #include <godot_cpp/variant/variant.hpp>
+
+#include <string>
 
 namespace {
 
@@ -94,8 +99,36 @@ godot::Dictionary poll_until_terminal(godot::Object *p_ds, int64_t p_job_id, int
 		if (status == "done" || status == "cancelled" || status == "unknown") {
 			break;
 		}
+		// Polls are asynchronous state-machine steps; allow worker/completion
+		// threads time to advance between calls without spamming tight loops.
+		godot::OS::get_singleton()->delay_msec(1);
 	}
 	return snapshot;
+}
+
+void remove_benchmark_tree_abs(const godot::String &p_abs) {
+	if (!godot::DirAccess::dir_exists_absolute(p_abs)) {
+		godot::DirAccess::remove_absolute(p_abs);
+		return;
+	}
+	godot::Ref<godot::DirAccess> dir = godot::DirAccess::open(p_abs);
+	if (dir.is_valid()) {
+		godot::PackedStringArray files = dir->get_files();
+		for (int i = 0; i < files.size(); i++) {
+			godot::DirAccess::remove_absolute(p_abs.path_join(files[i]));
+		}
+		godot::PackedStringArray dirs = dir->get_directories();
+		for (int i = 0; i < dirs.size(); i++) {
+			remove_benchmark_tree_abs(p_abs.path_join(dirs[i]));
+		}
+	}
+	godot::DirAccess::remove_absolute(p_abs);
+}
+
+void remove_benchmark_tree_res(const godot::String &p_res_path) {
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	const godot::String abs = ps != nullptr ? ps->globalize_path(p_res_path) : p_res_path;
+	remove_benchmark_tree_abs(abs);
 }
 
 godot::Dictionary find_leg(const godot::Dictionary &p_snapshot, const char *p_codec, const char *p_route) {
@@ -159,7 +192,7 @@ GDEX_TEST_T(codec_benchmark, start_poll_completes_and_cleans_up, TAG_INTEGRATION
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job_id > 0);
 
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 120);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp = snapshot.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(static_cast<bool>(fp.get("include_vram_upload", !is_d3d12)) == is_d3d12);
@@ -278,7 +311,7 @@ GDEX_TEST_T(codec_benchmark, thorough_payload_sub_batches_under_queue_cap, TAG_I
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job_id > 0);
 
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 120);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp = snapshot.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(static_cast<bool>(fp.get("include_vram_upload", !is_d3d12)) == is_d3d12);
@@ -354,7 +387,7 @@ GDEX_TEST_T(codec_benchmark, include_vram_upload_false_reports_io_only, TAG_INTE
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job_id > 0);
 
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 120);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp = snapshot.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_FALSE(static_cast<bool>(fp.get("include_vram_upload", true)));
@@ -433,7 +466,7 @@ GDEX_TEST_T(codec_benchmark, include_vram_upload_true_degrades_or_uploads, TAG_I
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job_id > 0);
 
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 120);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp = snapshot.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(static_cast<bool>(fp.get("include_vram_upload", !is_d3d12)) == is_d3d12);
@@ -511,6 +544,143 @@ GDEX_TEST_T(codec_benchmark, include_vram_upload_true_degrades_or_uploads, TAG_I
 	ds->call(godot::StringName("shutdown_ds"));
 }
 
+GDEX_TEST_T(codec_benchmark, fresh_fixture_start_returns_under_frame_budget, TAG_INTEGRATION) {
+	godot::Object *ds = require_singleton(ctx, "DSContext");
+	GDEX_ASSERT_TRUE(ensure_initialized(ds));
+	if (!call_bool(ds, "is_d3d12_backend")) {
+		ds->call(godot::StringName("shutdown_ds"));
+		GDEX_SKIP("D3D12 required for the fresh-fixture settle timing probe.");
+	}
+	const godot::String target("res://.godot/dsgd_test_fresh_start");
+	remove_benchmark_tree_res(target);
+	ctx.add_teardown([target]() { remove_benchmark_tree_res(target); });
+
+	godot::Dictionary options = base_options(1, 1, false);
+	options["target_dir"] = target;
+	options["codecs"] = single_codec("none");
+
+	const int64_t t0 = godot::Time::get_singleton()->get_ticks_msec();
+	const int64_t job1 = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
+	const int64_t elapsed1 = godot::Time::get_singleton()->get_ticks_msec() - t0;
+	GDEX_ASSERT_TRUE(job1 > 0);
+	GDEX_FAIL_UNLESS(elapsed1 < 1500,
+			std::string("fresh-fixture start blocked for ") + std::to_string(elapsed1) + " ms");
+	const godot::Dictionary snap1 = poll_until_terminal(ds, job1, 7000);
+	GDEX_EXPECT_TRUE(godot::String(snap1.get("status", godot::String())) == godot::String("done"));
+	const godot::Dictionary fp1 = snap1.get("fingerprint", godot::Dictionary());
+	GDEX_EXPECT_TRUE(static_cast<double>(fp1.get("fixture_settle_ms", 0.0)) >= 2000.0);
+
+	const int64_t t1 = godot::Time::get_singleton()->get_ticks_msec();
+	const int64_t job2 = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
+	const int64_t elapsed2 = godot::Time::get_singleton()->get_ticks_msec() - t1;
+	GDEX_ASSERT_TRUE(job2 > 0);
+	GDEX_FAIL_UNLESS(elapsed2 < 1500,
+			std::string("reused-fixture start blocked for ") + std::to_string(elapsed2) + " ms");
+	const godot::Dictionary snap2 = poll_until_terminal(ds, job2, 8000);
+	GDEX_EXPECT_TRUE(godot::String(snap2.get("status", godot::String())) == godot::String("done"));
+	const godot::Dictionary fp2 = snap2.get("fingerprint", godot::Dictionary());
+	GDEX_EXPECT_TRUE(static_cast<bool>(fp2.get("fixtures_reused", false)));
+	GDEX_EXPECT_TRUE(static_cast<double>(fp2.get("fixture_settle_ms", 1.0)) == 0.0);
+
+	ds->call(godot::StringName("shutdown_ds"));
+	remove_benchmark_tree_res(target);
+}
+
+GDEX_TEST_T(codec_benchmark, poll_first_call_does_not_finish_multi_subbatch_iteration, TAG_INTEGRATION) {
+	godot::Object *ds = require_singleton(ctx, "DSContext");
+	GDEX_ASSERT_TRUE(ensure_initialized(ds));
+
+	const int64_t prior_capacity = static_cast<int64_t>(ds->call(godot::StringName("get_queue_capacity")));
+	ctx.add_teardown([ds, prior_capacity]() {
+		ds->call(godot::StringName("set_queue_capacity"), prior_capacity);
+	});
+	ds->call(godot::StringName("set_queue_capacity"), int64_t(128));
+
+	godot::Dictionary options = base_options(64, 1, false);
+	options["codecs"] = single_codec("zstd");
+	options["include_vram_upload"] = false;
+	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
+	GDEX_ASSERT_TRUE(job_id > 0);
+
+	const godot::Dictionary first = static_cast<godot::Dictionary>(
+			ds->call(godot::StringName("poll_codec_benchmark"), job_id));
+	GDEX_EXPECT_TRUE(godot::String(first.get("status", godot::String())) == godot::String("running"));
+	const godot::Dictionary first_leg = find_leg(first, "zstd", "cpu");
+	GDEX_EXPECT_FALSE(first_leg.is_empty());
+	if (!first_leg.is_empty()) {
+		GDEX_EXPECT_EQ(static_cast<int64_t>(first_leg.get("iterations_done", int64_t(-1))), int64_t(0));
+		const godot::Array first_times = first_leg.get("times_ms", godot::Array());
+		GDEX_EXPECT_EQ(static_cast<int64_t>(first_times.size()), int64_t(0));
+	}
+
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 10000);
+	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
+	const godot::Dictionary leg = find_leg(snapshot, "zstd", "cpu");
+	GDEX_ASSERT_FALSE(leg.is_empty());
+	GDEX_EXPECT_TRUE(godot::String(leg.get("status", godot::String())) == godot::String("done"));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(leg.get("iterations_done", int64_t(0))), int64_t(1));
+	const godot::Array times = leg.get("times_ms", godot::Array());
+	GDEX_EXPECT_EQ(static_cast<int64_t>(times.size()), int64_t(1));
+	GDEX_EXPECT_TRUE(static_cast<double>(leg.get("median_ms", 0.0)) > 0.0);
+	GDEX_EXPECT_TRUE(static_cast<double>(leg.get("throughput_mibps", 0.0)) > 0.0);
+
+	ds->call(godot::StringName("shutdown_ds"));
+}
+
+GDEX_TEST_T(codec_benchmark, start_refused_while_staged_request_pending, TAG_INTEGRATION) {
+	godot::Object *ds = require_singleton(ctx, "DSContext");
+	godot::DSContext *native = godot::DSContext::get_singleton();
+	GDEX_ASSERT_TRUE(native != nullptr);
+	GDEX_ASSERT_TRUE(ensure_initialized(ds));
+
+	const godot::String target("user://dsgd_bench_staged_test");
+	const godot::String staged_file("user://dsgd_bench_staged_test.bin");
+	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
+	const godot::String staged_abs = ps != nullptr ? ps->globalize_path(staged_file) : staged_file;
+	const godot::String target_abs = ps != nullptr ? ps->globalize_path(target) : target;
+	remove_benchmark_tree_abs(target_abs);
+	godot::DirAccess::remove_absolute(staged_abs);
+	ctx.add_teardown([native, target_abs, staged_abs]() {
+		native->shutdown_ds();
+		remove_benchmark_tree_abs(target_abs);
+		godot::DirAccess::remove_absolute(staged_abs);
+	});
+
+	{
+		godot::Ref<godot::FileAccess> file = godot::FileAccess::open(staged_file, godot::FileAccess::WRITE);
+		GDEX_ASSERT_TRUE(file.is_valid());
+		godot::PackedByteArray bytes;
+		bytes.resize(4096);
+		for (int i = 0; i < bytes.size(); i++) {
+			bytes[i] = static_cast<uint8_t>(i & 0xFF);
+		}
+		file->store_buffer(bytes);
+		file->close();
+	}
+	godot::Ref<godot::DSRequest> req;
+	req.instantiate();
+	req->set_file_path(staged_abs);
+	req->set_offset(0);
+	req->set_size(4096);
+	req->set_uncompressed_size(4096);
+	req->set_compression_format(godot::DSRequest::COMPRESSION_NONE);
+	req->set_destination_type(godot::DSRequest::DESTINATION_MEMORY);
+	req->set_destination_buffer(godot::PackedByteArray());
+	req->set_priority(godot::DSRequest::PRIORITY_NORMAL);
+	GDEX_ASSERT_TRUE(native->enqueue_request(req));
+	GDEX_EXPECT_EQ(static_cast<int64_t>(native->get_pending_request_count()), int64_t(1));
+
+	godot::Dictionary options = base_options(1, 1, true);
+	options["target_dir"] = target;
+	options["codecs"] = single_codec("none");
+	const int64_t job_id = native->start_codec_benchmark(options);
+	if (job_id > 0) {
+		native->cancel_codec_benchmark(job_id);
+		native->poll_codec_benchmark(job_id);
+	}
+	GDEX_EXPECT_EQ(job_id, int64_t(0));
+}
+
 GDEX_TEST_T(codec_benchmark, poll_executes_at_most_one_iteration_per_call, TAG_INTEGRATION) {
 	godot::Object *ds = require_singleton(ctx, "DSContext");
 	GDEX_ASSERT_TRUE(ensure_initialized(ds));
@@ -524,16 +694,30 @@ GDEX_TEST_T(codec_benchmark, poll_executes_at_most_one_iteration_per_call, TAG_I
 
 	godot::Dictionary snapshot;
 	int polls = 0;
-	for (int i = 0; i < 120; i++) {
+	int64_t previous_total = 0;
+	bool at_most_one_per_poll = true;
+	for (int i = 0; i < 8000; i++) {
 		snapshot = static_cast<godot::Dictionary>(
 			ds->call(godot::StringName("poll_codec_benchmark"), job_id));
 		polls++;
+		int64_t total = 0;
+		const godot::Array polled_legs = snapshot.get("legs", godot::Array());
+		for (int l = 0; l < polled_legs.size(); l++) {
+			const godot::Dictionary polled_leg = polled_legs[l];
+			total += static_cast<int64_t>(polled_leg.get("iterations_done", int64_t(0)));
+		}
+		if (total - previous_total > 1) {
+			at_most_one_per_poll = false;
+		}
+		previous_total = total;
 		const godot::String status = godot::String(snapshot.get("status", godot::String("unknown")));
 		if (status == "done" || status == "cancelled" || status == "unknown") {
 			break;
 		}
+		godot::OS::get_singleton()->delay_msec(1);
 	}
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
+	GDEX_EXPECT_TRUE(at_most_one_per_poll);
 
 	const godot::Array legs = snapshot.get("legs", godot::Array());
 	int64_t timed_iterations = 0;
@@ -559,7 +743,8 @@ GDEX_TEST_T(codec_benchmark, poll_executes_at_most_one_iteration_per_call, TAG_I
 		timed_iterations += done;
 	}
 	GDEX_EXPECT_TRUE(runnable_legs > 0);
-	GDEX_EXPECT_EQ(timed_iterations, static_cast<int64_t>(polls));
+	GDEX_EXPECT_TRUE(timed_iterations <= static_cast<int64_t>(polls));
+	GDEX_EXPECT_EQ(timed_iterations, runnable_legs * 2);
 
 	ds->call(godot::StringName("shutdown_ds"));
 }
@@ -596,7 +781,7 @@ GDEX_TEST_T(codec_benchmark, disabled_gpu_zstd_skips_gpu_leg, TAG_INTEGRATION) {
 
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job_id > 0);
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 120);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 
 	const godot::Dictionary gpu_leg = find_leg(snapshot, "zstd", "gpu");
@@ -662,7 +847,7 @@ GDEX_TEST_T(codec_benchmark, requires_explicit_target_dir_and_rejects_res_outsid
 	explicit_options["codecs"] = single_codec("none");
 	const int64_t job_id = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), explicit_options));
 	GDEX_ASSERT_TRUE(job_id > 0);
-	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 60);
+	const godot::Dictionary snapshot = poll_until_terminal(ds, job_id, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snapshot.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp = snapshot.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(godot::String(fp.get("target_dir", godot::String())) == explicit_dir);
@@ -682,15 +867,13 @@ GDEX_TEST_T(codec_benchmark, reuses_persistent_fixtures_and_cleans_on_request, T
 	const godot::String fixture_dir = probe_dir.path_join("bench_fixtures").path_join("v2");
 	const godot::String gdeflate_path = fixture_dir.path_join("fixture_gdeflate.dstex");
 	godot::ProjectSettings *ps = godot::ProjectSettings::get_singleton();
-	const godot::String abs_probe_dir = ps != nullptr
-			? ps->globalize_path("res://.godot/dsgd/test_reuse_probe")
-			: godot::String("res://.godot/dsgd/test_reuse_probe");
-	const godot::String abs_fixtures_root = abs_probe_dir.path_join("bench_fixtures");
+	const godot::String abs_fixtures_root = ps != nullptr
+			? ps->globalize_path(probe_dir).path_join("bench_fixtures")
+			: probe_dir.path_join("bench_fixtures");
 	const godot::String abs_fixture_dir = abs_fixtures_root.path_join("v2");
-	ctx.add_teardown([abs_fixture_dir, abs_fixtures_root, abs_probe_dir]() {
-		godot::DirAccess::remove_absolute(abs_fixture_dir);
-		godot::DirAccess::remove_absolute(abs_fixtures_root);
-		godot::DirAccess::remove_absolute(abs_probe_dir);
+	remove_benchmark_tree_res(probe_dir);
+	ctx.add_teardown([probe_dir]() {
+		remove_benchmark_tree_res(probe_dir);
 	});
 
 	godot::Dictionary options = base_options(2, 1, false);
@@ -703,7 +886,7 @@ GDEX_TEST_T(codec_benchmark, reuses_persistent_fixtures_and_cleans_on_request, T
 	// Run 1: creates persistent fixtures and leaves them in place.
 	const int64_t job1 = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job1 > 0);
-	const godot::Dictionary snap1 = poll_until_terminal(ds, job1, 120);
+	const godot::Dictionary snap1 = poll_until_terminal(ds, job1, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snap1.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp1 = snap1.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(godot::String(fp1.get("target_dir", godot::String())) == godot::String("res://.godot/dsgd/test_reuse_probe"));
@@ -713,7 +896,7 @@ GDEX_TEST_T(codec_benchmark, reuses_persistent_fixtures_and_cleans_on_request, T
 	// Run 2: reuses existing fixtures without rewriting or settling.
 	const int64_t job2 = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job2 > 0);
-	const godot::Dictionary snap2 = poll_until_terminal(ds, job2, 120);
+	const godot::Dictionary snap2 = poll_until_terminal(ds, job2, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snap2.get("status", godot::String())) == godot::String("done"));
 	const godot::Dictionary fp2 = snap2.get("fingerprint", godot::Dictionary());
 	GDEX_EXPECT_TRUE(static_cast<bool>(fp2.get("fixtures_reused", false)));
@@ -724,7 +907,7 @@ GDEX_TEST_T(codec_benchmark, reuses_persistent_fixtures_and_cleans_on_request, T
 	options["clean_fixtures"] = true;
 	const int64_t job3 = static_cast<int64_t>(ds->call(godot::StringName("start_codec_benchmark"), options));
 	GDEX_ASSERT_TRUE(job3 > 0);
-	const godot::Dictionary snap3 = poll_until_terminal(ds, job3, 120);
+	const godot::Dictionary snap3 = poll_until_terminal(ds, job3, 8000);
 	GDEX_EXPECT_TRUE(godot::String(snap3.get("status", godot::String())) == godot::String("done"));
 	const godot::Array legs3 = snap3.get("legs", godot::Array());
 	bool saw_raw_sf_skipped = false;

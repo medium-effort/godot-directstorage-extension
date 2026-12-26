@@ -104,6 +104,7 @@ var _leg_notes: Dictionary = {}
 var _mono_font: Font = null
 var _job_id: int = 0
 var _running: bool = false
+var _cancel_requested: bool = false
 var _results: Dictionary = {}
 var _file_dialog: EditorFileDialog = null
 var _save_dialog: EditorFileDialog = null
@@ -234,6 +235,7 @@ func _on_run_pressed() -> void:
 	if bool(ctx.call("has_stream_pending")):
 		_status_label.text = "Busy: streaming/prewarm work is in flight. Try again when idle."
 		return
+	_cancel_requested = false
 	var selected_dir := _selected_dir()
 	target_dir_changed.emit(selected_dir)
 	_update_drive_warning()
@@ -247,7 +249,7 @@ func _on_run_pressed() -> void:
 		"include_vram_upload": _include_vram_upload_check.button_pressed,
 	}
 	_clear_results_view()
-	_status_label.text = "Preparing fixtures (first run may pause 2-5 s to settle)..."
+	_status_label.text = "Preparing fixtures (first run settles fresh writes for 2-5 s)..."
 	_step_label.text = "Starting"
 	_progress_bar.value = 0.0
 	# Defer so the status above renders before native fixture setup runs.
@@ -259,7 +261,7 @@ func _begin_job(ctx: Variant, options: Dictionary) -> void:
 		return
 	_job_id = int(ctx.call("start_codec_benchmark", options))
 	if _job_id <= 0:
-		_status_label.text = "Benchmark unavailable or busy (another job or stream work in flight)."
+		_status_label.text = "Benchmark unavailable or busy (in-flight requests, another job, or stream work)."
 		_step_label.text = "Blocked"
 		_set_running_ui(false)
 		return
@@ -290,7 +292,10 @@ func _poll_once() -> void:
 		_finish_ui("Cancelled. Temporary fixtures removed.", "Cancelled")
 	elif status == "running":
 		var current_leg := str(snapshot.get("current_leg", ""))
-		_status_label.text = ("Running: " + current_leg) if not current_leg.is_empty() else "Running..."
+		if _cancel_requested:
+			_status_label.text = "Cancelling (draining in-flight work)..."
+		else:
+			_status_label.text = ("Running: " + current_leg) if not current_leg.is_empty() else "Running..."
 	else:
 		_finish_ui("Benchmark ended unexpectedly (status: " + status + ").", "Error")
 
@@ -322,11 +327,13 @@ func _cancel_native_job() -> void:
 		return
 	var ctx: Variant = _context()
 	if ctx != null:
+		_cancel_requested = true
 		ctx.call("cancel_codec_benchmark", _job_id)
 
 
 func _finish_ui(message: String, step_text: String) -> void:
 	_running = false
+	_cancel_requested = false
 	set_process(false)
 	_status_label.text = message
 	_step_label.text = step_text
