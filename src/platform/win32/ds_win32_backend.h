@@ -645,6 +645,14 @@ public:
 	// submit_async() uses. Caller must restore the flags via teardown/shutdown.
 	// Never bound in _bind_methods().
 	void _debug_mark_queue_slots_submitted_for_testing(int p_queue_index);
+	// Test-only seam: marks one slot of one priority queue as submitted without
+	// DMA, or clears the mark. fence_value stays 0 so completion polling skips
+	// fence retirement. Caller restores false in teardown before destroying the
+	// backend. Never bound in _bind_methods().
+	void _debug_set_queue_slot_submitted_for_testing(int p_queue_index, int p_slot_index, bool p_submitted);
+	// Test-only seam: current active staging slot index, read under batch_mutex.
+	// Never bound in _bind_methods().
+	int _debug_active_batch_slot_for_testing() const;
 	// Test-only seam: attributes a synthetic queue-error record against the given
 	// request twice and returns the rendered text. The queue-error event thread
 	// and the batch claim can both attribute one record, so attribution must be

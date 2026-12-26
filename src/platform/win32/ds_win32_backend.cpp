@@ -7232,6 +7232,30 @@ void Win32Backend::_debug_mark_queue_slots_submitted_for_testing(int p_queue_ind
 #endif
 }
 
+void Win32Backend::_debug_set_queue_slot_submitted_for_testing(int p_queue_index, int p_slot_index, bool p_submitted) {
+#ifdef _WIN32
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT ||
+			p_slot_index < 0 || p_slot_index >= BATCH_SLOT_COUNT) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	queue_at(p_queue_index).batch_slots[p_slot_index].submitted = p_submitted;
+#else
+	(void)p_queue_index;
+	(void)p_slot_index;
+	(void)p_submitted;
+#endif
+}
+
+int Win32Backend::_debug_active_batch_slot_for_testing() const {
+#ifdef _WIN32
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	return active_batch_slot.load();
+#else
+	return 0;
+#endif
+}
+
 PackedStringArray Win32Backend::_debug_staged_request_names_for_testing(int p_queue_index, int p_slot_index) const {
 	PackedStringArray names;
 #ifdef _WIN32

@@ -66,6 +66,46 @@ godot::Ref<godot::DSRequest> make_dummy_request(const char *p_path, uint64_t p_s
     return req;
 }
 
+godot::Ref<godot::DSRequest> make_memory_request_on_path(const char *p_path, uint32_t p_size,
+        godot::DSRequest::DSPriority p_priority) {
+    godot::Ref<godot::DSRequest> req;
+    req.instantiate();
+    req->set_file_path(godot::String(p_path));
+    req->set_offset(0);
+    req->set_size(p_size);
+    req->set_uncompressed_size(p_size);
+    req->set_compression_format(godot::DSRequest::COMPRESSION_NONE);
+    req->set_destination_type(godot::DSRequest::DESTINATION_MEMORY);
+    req->set_priority(p_priority);
+    return req;
+}
+
+bool wait_until_requests_terminal(godot::Win32Backend *p_backend,
+        const std::vector<godot::Ref<godot::DSRequest>> &p_requests, int p_timeout_ms = 2000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(p_timeout_ms);
+    while (true) {
+        p_backend->poll_batch_status();
+        bool all_terminal = true;
+        for (const godot::Ref<godot::DSRequest> &request : p_requests) {
+            if (!request.is_valid()) {
+                continue;
+            }
+            const godot::DSRequest::Status status = request->get_status();
+            if (status != godot::DSRequest::STATUS_COMPLETED && status != godot::DSRequest::STATUS_FAILED) {
+                all_terminal = false;
+                break;
+            }
+        }
+        if (all_terminal) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
 godot::PackedByteArray make_pattern_payload(int64_t p_size) {
     godot::PackedByteArray payload;
     payload.resize(p_size);
@@ -5086,6 +5126,191 @@ GDEX_TEST_T(win32_remediation, sdk_locked_gpu_reinit_warning_and_cache_reset, TA
     const int64_t reset_delta = ds->_get_gpu_decompression_support_cache_reset_count_for_testing() - resets_before;
     GDEX_EXPECT_EQ(reset_delta, epoch_delta);
     GDEX_EXPECT_TRUE(ds->is_gpu_decompression_enabled());
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, enqueue_does_not_strand_requests_across_queues, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    const char *fixture_path = "user://slot_arbitration_fixture.dstex";
+    remove_temp_file(fixture_path);
+    ctx.add_teardown([fixture_path]() { remove_temp_file(fixture_path); });
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+    GDEX_ASSERT_TRUE(write_temp_dstex(fixture_path, 64, 64, 1, 16384));
+    backend->_debug_set_queue_slot_submitted_for_testing(1, 0, true);
+    ctx.add_teardown([backend]() { backend->_debug_set_queue_slot_submitted_for_testing(1, 0, false); });
+    GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_active_batch_slot_for_testing()), static_cast<int64_t>(0));
+
+    godot::Ref<godot::DSRequest> high = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_HIGH);
+    godot::Ref<godot::DSRequest> normal = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_NORMAL);
+    godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_ASSERT_TRUE(backend->enqueue_request(high, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::STAGED));
+    outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_ASSERT_TRUE(backend->enqueue_request(normal, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::STAGED));
+    GDEX_EXPECT_TRUE(backend->submit_async());
+    std::vector<godot::Ref<godot::DSRequest>> requests;
+    requests.push_back(high);
+    requests.push_back(normal);
+    GDEX_EXPECT_TRUE(wait_until_requests_terminal(backend, requests, 2000));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(high->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(normal->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    backend->collect_completed_results();
+    for (int queue_index = 0; queue_index < 6; ++queue_index) {
+        for (int slot_index = 0; slot_index < 2; ++slot_index) {
+            GDEX_EXPECT_TRUE(backend->_debug_staged_request_names_for_testing(queue_index, slot_index).is_empty());
+        }
+    }
+#else
+    (void)ctx;
+    GDEX_SKIP("The batch-slot state seam is compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, submit_async_does_not_abandon_staged_slot, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    const char *fixture_path = "user://slot_submit_async_fixture.dstex";
+    remove_temp_file(fixture_path);
+    ctx.add_teardown([fixture_path]() { remove_temp_file(fixture_path); });
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+    GDEX_ASSERT_TRUE(write_temp_dstex(fixture_path, 64, 64, 1, 16384));
+    backend->_debug_set_queue_slot_submitted_for_testing(1, 0, true);
+    ctx.add_teardown([backend]() { backend->_debug_set_queue_slot_submitted_for_testing(1, 0, false); });
+    GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_active_batch_slot_for_testing()), static_cast<int64_t>(0));
+
+    godot::Ref<godot::DSRequest> high = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_HIGH);
+    godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_ASSERT_TRUE(backend->enqueue_request(high, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::STAGED));
+    GDEX_EXPECT_TRUE(backend->submit_async());
+    std::vector<godot::Ref<godot::DSRequest>> requests;
+    requests.push_back(high);
+    GDEX_EXPECT_TRUE(wait_until_requests_terminal(backend, requests, 2000));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(high->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    backend->collect_completed_results();
+    for (int queue_index = 0; queue_index < 6; ++queue_index) {
+        for (int slot_index = 0; slot_index < 2; ++slot_index) {
+            GDEX_EXPECT_TRUE(backend->_debug_staged_request_names_for_testing(queue_index, slot_index).is_empty());
+        }
+    }
+#else
+    (void)ctx;
+    GDEX_SKIP("The batch-slot state seam is compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, mixed_priority_requests_submit_in_one_batch, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    const char *fixture_path = "user://slot_control_fixture.dstex";
+    remove_temp_file(fixture_path);
+    ctx.add_teardown([fixture_path]() { remove_temp_file(fixture_path); });
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+    GDEX_ASSERT_TRUE(write_temp_dstex(fixture_path, 64, 64, 1, 16384));
+
+    godot::Ref<godot::DSRequest> normal = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_NORMAL);
+    godot::Ref<godot::DSRequest> high = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_HIGH);
+    godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_ASSERT_TRUE(backend->enqueue_request(normal, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::STAGED));
+    outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_ASSERT_TRUE(backend->enqueue_request(high, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::STAGED));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_staged_request_names_for_testing(1, 0).size()), static_cast<int64_t>(1));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_staged_request_names_for_testing(2, 0).size()), static_cast<int64_t>(1));
+    GDEX_EXPECT_TRUE(backend->submit_async());
+    std::vector<godot::Ref<godot::DSRequest>> requests;
+    requests.push_back(normal);
+    requests.push_back(high);
+    GDEX_EXPECT_TRUE(wait_until_requests_terminal(backend, requests, 2000));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(normal->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(high->get_status()), static_cast<int64_t>(godot::DSRequest::STATUS_COMPLETED));
+    backend->collect_completed_results();
+    for (int queue_index = 0; queue_index < 6; ++queue_index) {
+        for (int slot_index = 0; slot_index < 2; ++slot_index) {
+            GDEX_EXPECT_TRUE(backend->_debug_staged_request_names_for_testing(queue_index, slot_index).is_empty());
+        }
+    }
+#else
+    (void)ctx;
+    GDEX_SKIP("The batch-slot state seam is compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}
+
+GDEX_TEST_T(win32_remediation, enqueue_reports_transient_when_no_slot_is_globally_free, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    const char *fixture_path = "user://slot_contention_fixture.dstex";
+    remove_temp_file(fixture_path);
+    ctx.add_teardown([fixture_path]() { remove_temp_file(fixture_path); });
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() { memdelete(backend); });
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+    GDEX_ASSERT_TRUE(write_temp_dstex(fixture_path, 64, 64, 1, 16384));
+    backend->_debug_set_queue_slot_submitted_for_testing(1, 0, true);
+    backend->_debug_set_queue_slot_submitted_for_testing(2, 1, true);
+    ctx.add_teardown([backend]() {
+        backend->_debug_set_queue_slot_submitted_for_testing(1, 0, false);
+        backend->_debug_set_queue_slot_submitted_for_testing(2, 1, false);
+    });
+    GDEX_EXPECT_FALSE(backend->has_free_batch_slot());
+
+    godot::Ref<godot::DSRequest> normal = make_memory_request_on_path(fixture_path, 1024, godot::DSRequest::PRIORITY_NORMAL);
+    godot::PlatformBackend::EnqueueOutcome outcome = godot::PlatformBackend::EnqueueOutcome::TERMINAL;
+    GDEX_EXPECT_FALSE(backend->enqueue_request(normal, &outcome));
+    GDEX_EXPECT_EQ(static_cast<int64_t>(outcome), static_cast<int64_t>(godot::PlatformBackend::EnqueueOutcome::TRANSIENT));
+    for (int queue_index = 0; queue_index < 6; ++queue_index) {
+        for (int slot_index = 0; slot_index < 2; ++slot_index) {
+            GDEX_EXPECT_TRUE(backend->_debug_staged_request_names_for_testing(queue_index, slot_index).is_empty());
+        }
+    }
+#else
+    (void)ctx;
+    GDEX_SKIP("The batch-slot state seam is compiled out of release builds.");
 #endif
 #else
     (void)ctx;
