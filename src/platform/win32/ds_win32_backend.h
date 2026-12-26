@@ -391,6 +391,13 @@ private:
 	bool poll_batch_status(QueueState &p_queue, BatchSlot &p_slot, int p_slot_index, uint64_t p_fence_value, BatchReport &r_report);
 	void complete_batch_slot(QueueState &p_queue, BatchSlot &p_slot, const BatchMetadata &p_batch, BatchReport &r_report);
 	bool has_in_flight_batches_locked() const;
+	// Caller holds batch_mutex. True when no active queue has this slot index
+	// submitted, closing, or completion-ready, so the index is usable as the
+	// next staging slot for every queue.
+	bool slot_is_staging_available_locked(int p_slot_index) const;
+	// Caller holds batch_mutex. True when any active queue holds staged,
+	// unsubmitted requests in this slot index.
+	bool slot_has_staged_requests_locked(int p_slot_index) const;
 	void update_profiler_queue_depth_locked();
 	// Container helpers own this instance's state only; they are members so one
 	// backend can never read or clear another's bookkeeping.

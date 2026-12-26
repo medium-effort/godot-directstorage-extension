@@ -1541,6 +1541,29 @@ bool Win32Backend::has_in_flight_batches_locked() const {
 	}
 	return false;
 }
+
+bool Win32Backend::slot_is_staging_available_locked(int p_slot_index) const {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+		const BatchSlot &slot = queue_at(queue_index).batch_slots[p_slot_index];
+		if (slot.submitted || slot.closing || slot.completion_ready) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool Win32Backend::slot_has_staged_requests_locked(int p_slot_index) const {
+	for (int queue_index = 0; queue_index < active_queue_count; queue_index++) {
+		const BatchSlot &slot = queue_at(queue_index).batch_slots[p_slot_index];
+		if (slot.submitted || slot.closing || slot.completion_ready) {
+			continue;
+		}
+		if (!slot.requests.is_empty() || !slot.dstorage_requests.empty() || !slot.request_names.empty()) {
+			return true;
+		}
+	}
+	return false;
+}
 #endif
 
 #ifdef _WIN32
@@ -5503,26 +5526,41 @@ bool Win32Backend::enqueue_request(Ref<DSRequest> p_request, PlatformBackend::En
 		return reject(p_request, "Win32Backend synchronous batch submission is in progress.", EnqueueOutcome::TRANSIENT);
 	}
 	int current_slot = active_batch_slot.load();
-	BatchSlot *slot_ptr = &queue.batch_slots[current_slot];
-	if (!slot_ptr->submitted && !slot_ptr->closing && slot_ptr->completion_ready) {
-		close_slot_files(*slot_ptr);
-		clear_completed_slot_locked(*slot_ptr);
-		slot_ptr->completion_ready = false;
-	} else if (slot_ptr->submitted || slot_ptr->closing) {
-		int alternate_slot = 1 - current_slot;
-		BatchSlot &alt_slot = queue.batch_slots[alternate_slot];
-		if (!alt_slot.submitted && !alt_slot.closing && alt_slot.completion_ready) {
-			close_slot_files(alt_slot);
-			clear_completed_slot_locked(alt_slot);
-			alt_slot.completion_ready = false;
-		}
-		if (!alt_slot.submitted && !alt_slot.closing && !alt_slot.completion_ready) {
-			active_batch_slot.store(alternate_slot);
-			current_slot = alternate_slot;
-			slot_ptr = &queue.batch_slots[current_slot];
-		}
+	// Preserve target-queue completion reclaim so an already-harvestable slot
+	// can be reused without waiting for a separate collect call. Other queues'
+	// completion_ready flags are left for collection, which scans both slot
+	// indices and must still report their batches.
+	BatchSlot &current_target = queue.batch_slots[current_slot];
+	if (!current_target.submitted && !current_target.closing && current_target.completion_ready) {
+		close_slot_files(current_target);
+		clear_completed_slot_locked(current_target);
+		current_target.completion_ready = false;
 	}
-	BatchSlot &slot = *slot_ptr;
+	if (!slot_is_staging_available_locked(current_slot)) {
+		// Never move the active slot away from staged work: both submit paths
+		// submit only the active slot index across every queue.
+		if (slot_has_staged_requests_locked(current_slot)) {
+			return reject(p_request,
+					"Win32Backend batch slot is in use on another priority queue; flush or collect the staged batch before enqueueing more requests.",
+					EnqueueOutcome::TRANSIENT);
+		}
+		const int alternate_slot = 1 - current_slot;
+		BatchSlot &alternate_target = queue.batch_slots[alternate_slot];
+		if (!alternate_target.submitted && !alternate_target.closing && alternate_target.completion_ready) {
+			close_slot_files(alternate_target);
+			clear_completed_slot_locked(alternate_target);
+			alternate_target.completion_ready = false;
+		}
+		if (!slot_is_staging_available_locked(alternate_slot) ||
+				slot_has_staged_requests_locked(alternate_slot)) {
+			return reject(p_request,
+					"Win32Backend batch slot is not available; wait for the in-flight batch or collect completed results before enqueueing more requests.",
+					EnqueueOutcome::TRANSIENT);
+		}
+		active_batch_slot.store(alternate_slot);
+		current_slot = alternate_slot;
+	}
+	BatchSlot &slot = queue.batch_slots[current_slot];
 	if (slot.submitted || slot.closing || slot.completion_ready) {
 		return reject(p_request, "Win32Backend batch slot is not available; collect completed results before enqueueing more requests.", EnqueueOutcome::TRANSIENT);
 	}
@@ -6212,13 +6250,14 @@ bool Win32Backend::submit_async() {
 				target_busy = target_busy || target.submitted || target.closing || target.completion_ready;
 			}
 			if (target_busy) {
-				const int alternate = 1 - submit_slot_index;
-				bool alternate_free = true;
-				for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
-					const BatchSlot &slot = queue.batch_slots[alternate];
-					alternate_free = alternate_free && !slot.submitted && !slot.closing && !slot.completion_ready;
+				// Never switch away from staged work: only the active slot index
+				// is submitted across all queues.
+				if (slot_has_staged_requests_locked(submit_slot_index)) {
+					return false;
 				}
-				if (alternate_free) {
+				const int alternate = 1 - submit_slot_index;
+				if (slot_is_staging_available_locked(alternate) &&
+						!slot_has_staged_requests_locked(alternate)) {
 					submit_slot_index = alternate;
 					active_batch_slot.store(alternate);
 				}
@@ -6469,40 +6508,30 @@ void Win32Backend::submit_batch() {
 		}
 		sync_batch_in_flight.store(true);
 		submit_slot_index = active_batch_slot.load();
-		auto slot_is_available = [this](int p_slot_index) {
-			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { const QueueState &queue = queue_at(queue_index);
-				const BatchSlot &slot = queue.batch_slots[p_slot_index];
-				if (slot.submitted || slot.completion_ready) {
-					return false;
-				}
-			}
-			return true;
-		};
 		auto reclaim_slot_if_completed = [this](int p_slot_index) {
 			for (int queue_index = 0; queue_index < active_queue_count; queue_index++) { QueueState &queue = queue_at(queue_index);
 				BatchSlot &slot = queue.batch_slots[p_slot_index];
 				if (!slot.submitted && slot.completion_ready) {
 					close_slot_files(slot);
-					slot.requests.clear();
-					slot.request_names.clear();
-					slot.request_name_map.clear();
-					slot.fence_value = 0;
-					slot.completed_count = 0;
-					slot.error_code = 0;
-					slot.error_message = String();
+					clear_completed_slot_locked(slot);
 					slot.completion_ready = false;
 				}
 			}
 		};
 		reclaim_slot_if_completed(submit_slot_index);
-		if (!slot_is_available(submit_slot_index)) {
-			reclaim_slot_if_completed(1 - submit_slot_index);
-			if (slot_is_available(1 - submit_slot_index)) {
-				submit_slot_index = 1 - submit_slot_index;
-				active_batch_slot.store(submit_slot_index);
+		if (!slot_is_staging_available_locked(submit_slot_index)) {
+			// Keep staged work in the active slot; only relocate when the active
+			// slot holds none and the alternate is globally free and empty.
+			if (!slot_has_staged_requests_locked(submit_slot_index)) {
+				reclaim_slot_if_completed(1 - submit_slot_index);
+				if (slot_is_staging_available_locked(1 - submit_slot_index) &&
+						!slot_has_staged_requests_locked(1 - submit_slot_index)) {
+					submit_slot_index = 1 - submit_slot_index;
+					active_batch_slot.store(submit_slot_index);
+				}
 			}
 		}
-		if (!slot_is_available(submit_slot_index)) {
+		if (!slot_is_staging_available_locked(submit_slot_index)) {
 			sync_batch_in_flight.store(false);
 			UtilityFunctions::push_error("[DirectStorage] No batch slot is available for synchronous submission.");
 			stop_signal.notify_all();
