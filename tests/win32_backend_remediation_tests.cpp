@@ -5318,3 +5318,166 @@ GDEX_TEST_T(win32_remediation, enqueue_reports_transient_when_no_slot_is_globall
 #endif
 }
 
+GDEX_TEST_T(win32_remediation, timeout_zombie_moves_request_names_off_slot, TAG_INTEGRATION) {
+#ifdef _WIN32
+#if defined(DEBUG_ENABLED) || defined(DEV_ENABLED)
+    godot::RenderingServer *rs = godot::RenderingServer::get_singleton();
+    godot::RenderingDevice *rd = rs ? rs->get_rendering_device() : nullptr;
+    if (rd == nullptr) {
+        GDEX_SKIP("RenderingDevice unavailable (run windowed with --rendering-driver d3d12)");
+    }
+    godot::Win32Backend *backend = memnew(godot::Win32Backend);
+    ctx.add_teardown([backend]() {
+        memdelete(backend); // shutdown() drains anything still in flight
+        remove_temp_file("user://zombie_name_lifetime.dstex");
+    });
+
+    if (!backend->is_available()) {
+        GDEX_SKIP("DirectStorage runtime absent on this machine.");
+    }
+    if (!backend->initialize()) {
+        GDEX_SKIP("Win32Backend initialize() failed on this machine.");
+    }
+
+    const godot::String fixture("user://zombie_name_lifetime.dstex");
+    remove_temp_file("user://zombie_name_lifetime.dstex");
+    GDEX_ASSERT_TRUE(write_gpu_texture_fixture(fixture));
+
+    bool proven = false;
+    for (int attempt = 0; attempt < 3 && !proven; ++attempt) {
+        godot::Ref<godot::DSRequest> request;
+        GDEX_ASSERT_TRUE(build_gpu_texture_request(fixture, 5401, request));
+        const godot::RID rid = create_destination_texture(rd, static_cast<int>(request->get_subresource_count()));
+        GDEX_ASSERT_TRUE(rid.is_valid());
+        request->set_destination_resource(rid);
+
+        GDEX_ASSERT_TRUE(backend->enqueue_request(request));
+        int staged_queue = -1;
+        int staged_slot = -1;
+        godot::PackedStringArray names_before;
+        for (int q = 0; q < 6 && staged_queue < 0; ++q) {
+            for (int s = 0; s < 2; ++s) {
+                godot::PackedStringArray names = backend->_debug_staged_request_names_for_testing(q, s);
+                if (!names.is_empty()) {
+                    staged_queue = q;
+                    staged_slot = s;
+                    names_before = names;
+                    break;
+                }
+            }
+        }
+        GDEX_ASSERT_TRUE(staged_queue >= 0 && staged_slot >= 0);
+
+        // A1 healthy pre-transition control.
+        GDEX_EXPECT_EQ(static_cast<int64_t>(names_before.size()), static_cast<int64_t>(1));
+        const uint64_t name_ptr_before = backend->_debug_staged_request_name_pointer_for_testing(staged_queue, staged_slot);
+        GDEX_EXPECT_TRUE(name_ptr_before != 0);
+        GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_staged_request_name_map_size_for_testing(staged_queue, staged_slot)),
+                static_cast<int64_t>(1));
+
+        backend->submit_async();
+        const uint64_t fence = backend->get_completion_fence();
+        if (fence == 0 || !backend->is_resource_in_flight(rid)) {
+            if (rd->texture_is_valid(rid)) {
+                rd->free_rid(rid);
+            }
+            continue;
+        }
+        backend->_debug_zombify_active_batch_for_testing();
+        if (!backend->is_resource_in_flight(rid)) {
+            backend->poll_batch_status();
+            if (rd->texture_is_valid(rid)) {
+                rd->free_rid(rid);
+            }
+            continue;
+        }
+
+        // A2 slot names cleared by the timeout transition.
+        GDEX_EXPECT_TRUE(backend->_debug_staged_request_names_for_testing(staged_queue, staged_slot).is_empty());
+        // A3 slot request_name_map cleared by the timeout transition.
+        GDEX_EXPECT_EQ(static_cast<int64_t>(backend->_debug_staged_request_name_map_size_for_testing(staged_queue, staged_slot)),
+                static_cast<int64_t>(0));
+        // A4 zombie carries the same name strings and the same c_str() pointers.
+        const int zombie_count = backend->_debug_zombie_slot_count_for_testing();
+        GDEX_EXPECT_EQ(static_cast<int64_t>(zombie_count), static_cast<int64_t>(1));
+        godot::PackedStringArray zombie_names;
+        if (zombie_count > 0) {
+            zombie_names = backend->_debug_zombie_request_names_for_testing(zombie_count - 1);
+        }
+        GDEX_EXPECT_EQ(static_cast<int64_t>(zombie_names.size()), static_cast<int64_t>(1));
+        if (zombie_names.size() == 1) {
+            GDEX_EXPECT_TRUE(zombie_names[0] == names_before[0]);
+        }
+        if (zombie_count > 0) {
+            GDEX_EXPECT_EQ(backend->_debug_zombie_request_name_pointer_for_testing(zombie_count - 1), name_ptr_before);
+        }
+
+        // A5 retirement releases the zombie and its names after the fence retires.
+        backend->wait_for_completion(fence, 5000);
+        GDEX_EXPECT_TRUE(wait_until_released(backend, rid));
+        int zombie_after = 0;
+        for (int i = 0; i < 100; ++i) {
+            backend->poll_batch_status();
+            zombie_after = backend->_debug_zombie_slot_count_for_testing();
+            if (zombie_after == 0) {
+                break;
+            }
+            godot::OS::get_singleton()->delay_usec(5000);
+        }
+        GDEX_EXPECT_EQ(static_cast<int64_t>(zombie_after), static_cast<int64_t>(0));
+        GDEX_EXPECT_TRUE(backend->_debug_zombie_request_names_for_testing(0).is_empty());
+
+        // A6 reused slot binds only the new batch's name.
+        godot::Ref<godot::DSRequest> second;
+        GDEX_ASSERT_TRUE(build_gpu_texture_request(fixture, 5402, second));
+        const godot::RID rid2 = create_destination_texture(rd, static_cast<int>(second->get_subresource_count()));
+        GDEX_ASSERT_TRUE(rid2.is_valid());
+        second->set_destination_resource(rid2);
+        if (rd->texture_is_valid(rid)) {
+            rd->free_rid(rid);
+        }
+        GDEX_ASSERT_TRUE(backend->enqueue_request(second));
+        int total_names = 0;
+        int total_maps = 0;
+        godot::String second_name;
+        for (int q = 0; q < 6; ++q) {
+            for (int s = 0; s < 2; ++s) {
+                godot::PackedStringArray names = backend->_debug_staged_request_names_for_testing(q, s);
+                total_names += names.size();
+                total_maps += backend->_debug_staged_request_name_map_size_for_testing(q, s);
+                if (!names.is_empty()) {
+                    second_name = names[names.size() - 1];
+                }
+            }
+        }
+        GDEX_EXPECT_EQ(static_cast<int64_t>(total_names), static_cast<int64_t>(1));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(total_maps), static_cast<int64_t>(1));
+        GDEX_EXPECT_TRUE(second_name != names_before[0]);
+
+        // A7 cancelling the new request returns every slot to clean.
+        backend->cancel_requests_with_tag(5402);
+        total_names = 0;
+        total_maps = 0;
+        for (int q = 0; q < 6; ++q) {
+            for (int s = 0; s < 2; ++s) {
+                total_names += backend->_debug_staged_request_names_for_testing(q, s).size();
+                total_maps += backend->_debug_staged_request_name_map_size_for_testing(q, s);
+            }
+        }
+        GDEX_EXPECT_EQ(static_cast<int64_t>(total_names), static_cast<int64_t>(0));
+        GDEX_EXPECT_EQ(static_cast<int64_t>(total_maps), static_cast<int64_t>(0));
+        if (rd->texture_is_valid(rid2)) {
+            rd->free_rid(rid2);
+        }
+        proven = true;
+    }
+    GDEX_ASSERT_TRUE(proven);
+#else
+    (void)ctx;
+    GDEX_SKIP("The zombie seam is compiled out of release builds.");
+#endif
+#else
+    (void)ctx;
+    GDEX_SKIP("Win32Backend sources are excluded from the test build on non-Windows.");
+#endif
+}

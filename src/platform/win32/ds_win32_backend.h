@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -247,6 +248,14 @@ private:
 		uint64_t fence_value = 0;
 		Vector<Ref<DSRequest>> requests;
 		Vector<IDStorageFile *> files;
+		// Request names handed to DirectStorage as DSTORAGE_REQUEST::Name.
+		// DirectStorage retains every Name pointer until the request completes
+		// (thirdparty/directstorage/include/dstorage.h:638-641), so the strings
+		// travel with the zombie until its completion fence retires. Held by
+		// shared_ptr so copying or moving a ZombieBatchSlot record (zombie_slots
+		// push_back and reallocation) never relocates the std::string objects or
+		// their c_str() pointers.
+		std::shared_ptr<std::vector<std::string>> request_names;
 		// Path -> handle for the references this zombie owns; released only
 		// after the hardware fence retires (same rule as resource guards).
 		std::unordered_map<std::wstring, IDStorageFile *> file_cache;
@@ -415,6 +424,14 @@ private:
 	// already been harvested/aborted. Caller holds batch_mutex and has already
 	// released resource guards and closed the slot's file handles.
 	static void clear_completed_slot_locked(BatchSlot &r_slot);
+	// Moves a slot's in-flight DMA state into zombie_slots with its fence value
+	// intact and resets the slot for reuse. Carries the staged request names (the
+	// strings DirectStorage retains as DSTORAGE_REQUEST::Name) into the zombie and
+	// clears request_names and request_name_map on the slot, so a recycled slot
+	// never binds a previous batch's names to its next batch. Caller holds
+	// batch_mutex; the caller has already marked/failed requests as its path
+	// requires.
+	void move_slot_to_zombie_locked(int p_queue_index, BatchSlot &p_slot, int p_error_code, const String &p_error_message);
 	void clear_persistent_files();
 	IDStorageFile *resolve_source_file(const std::wstring &p_wpath, String &r_error);
 	void release_source_file(const std::wstring &p_wpath, IDStorageFile *p_file);
@@ -647,6 +664,14 @@ public:
 	// order. Lets a test inject a record that names a real staged request without
 	// reaching into the slot's containers. Never bound in _bind_methods().
 	PackedStringArray _debug_staged_request_names_for_testing(int p_queue_index, int p_slot_index) const;
+	// Test-only seams: per-slot and zombie observation of the request-name
+	// lifetime contract. request_names elements hold the c_str() pointers handed
+	// to DirectStorage as DSTORAGE_REQUEST::Name. Never bound in _bind_methods().
+	int _debug_staged_request_name_map_size_for_testing(int p_queue_index, int p_slot_index) const;
+	uint64_t _debug_staged_request_name_pointer_for_testing(int p_queue_index, int p_slot_index) const;
+	int _debug_zombie_slot_count_for_testing() const;
+	PackedStringArray _debug_zombie_request_names_for_testing(int p_zombie_index) const;
+	uint64_t _debug_zombie_request_name_pointer_for_testing(int p_zombie_index) const;
 	// Test-only seam: marks both slots of one queue as submitted without real
 	// DMA, so has_free_batch_slot() can be tested against the same quantifier
 	// submit_async() uses. Caller must restore the flags via teardown/shutdown.

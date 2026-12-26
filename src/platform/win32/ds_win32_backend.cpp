@@ -2401,6 +2401,32 @@ void Win32Backend::clear_completed_slot_locked(BatchSlot &r_slot) {
 	r_slot.error_message = String();
 }
 
+void Win32Backend::move_slot_to_zombie_locked(int p_queue_index, BatchSlot &p_slot, int p_error_code, const String &p_error_message) {
+	ZombieBatchSlot zombie;
+	zombie.queue_index = p_queue_index;
+	zombie.fence_value = p_slot.fence_value;
+	zombie.requests = p_slot.requests;
+	zombie.files = p_slot.files;
+	zombie.file_cache = p_slot.file_cache;
+	zombie.request_names = std::make_shared<std::vector<std::string>>(std::move(p_slot.request_names));
+	zombie_slots.push_back(zombie);
+
+	p_slot.requests.clear();
+	p_slot.request_names.clear();
+	p_slot.request_name_map.clear();
+	p_slot.dstorage_requests.clear();
+	p_slot.files.clear();
+	p_slot.file_cache.clear();
+	p_slot.fence_value = 0;
+	p_slot.completed_count = 0;
+	p_slot.error_code = p_error_code;
+	p_slot.error_message = p_error_message;
+	p_slot.closing = false;
+	p_slot.submitted = false;
+	p_slot.completion_ready = false;
+	p_slot.is_sync_submission = false;
+}
+
 void Win32Backend::close_slot_files(BatchSlot &p_slot) {
 	for (std::unordered_map<std::wstring, IDStorageFile *>::iterator it = p_slot.file_cache.begin(); it != p_slot.file_cache.end(); ++it) {
 		release_source_file(it->first, it->second);
@@ -6706,32 +6732,12 @@ void Win32Backend::submit_batch() {
 							queue_at(q_idx).queue->CancelRequestsWithTag(UINT64_MAX, tag);
 						}
 					}
-					ZombieBatchSlot zombie;
-					zombie.queue_index = q_idx;
-					zombie.fence_value = slot.fence_value;
-					zombie.requests = slot.requests;
-					zombie.files = slot.files;
-					zombie.file_cache = slot.file_cache;
-					zombie_slots.push_back(zombie);
-
-					slot.requests.clear();
-					slot.files.clear();
-					slot.file_cache.clear();
-					slot.fence_value = 0;
-					slot.completed_count = 0;
-					slot.error_code = -1;
-					slot.error_message = "Batch submission timed out.";
-					slot.closing = false;
-					slot.submitted = false;
-					slot.completion_ready = false;
+					move_slot_to_zombie_locked(q_idx, slot, -1, "Batch submission timed out.");
 				} else {
 					close_slot_files(slot);
-					slot.requests.clear();
-					slot.fence_value = 0;
-					slot.completed_count = 0;
-					slot.error_code = 0;
-					slot.error_message = String();
+					clear_completed_slot_locked(slot);
 					slot.closing = false;
+					slot.submitted = false;
 					slot.completion_ready = false;
 				}
 			}
@@ -6902,25 +6908,7 @@ void Win32Backend::_debug_zombify_active_batch_for_testing() {
 					++it;
 				}
 			}
-			ZombieBatchSlot zombie;
-			zombie.queue_index = queue_index;
-			zombie.fence_value = slot.fence_value;
-			zombie.requests = slot.requests;
-			zombie.files = slot.files;
-			zombie.file_cache = slot.file_cache;
-			zombie_slots.push_back(zombie);
-
-			slot.is_sync_submission = false;
-			slot.requests.clear();
-			slot.files.clear();
-			slot.file_cache.clear();
-			slot.fence_value = 0;
-			slot.completed_count = 0;
-			slot.error_code = -1;
-			slot.error_message = "Batch submission timed out.";
-			slot.closing = false;
-			slot.submitted = false;
-			slot.completion_ready = false;
+			move_slot_to_zombie_locked(queue_index, slot, -1, "Batch submission timed out.");
 		}
 	}
 	batch_in_flight.store(has_in_flight_batches_locked());
@@ -7304,6 +7292,81 @@ PackedStringArray Win32Backend::_debug_staged_request_names_for_testing(int p_qu
 	(void)p_slot_index;
 #endif
 	return names;
+}
+
+int Win32Backend::_debug_staged_request_name_map_size_for_testing(int p_queue_index, int p_slot_index) const {
+#ifdef _WIN32
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT || p_slot_index < 0 || p_slot_index >= BATCH_SLOT_COUNT) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	return static_cast<int>(queue_at(p_queue_index).batch_slots[p_slot_index].request_name_map.size());
+#else
+	(void)p_queue_index;
+	(void)p_slot_index;
+	return 0;
+#endif
+}
+
+uint64_t Win32Backend::_debug_staged_request_name_pointer_for_testing(int p_queue_index, int p_slot_index) const {
+#ifdef _WIN32
+	if (p_queue_index < 0 || p_queue_index >= ALL_QUEUE_COUNT || p_slot_index < 0 || p_slot_index >= BATCH_SLOT_COUNT) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	const std::vector<std::string> &staged = queue_at(p_queue_index).batch_slots[p_slot_index].request_names;
+	return staged.empty() ? 0 : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(staged.front().c_str()));
+#else
+	(void)p_queue_index;
+	(void)p_slot_index;
+	return 0;
+#endif
+}
+
+int Win32Backend::_debug_zombie_slot_count_for_testing() const {
+#ifdef _WIN32
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	return static_cast<int>(zombie_slots.size());
+#else
+	return 0;
+#endif
+}
+
+PackedStringArray Win32Backend::_debug_zombie_request_names_for_testing(int p_zombie_index) const {
+	PackedStringArray names;
+#ifdef _WIN32
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	if (p_zombie_index < 0 || p_zombie_index >= static_cast<int>(zombie_slots.size())) {
+		return names;
+	}
+	const std::shared_ptr<std::vector<std::string>> &zombie_names = zombie_slots[p_zombie_index].request_names;
+	if (!zombie_names) {
+		return names;
+	}
+	for (size_t i = 0; i < zombie_names->size(); i++) {
+		names.push_back(String((*zombie_names)[i].c_str()));
+	}
+#else
+	(void)p_zombie_index;
+#endif
+	return names;
+}
+
+uint64_t Win32Backend::_debug_zombie_request_name_pointer_for_testing(int p_zombie_index) const {
+#ifdef _WIN32
+	std::lock_guard<std::mutex> lock(batch_mutex);
+	if (p_zombie_index < 0 || p_zombie_index >= static_cast<int>(zombie_slots.size())) {
+		return 0;
+	}
+	const std::shared_ptr<std::vector<std::string>> &zombie_names = zombie_slots[p_zombie_index].request_names;
+	if (!zombie_names || zombie_names->empty()) {
+		return 0;
+	}
+	return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(zombie_names->front().c_str()));
+#else
+	(void)p_zombie_index;
+	return 0;
+#endif
 }
 
 void Win32Backend::_debug_seed_instance_state_for_testing() {
