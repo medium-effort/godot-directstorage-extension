@@ -813,6 +813,11 @@ int DSContext::resolve_codec_route_for_payload(int p_compression_format, bool p_
 	if (codec_route_slot_for_format(p_compression_format) < 0) {
 		return CODEC_ROUTE_DEFAULT;
 	}
+	// Session-wide destination preference is a hard gate above any explicit
+	// codec route or per-call payload gate, matching get_effective_codec_route().
+	if (!get_prefer_gpu()) {
+		return CODEC_ROUTE_CPU;
+	}
 	const int route = get_codec_route(p_compression_format);
 	if (route == CODEC_ROUTE_CPU) {
 		return CODEC_ROUTE_CPU;

@@ -730,10 +730,12 @@ static func load_texture_async(path: String) -> Texture:
 ## scene path resolves its dependencies separately, so a large batch re-opens
 ## the archive once per scene.
 ##
-## [param prefer_gpu] overrides [method get_debug_prefer_gpu]: leave it
+## [param prefer_gpu] forwards the destination preference: leave it
 ## [code]null[/code] to inherit the global setting, or pass [code]false[/code]
 ## on UMA or low-VRAM targets to stream into system RAM [ImageTexture]s instead
-## of VRAM [Texture2DRD]s.
+## of VRAM [Texture2DRD]s. A session-wide [method set_prefer_gpu] of
+## [code]false[/code] is a hard gate; an explicit [code]true[/code] cannot
+## re-enable GPU prewarm while the session preference is false.
 ##
 ## Returns a [DSPrewarmTask]. An empty, fully cached, unresolvable, or
 ## unavailable batch completes synchronously, so check

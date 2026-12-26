@@ -611,7 +611,8 @@ public:
 	// codec (initialized D3D12 backend plus per-codec GPU gate).
 	bool is_gpu_route_available_for(int p_compression_format) const;
 	// C++ helper for prewarm/loader: resolves tier-aware default and explicit
-	// overrides. Returns GPU when explicitly routed to GPU and allowed,
+	// overrides. Returns CPU whenever the session prefer_gpu flag is false.
+	// Otherwise returns GPU when explicitly routed to GPU and allowed,
 	// CPU when routed/blocked/defaulted to CPU, and DEFAULT when default
 	// behavior should proceed with caller-specific gates (auto-tune/loader).
 	int resolve_codec_route_for_payload(int p_compression_format, bool p_context_allows_gpu) const;

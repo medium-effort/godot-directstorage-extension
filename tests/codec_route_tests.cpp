@@ -878,3 +878,88 @@ GDEX_TEST_T(codec_route, prewarm_explicit_gpu_overrides_integrated_autotune, TAG
 	GDEX_EXPECT_TRUE(explicit_rd.is_valid());
 #endif
 }
+
+GDEX_TEST_T(codec_route, prewarm_gpu_async_respects_context_prefer_gpu, TAG_INTEGRATION) {
+	godot::DSContext *ds = godot::DSContext::get_singleton();
+	if (ds == nullptr) {
+		GDEX_SKIP("DSContext singleton unavailable.");
+	}
+	if (!ds->is_initialized() && !ds->initialize_ds()) {
+		GDEX_SKIP("DSContext backend unavailable (initialize_ds failed).");
+	}
+	if (!has_live_d3d12_render_device() || !godot::DSPreloader::is_gpu_prewarm_available()) {
+		GDEX_SKIP("prefer_gpu prewarm route case requires a live D3D12 RenderingDevice and GPU prewarm.");
+	}
+	if (!ds->is_gpu_route_available_for(godot::DSRequest::COMPRESSION_GDEFLATE)) {
+		GDEX_SKIP("GDeflate GPU route unavailable on this host.");
+	}
+	const bool prev_prefer = ds->get_prefer_gpu();
+	const bool prev_disable = ds->get_disable_gpu_decompression();
+	const bool was_initialized = ds->is_initialized();
+	godot::DSTextureCache *cache = memnew(godot::DSTextureCache);
+	GDEX_ASSERT_TRUE(cache != nullptr);
+	cache->set_enabled(true);
+	cache->clear();
+	godot::DSPreloader::shutdown();
+	const char *gdeflate_path = "user://gdextest_codec_route_prefer_gpu_prewarm.dstex";
+	ctx.add_teardown([ds, cache, prev_prefer, prev_disable, gdeflate_path, was_initialized]() {
+		ds->clear_codec_routes();
+		ds->set_prefer_gpu(prev_prefer);
+		ds->set_disable_gpu_decompression(prev_disable);
+		godot::DSPreloader::shutdown();
+		cache->clear();
+		memdelete(cache);
+		if (ds->is_initialized()) {
+			ds->shutdown_ds();
+		}
+		remove_user_file(gdeflate_path);
+		if (was_initialized) {
+			(void)ds->initialize_ds();
+		}
+	});
+	ds->clear_codec_routes();
+	ds->set_prefer_gpu(true);
+	ds->set_disable_gpu_decompression(false);
+	if (!write_gdeflate_dstex(godot::String(gdeflate_path))) {
+		GDEX_ABORT_TEST("prefer_gpu prewarm fixture write failed");
+	}
+	GDEX_EXPECT_EQ(static_cast<int64_t>(ds->set_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE, godot::DSContext::CODEC_ROUTE_GPU)), static_cast<int64_t>(godot::OK));
+	godot::PackedStringArray paths;
+	paths.push_back(godot::String(gdeflate_path));
+
+	// Control: session preference true with an explicit GPU route builds a
+	// GPU-resident texture from this fixture.
+	uint64_t active_tag = cache->prewarm_gpu_async(paths, 16, true, 0);
+	GDEX_ASSERT_TRUE(active_tag != 0);
+	ctx.add_teardown([ds, active_tag]() { ds->cancel_prewarm(active_tag); });
+	if (!drive_prewarm_to_settled(ds, cache, active_tag, 20000)) {
+		GDEX_FAIL("prefer_gpu control prewarm did not settle.");
+	}
+	godot::Ref<godot::Texture2D> control = cache->get_cached(godot::String(gdeflate_path),
+			godot::DSTextureCache::CACHE_MODE_REUSE);
+	GDEX_ASSERT_TRUE(control.is_valid());
+	godot::Ref<godot::Texture2DRD> control_rd = control;
+	GDEX_EXPECT_TRUE(control_rd.is_valid());
+	GDEX_EXPECT_EQ(ds->get_effective_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE), static_cast<int>(godot::DSContext::CODEC_ROUTE_GPU));
+
+	// Session preference false is a hard gate over the explicit GPU route and
+	// over the caller's prefer_gpu=true default.
+	godot::DSPreloader::shutdown();
+	cache->clear();
+	ds->set_prefer_gpu(false);
+	GDEX_EXPECT_EQ(ds->get_effective_codec_route(godot::DSRequest::COMPRESSION_GDEFLATE), static_cast<int>(godot::DSContext::CODEC_ROUTE_CPU));
+	GDEX_EXPECT_EQ(ds->resolve_codec_route_for_payload(godot::DSRequest::COMPRESSION_GDEFLATE, true), static_cast<int>(godot::DSContext::CODEC_ROUTE_CPU));
+	active_tag = cache->prewarm_gpu_async(paths, 16, true, 0);
+	GDEX_ASSERT_TRUE(active_tag != 0);
+	ctx.add_teardown([ds, active_tag]() { ds->cancel_prewarm(active_tag); });
+	if (!drive_prewarm_to_settled(ds, cache, active_tag, 20000)) {
+		GDEX_FAIL("prefer_gpu-disabled prewarm did not settle.");
+	}
+	godot::Ref<godot::Texture2D> memory_tex = cache->get_cached(godot::String(gdeflate_path),
+			godot::DSTextureCache::CACHE_MODE_REUSE);
+	GDEX_ASSERT_TRUE(memory_tex.is_valid());
+	godot::Ref<godot::Texture2DRD> memory_rd = memory_tex;
+	GDEX_EXPECT_FALSE(memory_rd.is_valid());
+	godot::Ref<godot::ImageTexture> memory_img = memory_tex;
+	GDEX_EXPECT_TRUE(memory_img.is_valid());
+}

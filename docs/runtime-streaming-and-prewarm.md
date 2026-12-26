@@ -84,7 +84,7 @@ if task.is_failed():
 
 - **Check `is_done()` before awaiting**: an empty, already-resident, unresolvable, or unavailable batch finishes synchronously.
 - **Request counts, not input paths**: `total` is the number of enqueued stream requests. Resident textures are skipped natively, so `(0, 0)` with an empty `get_error()` means nothing needed streaming. `is_failed()` is only `true` when prewarm could not be started (for example when `DSRuntime` or the stream driver is unavailable).
-- **`prefer_gpu` default**: leaving `prefer_gpu` as `null` inherits `DSGD.get_debug_prefer_gpu()`; pass `true` or `false` explicitly to override it for a single batch.
+- **`prefer_gpu` default**: leaving `prefer_gpu` as `null` inherits `DSGD.get_debug_prefer_gpu()`; passing `false` forces System RAM `ImageTexture` prewarm for that batch. The session-wide `DSGD.set_prefer_gpu(false)` is a hard gate, so an explicit `true` cannot re-enable GPU prewarm while the session preference is false.
 - **Synchronous scene expansion**: scene paths expand through `DSPreloader.collect_scene_textures()` on the caller's thread (one archive open per scene in exported builds), unlike `DSGD.request_load()` which prepares scene dependencies off-thread.
 
 ### Cancellable Two-Stage Scene Prewarm (`start_scene_prewarm`)
